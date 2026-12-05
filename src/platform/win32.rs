@@ -1,0 +1,925 @@
+//! The frameless host window, its video child, and the message loop.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+
+use tracing::{debug, error, info, warn};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, VIRTUAL_KEY, VK_ESCAPE, VK_F, VK_LEFT, VK_Q, VK_RIGHT,
+    VK_SPACE,
+};
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
+    DragFinish, DragQueryFileW, HDROP, SHAppBarMessage,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCWSTR, Result, w};
+
+pub const WM_APP_PLAYER_EVENT: u32 = WM_APP + 1;
+pub const WM_APP_MPV_DESTROYED: u32 = WM_APP + 2;
+// WM_APP + 3 is reserved for WM_APP_DRAG_MOVE (Phase 1b-ii).
+
+const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
+const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
+
+const INITIAL_WIDTH_DIP: i32 = 1280;
+const INITIAL_HEIGHT_DIP: i32 = 720;
+const RESIZE_BORDER_DIP: i32 = 8;
+const SEEK_STEP_SECONDS: i32 = 5;
+
+/// What the host window reports to the application.
+pub enum HostEvent {
+    TogglePause,
+    SeekRelative(i32),
+    OpenFile(String),
+    CloseRequested,
+    PlayerEvent,
+    MpvDestroyed,
+}
+
+/// Posts the player's messages to the host window from any thread.
+#[derive(Clone, Copy)]
+pub struct HostNotifier(isize);
+
+impl HostNotifier {
+    pub fn post_player_event(self) -> Result<()> {
+        self.post(WM_APP_PLAYER_EVENT)
+    }
+
+    pub fn post_mpv_destroyed(self) -> Result<()> {
+        self.post(WM_APP_MPV_DESTROYED)
+    }
+
+    fn post(self, message: u32) -> Result<()> {
+        let host = HWND(self.0 as *mut c_void);
+        // SAFETY: PostMessageW may be called from any thread, and reports a stale handle as an
+        // error.
+        unsafe { PostMessageW(Some(host), message, WPARAM(0), LPARAM(0)) }
+    }
+}
+
+/// The video child window, in the form mpv's `wid` option takes.
+#[derive(Clone, Copy)]
+pub struct VideoWindowId(u32);
+
+impl VideoWindowId {
+    /// Zero-extended: mpv rejects the negative number that sign extension could produce.
+    pub fn as_wid(self) -> i64 {
+        i64::from(self.0)
+    }
+}
+
+type EventHandler = Box<dyn Fn(HWND, HostEvent)>;
+
+/// Window state, reached through `GWLP_USERDATA` and only ever by shared reference, because the
+/// window procedure is re-entered from inside many Win32 calls.
+struct HostState {
+    video: Cell<HWND>,
+    /// `Some` while in fullscreen: the style and placement to go back to.
+    fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
+    /// Width / height that resizing keeps. `None` without video, when resizing is free.
+    video_aspect: Cell<Option<f64>>,
+    handler: EventHandler,
+}
+
+/// The host window. Windows owns the actual window; this keeps its state alive.
+pub struct HostWindow {
+    hwnd: HWND,
+    state: Rc<HostState>,
+}
+
+impl Drop for HostWindow {
+    fn drop(&mut self) {
+        // SAFETY: `hwnd` is our window or already destroyed, which IsWindow detects. Clearing the
+        // pointer makes sure that a window that is still alive can't reach the freed state.
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            }
+        }
+    }
+}
+
+impl HostWindow {
+    /// Creates the host and its video child. The host stays hidden until [`Self::show`].
+    pub fn create(handler: EventHandler) -> Result<Self> {
+        // SAFETY: asks for the module of the running executable.
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+        register_class(instance, HOST_CLASS, host_proc)?;
+        register_class(instance, VIDEO_CLASS, video_proc)?;
+
+        let state = Rc::new(HostState {
+            video: Cell::new(HWND::default()),
+            fullscreen: Cell::new(None),
+            video_aspect: Cell::new(None),
+            handler,
+        });
+        // SAFETY: the class is registered. `state` outlives the window's use of the pointer, since
+        // HostWindow clears it before releasing the state.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                HOST_CLASS,
+                w!("Laterna"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                INITIAL_WIDTH_DIP,
+                INITIAL_HEIGHT_DIP,
+                None,
+                None,
+                Some(instance),
+                Some(Rc::as_ptr(&state).cast()),
+            )?
+        };
+        let window = Self { hwnd, state };
+
+        // SAFETY: plain window creation, with a parent that was just created on this thread.
+        let video = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                VIDEO_CLASS,
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                0,
+                0,
+                0,
+                0,
+                Some(hwnd),
+                None,
+                Some(instance),
+                None,
+            )?
+        };
+        // SAFETY: both windows are valid and belong to this thread.
+        unsafe {
+            // Mouse input over the video, including mpv's window inside this one, goes to the host,
+            // and keyboard focus stays there.
+            let _ = EnableWindow(video, false);
+            DragAcceptFiles(hwnd, true);
+        }
+        window.state.video.set(video);
+
+        extend_frame(hwnd);
+        set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+        set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        window.place_initially()?;
+        Ok(window)
+    }
+
+    /// Centres the window on its monitor at the initial size, or smaller if that doesn't fit.
+    fn place_initially(&self) -> Result<()> {
+        let dpi = window_dpi(self.hwnd);
+        let work = window_monitor(self.hwnd).map_or(RECT::default(), |info| info.rcWork);
+        let (work_width, work_height) = (work.right - work.left, work.bottom - work.top);
+        let mut width = scale(INITIAL_WIDTH_DIP, dpi);
+        let mut height = scale(INITIAL_HEIGHT_DIP, dpi);
+        if work_width > 0 && work_height > 0 {
+            width = width.min(work_width);
+            height = height.min(work_height);
+        }
+        // SAFETY: `hwnd` is valid. SWP_FRAMECHANGED applies our WM_NCCALCSIZE.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                work.left + (work_width - width).max(0) / 2,
+                work.top + (work_height - height).max(0) / 2,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        }
+    }
+
+    pub fn show(&self) {
+        // SAFETY: `hwnd` is valid.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+        }
+    }
+
+    pub fn notifier(&self) -> HostNotifier {
+        HostNotifier(self.hwnd.0 as isize)
+    }
+
+    pub fn video_id(&self) -> VideoWindowId {
+        // Window handles only use their low 32 bits.
+        VideoWindowId(self.state.video.get().0 as usize as u32)
+    }
+}
+
+/// Runs until `PostQuitMessage`, which destroying the host window triggers.
+pub fn run_message_loop() {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: `message` is a valid MSG, and it was filled in whenever it is dispatched.
+        unsafe {
+            match GetMessageW(&mut message, None, 0, 0).0 {
+                0 => return,
+                -1 => {
+                    error!(err = %windows::core::Error::from_thread(), "GetMessageW failed");
+                    return;
+                }
+                _ => {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+pub fn destroy_host(host: HWND) {
+    // SAFETY: called on the window's own thread. A stale handle is reported as an error.
+    if let Err(err) = unsafe { DestroyWindow(host) } {
+        error!(%err, "DestroyWindow failed");
+    }
+}
+
+/// Sets the aspect ratio that resizing by the edges keeps. Call on the window's own thread.
+pub fn set_video_aspect(host: HWND, aspect: Option<f64>) {
+    // SAFETY: as in `handle_message`: null or the live HostState, only ever shared.
+    let state = unsafe { (GetWindowLongPtrW(host, GWLP_USERDATA) as *const HostState).as_ref() };
+    if let Some(state) = state {
+        state.video_aspect.set(aspect);
+    }
+}
+
+/// Logs every window below the host, which shows who would receive input over the video.
+pub fn log_child_windows(host: HWND, when: &str) {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback gets a pointer to `children`, which outlives this synchronous call.
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(host),
+            Some(collect_window),
+            LPARAM(&raw mut children as isize),
+        );
+    }
+    // SAFETY: no preconditions.
+    let ui_thread = unsafe { GetCurrentThreadId() };
+    info!(
+        "child windows {when}: {} below host {:?} (main thread {ui_thread})",
+        children.len(),
+        host.0
+    );
+    for child in children {
+        let mut class = [0u16; 256];
+        // SAFETY: these accept any handle and fail harmlessly if the window is gone by now.
+        let (length, thread, parent, enabled) = unsafe {
+            (
+                GetClassNameW(child, &mut class),
+                GetWindowThreadProcessId(child, None),
+                GetAncestor(child, GA_PARENT),
+                IsWindowEnabled(child).as_bool(),
+            )
+        };
+        let class = String::from_utf16_lossy(class.get(..length as usize).unwrap_or_default());
+        info!(
+            "  {:?} class={class} thread={thread} parent={:?} enabled={enabled}",
+            child.0, parent.0
+        );
+    }
+}
+
+unsafe extern "system" fn collect_window(hwnd: HWND, list: LPARAM) -> BOOL {
+    // SAFETY: `list` is the Vec that `log_child_windows` passed, and nothing else uses it during
+    // the enumeration.
+    unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
+    true.into()
+}
+
+type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WindowProc) -> Result<()> {
+    // No CS_HREDRAW/CS_VREDRAW and no background brush: both make resizing flicker.
+    let class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        // SAFETY: loads a system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hbrBackground: HBRUSH::default(),
+        lpszClassName: name,
+        ..Default::default()
+    };
+    // SAFETY: `class` is fully initialised and its name is a static string.
+    if unsafe { RegisterClassExW(&class) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn video_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_black(hwnd);
+            LRESULT(0)
+        }
+        // SAFETY: forwards the arguments this procedure was called with.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn host_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = catch_unwind(AssertUnwindSafe(|| {
+        handle_message(hwnd, message, wparam, lparam)
+    }));
+    match handled {
+        Ok(Some(result)) => result,
+        // SAFETY: forwards the arguments this procedure was called with.
+        Ok(None) => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        Err(_) => {
+            error!(message, "the host window procedure panicked");
+            LRESULT(0)
+        }
+    }
+}
+
+/// Returns `None` for messages that `DefWindowProcW` should handle.
+fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if message == WM_NCCREATE {
+        // SAFETY: for WM_NCCREATE `lparam` is a CREATESTRUCTW, whose lpCreateParams is the
+        // HostState pointer given to CreateWindowExW.
+        unsafe {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        return None;
+    }
+
+    // SAFETY: the value is null or the HostState that HostWindow keeps alive, and it is only ever
+    // shared. HostWindow resets it before releasing the state.
+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState).as_ref()? };
+
+    match message {
+        WM_NCCALCSIZE => {
+            // SAFETY: `lparam` is a RECT, or an NCCALCSIZE_PARAMS that starts with that RECT.
+            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            *rect = client_area(hwnd, state, *rect);
+            Some(LRESULT(0))
+        }
+        WM_NCHITTEST => Some(LRESULT(hit_test(hwnd, state, lparam) as isize)),
+        // -1 keeps DefWindowProcW from drawing a classic caption over the client area.
+        // SAFETY: forwards the message with the documented "don't repaint" lparam.
+        WM_NCACTIVATE => Some(unsafe { DefWindowProcW(hwnd, message, wparam, LPARAM(-1)) }),
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_PAINT => {
+            paint_black(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_SIZE => {
+            if wparam.0 as u32 != SIZE_MINIMIZED {
+                let width = (lparam.0 & 0xffff) as i32;
+                let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                resize_video(state, width, height);
+            }
+            Some(LRESULT(0))
+        }
+        WM_SIZING => {
+            let aspect = state.video_aspect.get()?;
+            // SAFETY: `lparam` points to the proposed window rect, which we may change.
+            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            *rect = on_sizing(hwnd, wparam.0 as u32, aspect, *rect);
+            Some(LRESULT(1))
+        }
+        WM_DPICHANGED => {
+            if state.fullscreen.get().is_some() {
+                cover_monitor(hwnd);
+            } else {
+                // SAFETY: `lparam` points to the suggested window rect.
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                move_window(hwnd, suggested, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            Some(LRESULT(0))
+        }
+        WM_DISPLAYCHANGE => {
+            if state.fullscreen.get().is_some() {
+                cover_monitor(hwnd);
+            }
+            None
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            extend_frame(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_KEYDOWN => {
+            let repeated = lparam.0 & (1 << 30) != 0;
+            on_key(hwnd, state, VIRTUAL_KEY(wparam.0 as u16), repeated).then_some(LRESULT(0))
+        }
+        // The video counts as caption, except in fullscreen.
+        WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
+            // SAFETY: no preconditions.
+            let focus = unsafe { GetFocus() };
+            debug!(
+                "click on the video: host has keyboard focus: {}",
+                focus == hwnd
+            );
+            None
+        }
+        WM_DROPFILES => {
+            if let Some(path) = dropped_file(HDROP(wparam.0 as *mut c_void)) {
+                (state.handler)(hwnd, HostEvent::OpenFile(path));
+            }
+            Some(LRESULT(0))
+        }
+        // DefWindowProcW would destroy the window while mpv still renders into it.
+        WM_CLOSE => {
+            (state.handler)(hwnd, HostEvent::CloseRequested);
+            Some(LRESULT(0))
+        }
+        WM_APP_PLAYER_EVENT => {
+            (state.handler)(hwnd, HostEvent::PlayerEvent);
+            Some(LRESULT(0))
+        }
+        WM_APP_MPV_DESTROYED => {
+            (state.handler)(hwnd, HostEvent::MpvDestroyed);
+            Some(LRESULT(0))
+        }
+        WM_DESTROY => {
+            // SAFETY: ends this thread's message loop.
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
+        WM_NCDESTROY => {
+            // SAFETY: this is the window's last message, so the state isn't needed any more.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether the key is one of ours.
+fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bool {
+    let event = match key {
+        VK_SPACE | VK_F if repeated => return true,
+        VK_SPACE => HostEvent::TogglePause,
+        VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
+        VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
+        VK_Q => HostEvent::CloseRequested,
+        VK_F => {
+            if state.fullscreen.get().is_some() {
+                leave_fullscreen(hwnd, state);
+            } else {
+                enter_fullscreen(hwnd, state);
+            }
+            return true;
+        }
+        VK_ESCAPE => {
+            leave_fullscreen(hwnd, state);
+            return true;
+        }
+        _ => return false,
+    };
+    (state.handler)(hwnd, event);
+    true
+}
+
+/// The first dropped file. Always releases the drop handle.
+fn dropped_file(drop: HDROP) -> Option<String> {
+    // SAFETY: `drop` comes from WM_DROPFILES and is released exactly once, after its last use.
+    let path = unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        if count > 1 {
+            warn!("{count} files dropped: opening the first, ignoring the others");
+        }
+        let mut buffer = vec![0u16; DragQueryFileW(drop, 0, None) as usize + 1];
+        let length = DragQueryFileW(drop, 0, Some(&mut buffer)) as usize;
+        DragFinish(drop);
+        buffer.truncate(length);
+        buffer
+    };
+    if path.is_empty() {
+        error!("could not read the dropped file's path");
+        return None;
+    }
+    String::from_utf16(&path)
+        .inspect_err(|_| {
+            error!(
+                "skipping a dropped file whose path isn't valid Unicode: {}",
+                String::from_utf16_lossy(&path)
+            );
+        })
+        .ok()
+}
+
+/// The client area for a proposed window rect: all of it, except where a maximized window reaches
+/// beyond the work area.
+fn client_area(hwnd: HWND, state: &HostState, window: RECT) -> RECT {
+    // SAFETY: `hwnd` is valid.
+    if state.fullscreen.get().is_some() || !unsafe { IsZoomed(hwnd) }.as_bool() {
+        return window;
+    }
+    let dpi = window_dpi(hwnd);
+    // SAFETY: no preconditions.
+    let (frame_x, frame_y) = unsafe {
+        let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (
+            GetSystemMetricsForDpi(SM_CXFRAME, dpi) + padding,
+            GetSystemMetricsForDpi(SM_CYFRAME, dpi) + padding,
+        )
+    };
+    let mut client = RECT {
+        left: window.left + frame_x,
+        top: window.top + frame_y,
+        right: window.right - frame_x,
+        bottom: window.bottom - frame_y,
+    };
+
+    // SAFETY: `client` is a valid rect. The window's own monitor may not be up to date yet.
+    let monitor = unsafe { MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST) };
+    if let Some(info) = monitor_info(monitor) {
+        // Without a gap, an auto-hidden taskbar never notices the mouse at the screen edge.
+        for (edge, side, gap) in [
+            (ABE_LEFT, &mut client.left, 1),
+            (ABE_TOP, &mut client.top, 1),
+            (ABE_RIGHT, &mut client.right, -1),
+            (ABE_BOTTOM, &mut client.bottom, -1),
+        ] {
+            if has_auto_hide_taskbar(edge, info.rcMonitor) {
+                *side += gap;
+            }
+        }
+    }
+    client
+}
+
+fn has_auto_hide_taskbar(edge: u32, monitor: RECT) -> bool {
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        uEdge: edge,
+        rc: monitor,
+        ..Default::default()
+    };
+    // SAFETY: `data` is initialised as ABM_GETAUTOHIDEBAREX requires.
+    unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
+}
+
+fn hit_test(hwnd: HWND, state: &HostState, lparam: LPARAM) -> u32 {
+    if state.fullscreen.get().is_some() {
+        return HTCLIENT;
+    }
+    let mut window = RECT::default();
+    // SAFETY: `hwnd` is valid and `window` is writable.
+    if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
+        return HTCLIENT;
+    }
+    // Screen coordinates, which are negative on monitors left of or above the primary one.
+    let point = POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    };
+    // SAFETY: `hwnd` is valid.
+    let border = if unsafe { IsZoomed(hwnd) }.as_bool() {
+        0
+    } else {
+        scale(RESIZE_BORDER_DIP, window_dpi(hwnd))
+    };
+    zone_at(window, point, border)
+}
+
+/// Which part of a frameless window `point` is on. Everything inside the borders drags it.
+fn zone_at(window: RECT, point: POINT, border: i32) -> u32 {
+    let left = point.x < window.left + border;
+    let right = point.x >= window.right - border;
+    let top = point.y < window.top + border;
+    let bottom = point.y >= window.bottom - border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTLEFT,
+        (_, true, ..) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (.., true) => HTBOTTOM,
+        _ => HTCAPTION,
+    }
+}
+
+/// Reshapes the rect proposed by WM_SIZING to the video's aspect ratio.
+fn on_sizing(hwnd: HWND, edge: u32, aspect: f64, rect: RECT) -> RECT {
+    let dpi = window_dpi(hwnd);
+    // Windows enforces these limits afterwards, on each axis separately, which would break the
+    // ratio if we didn't stay within them.
+    // SAFETY: no preconditions.
+    let (min, max) = unsafe {
+        (
+            (
+                GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+            ),
+            (
+                GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi),
+                GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi),
+            ),
+        )
+    };
+    lock_aspect(rect, edge, aspect, min, max)
+}
+
+/// Fits `rect` to `aspect` (width / height), keeping the sides opposite to the dragged `edge`.
+/// `min` and `max` are (width, height).
+fn lock_aspect(rect: RECT, edge: u32, aspect: f64, min: (i32, i32), max: (i32, i32)) -> RECT {
+    let width = f64::from(rect.right - rect.left);
+    let width_for_height = f64::from(rect.bottom - rect.top) * aspect;
+    let wanted = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => width,
+        WMSZ_TOP | WMSZ_BOTTOM => width_for_height,
+        _ => width.max(width_for_height),
+    };
+    let smallest = f64::from(min.0).max(f64::from(min.1) * aspect);
+    let largest = f64::from(max.0).min(f64::from(max.1) * aspect);
+    let width = wanted.min(largest).max(smallest);
+    let height = (width / aspect).round() as i32;
+    let width = width.round() as i32;
+
+    let mut fitted = rect;
+    if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+        fitted.left = rect.right - width;
+    } else {
+        fitted.right = rect.left + width;
+    }
+    if matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+        fitted.top = rect.bottom - height;
+    } else {
+        fitted.bottom = rect.top + height;
+    }
+    fitted
+}
+
+fn enter_fullscreen(hwnd: HWND, state: &HostState) {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is valid and `placement.length` is set.
+    if let Err(err) = unsafe { GetWindowPlacement(hwnd, &mut placement) } {
+        error!(%err, "GetWindowPlacement failed, staying windowed");
+        return;
+    }
+    // SAFETY: `hwnd` is valid.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    // Set first, because the calls below re-enter the window procedure.
+    state.fullscreen.set(Some((style, placement)));
+
+    set_dwm_attribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND.0 as u32,
+    );
+    let windowed = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize;
+    // SAFETY: `hwnd` is valid, and cover_monitor applies the new style.
+    unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !windowed) | WS_POPUP.0 as isize) };
+    cover_monitor(hwnd);
+}
+
+fn leave_fullscreen(hwnd: HWND, state: &HostState) {
+    let Some((style, placement)) = state.fullscreen.take() else {
+        return;
+    };
+    // This order matters: passing coordinates to SetWindowPos after SetWindowPlacement would
+    // unmaximize a window that was maximized before.
+    // SAFETY: `hwnd` is valid, and both values were read from it.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        if let Err(err) = SetWindowPlacement(hwnd, &placement) {
+            error!(%err, "SetWindowPlacement failed");
+        }
+        if let Err(err) = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        ) {
+            error!(%err, "SetWindowPos failed");
+        }
+    }
+    set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+}
+
+fn cover_monitor(hwnd: HWND) {
+    if let Some(info) = window_monitor(hwnd) {
+        move_window(
+            hwnd,
+            info.rcMonitor,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+fn move_window(hwnd: HWND, rect: RECT, flags: SET_WINDOW_POS_FLAGS) {
+    // SAFETY: a stale handle is reported as an error.
+    let moved = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            flags,
+        )
+    };
+    if let Err(err) = moved {
+        error!(%err, "SetWindowPos failed");
+    }
+}
+
+/// mpv's own window follows this one by itself.
+fn resize_video(state: &HostState, width: i32, height: i32) {
+    let video = state.video.get();
+    if !video.is_invalid() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        move_window(video, rect, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Covers whatever mpv doesn't draw on, such as the whole window before the first file.
+fn paint_black(hwnd: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    // SAFETY: called for WM_PAINT of this window, with BeginPaint and EndPaint paired. The stock
+    // brush must not be freed.
+    unsafe {
+        let dc = BeginPaint(hwnd, &mut paint);
+        FillRect(dc, &paint.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+/// One pixel of DWM frame is enough to keep the window's shadow.
+fn extend_frame(hwnd: HWND) {
+    let margins = MARGINS {
+        cyTopHeight: 1,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is valid and `margins` lives for the call.
+    if let Err(err) = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } {
+        warn!(%err, "DwmExtendFrameIntoClientArea failed, the window has no shadow");
+    }
+}
+
+/// For the cosmetic Windows 11 attributes, which all take a 32-bit value.
+fn set_dwm_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
+    // SAFETY: the pointer and size describe `value`.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            (&raw const value).cast(),
+            size_of::<COLORREF>() as u32,
+        )
+    };
+    if let Err(err) = result {
+        warn!(%err, attribute = attribute.0, "DwmSetWindowAttribute failed");
+    }
+}
+
+fn window_monitor(hwnd: HWND) -> Option<MONITORINFO> {
+    // SAFETY: `hwnd` is valid, and the flag makes this always return a monitor.
+    monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_info(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is set. A stale monitor is reported as a failure.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        Some(info)
+    } else {
+        error!("GetMonitorInfoW failed");
+        None
+    }
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: returns 0 for an invalid window.
+    match unsafe { GetDpiForWindow(hwnd) } {
+        0 => USER_DEFAULT_SCREEN_DPI,
+        dpi => dpi,
+    }
+}
+
+fn scale(dip: i32, dpi: u32) -> i32 {
+    let base = USER_DEFAULT_SCREEN_DPI as i32;
+    (dip * dpi as i32 + base / 2) / base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: RECT = RECT {
+        left: -100,
+        top: 50,
+        right: 900,
+        bottom: 650,
+    };
+
+    fn zone(x: i32, y: i32, border: i32) -> u32 {
+        zone_at(WINDOW, POINT { x, y }, border)
+    }
+
+    #[test]
+    fn edges_and_corners_resize() {
+        assert_eq!(zone(-100, 50, 8), HTTOPLEFT);
+        assert_eq!(zone(899, 50, 8), HTTOPRIGHT);
+        assert_eq!(zone(-100, 649, 8), HTBOTTOMLEFT);
+        assert_eq!(zone(899, 649, 8), HTBOTTOMRIGHT);
+        assert_eq!(zone(-93, 300, 8), HTLEFT);
+        assert_eq!(zone(892, 300, 8), HTRIGHT);
+        assert_eq!(zone(400, 57, 8), HTTOP);
+        assert_eq!(zone(400, 642, 8), HTBOTTOM);
+    }
+
+    #[test]
+    fn everything_inside_the_borders_drags() {
+        assert_eq!(zone(400, 58, 8), HTCAPTION);
+        assert_eq!(zone(400, 350, 8), HTCAPTION);
+        assert_eq!(zone(891, 641, 8), HTCAPTION);
+    }
+
+    #[test]
+    fn without_a_border_nothing_resizes() {
+        assert_eq!(zone(-100, 50, 0), HTCAPTION);
+        assert_eq!(zone(899, 649, 0), HTCAPTION);
+    }
+
+    fn lock(edge: u32, aspect: f64) -> (i32, i32, i32, i32) {
+        // 1000x600, sized within 100x50 to 2000x1000.
+        let rect = lock_aspect(WINDOW, edge, aspect, (100, 50), (2000, 1000));
+        (rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    #[test]
+    fn resizing_keeps_the_aspect_and_the_opposite_sides() {
+        assert_eq!(lock(WMSZ_RIGHT, 2.0), (-100, 50, 900, 550));
+        assert_eq!(lock(WMSZ_LEFT, 2.0), (-100, 50, 900, 550));
+        assert_eq!(lock(WMSZ_BOTTOM, 2.0), (-100, 50, 1100, 650));
+        assert_eq!(lock(WMSZ_TOP, 2.0), (-100, 50, 1100, 650));
+        assert_eq!(lock(WMSZ_BOTTOMRIGHT, 2.0), (-100, 50, 1100, 650));
+        assert_eq!(lock(WMSZ_TOPLEFT, 2.0), (-300, 50, 900, 650));
+        assert_eq!(lock(WMSZ_TOPRIGHT, 1.0), (-100, -350, 900, 650));
+        assert_eq!(lock(WMSZ_BOTTOMLEFT, 1.0), (-100, 50, 900, 1050));
+    }
+
+    #[test]
+    fn size_limits_keep_the_aspect() {
+        // Full width would need a height of 2000.
+        assert_eq!(lock(WMSZ_RIGHT, 0.5), (-100, 50, 400, 1050));
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 10,
+        };
+        let rect = lock_aspect(tiny, WMSZ_RIGHT, 4.0, (100, 50), (2000, 1000));
+        assert_eq!((rect.right, rect.bottom), (200, 50));
+    }
+
+    #[test]
+    fn dips_scale_with_rounding() {
+        assert_eq!(scale(32, 96), 32);
+        assert_eq!(scale(32, 120), 40);
+        assert_eq!(scale(1280, 144), 1920);
+    }
+}

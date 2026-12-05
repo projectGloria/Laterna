@@ -1,0 +1,702 @@
+//! The mpv thread and the main thread's client for it.
+//!
+//! The mpv thread owns the `mpv_handle` and is the only thread that issues commands or reads
+//! properties. The main thread only ever calls `mpv_wakeup`, through [`WakeHandle`].
+
+use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use tracing::{debug, error, info, warn};
+
+use super::ffi::{self, MpvApi};
+use crate::platform::win32::{HostNotifier, VideoWindowId};
+
+pub enum PlayerCommand {
+    LoadFile(String),
+    TogglePause,
+    SeekRelative(i32),
+    Quit,
+}
+
+pub enum PlayerEvent {
+    /// `mpv_initialize` succeeded. Carries the main thread's only access to the handle.
+    Ready(WakeHandle),
+    /// Video output is (re)configured, so mpv's inner window exists.
+    VideoConfigured,
+    /// Width divided by height as displayed. `None` without video.
+    VideoAspect(Option<f64>),
+    TimePos(Option<f64>),
+    Duration(Option<f64>),
+    Paused(Option<bool>),
+    /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
+    Exiting,
+}
+
+/// Lets the main thread interrupt `mpv_wait_event`, and nothing else.
+///
+/// The mpv thread doesn't destroy the handle until this is dropped, which disconnects `_release`.
+/// Without that, a `Quit` picked up early could free the handle just before `mpv_wakeup` uses it.
+pub struct WakeHandle {
+    ctx: *mut ffi::MpvHandle,
+    wakeup: unsafe extern "C" fn(*mut ffi::MpvHandle),
+    _release: Sender<Infallible>,
+}
+
+// SAFETY: the pointer is only passed to `mpv_wakeup`, which is thread-safe, and it stays valid
+// until this value is dropped (see the type's docs).
+unsafe impl Send for WakeHandle {}
+
+impl WakeHandle {
+    fn wake(&self) {
+        // SAFETY: the mpv thread waits for `self` to be dropped before destroying `ctx`.
+        unsafe { (self.wakeup)(self.ctx) }
+    }
+}
+
+/// Sends events to the main thread, with at most one window message pending at a time.
+struct EventSender {
+    events: Sender<PlayerEvent>,
+    wakeup_pending: Arc<AtomicBool>,
+    notifier: HostNotifier,
+}
+
+impl EventSender {
+    fn send(&self, event: PlayerEvent) {
+        if self.events.send(event).is_err() {
+            debug!("player event dropped: the main thread no longer listens");
+            return;
+        }
+        if !self.wakeup_pending.swap(true, Ordering::AcqRel)
+            && let Err(err) = self.notifier.post_player_event()
+        {
+            self.wakeup_pending.store(false, Ordering::Release);
+            error!(%err, "could not post WM_APP_PLAYER_EVENT");
+        }
+    }
+}
+
+/// The main thread's side of the player.
+pub struct PlayerClient {
+    commands: Sender<PlayerCommand>,
+    events: Receiver<PlayerEvent>,
+    wakeup_pending: Arc<AtomicBool>,
+    wake: RefCell<Option<WakeHandle>>,
+    thread: RefCell<Option<JoinHandle<()>>>,
+}
+
+impl PlayerClient {
+    pub fn spawn(
+        api: MpvApi,
+        video: VideoWindowId,
+        notifier: HostNotifier,
+    ) -> std::io::Result<Self> {
+        let (command_tx, command_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let sender = EventSender {
+            events: event_tx,
+            wakeup_pending: Arc::clone(&wakeup_pending),
+            notifier,
+        };
+        let thread = thread::Builder::new()
+            .name("mpv".into())
+            .spawn(move || mpv_thread(command_rx, api, video, sender))?;
+        Ok(Self {
+            commands: command_tx,
+            events: event_rx,
+            wakeup_pending,
+            wake: RefCell::new(None),
+            thread: RefCell::new(Some(thread)),
+        })
+    }
+
+    /// Returns `false` if the mpv thread has exited and can't receive the command.
+    pub fn send(&self, command: PlayerCommand) -> bool {
+        if self.commands.send(command).is_err() {
+            return false;
+        }
+        // Before `Ready` there is nothing to wake; `attach_wake` covers commands sent until then.
+        if let Some(wake) = self.wake.borrow().as_ref() {
+            wake.wake();
+        }
+        true
+    }
+
+    /// Takes the wake handle from [`PlayerEvent::Ready`], and wakes the mpv thread for any command
+    /// sent before it arrived.
+    pub fn attach_wake(&self, wake: WakeHandle) {
+        wake.wake();
+        self.wake.replace(Some(wake));
+    }
+
+    /// Allows the mpv thread to destroy its handle.
+    pub fn release_wake(&self) {
+        self.wake.replace(None);
+    }
+
+    /// Must be called before draining with [`Self::next_event`], so that an event sent meanwhile
+    /// posts a new message.
+    pub fn clear_wakeup_flag(&self) {
+        self.wakeup_pending.swap(false, Ordering::AcqRel);
+    }
+
+    pub fn next_event(&self) -> Option<PlayerEvent> {
+        self.events.try_recv().ok()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .borrow()
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Waits for the mpv thread. Only for use after the message loop has ended.
+    pub fn join(&self) {
+        let thread = self.thread.take();
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            error!("the mpv thread panicked");
+        }
+    }
+}
+
+/// Tells the host that mpv is gone, however the mpv thread ends.
+struct NotifyDestroyed(HostNotifier);
+
+impl Drop for NotifyDestroyed {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.post_mpv_destroyed() {
+            error!(%err, "could not post WM_APP_MPV_DESTROYED");
+        }
+    }
+}
+
+// `commands` is a parameter so that it outlives every local: while mpv is being destroyed, sending
+// must still succeed, or the host would take the thread for dead and destroy the window too early.
+fn mpv_thread(
+    commands: Receiver<PlayerCommand>,
+    api: MpvApi,
+    video: VideoWindowId,
+    events: EventSender,
+) {
+    // Declared first, so dropped last: after the handle inside `run`, even when unwinding.
+    let _notify = NotifyDestroyed(events.notifier);
+    match run(&commands, api, video, &events) {
+        Ok(()) => debug!("mpv thread finished"),
+        Err(err) => error!("player stopped: {err}"),
+    }
+}
+
+fn run(
+    commands: &Receiver<PlayerCommand>,
+    api: MpvApi,
+    video: VideoWindowId,
+    events: &EventSender,
+) -> Result<(), String> {
+    // `wake` is declared after `mpv` and therefore dropped before it, which an early return relies
+    // on: dropping `mpv` waits for the wake handle to be gone.
+    let (mpv, wake) = Mpv::create(api, events)?;
+    mpv.configure(video)?;
+    mpv.check("mpv_initialize", mpv.initialize())?;
+    match mpv.get_string(c"mpv-version") {
+        Some(version) => info!("mpv-version: {version}"),
+        None => error!("could not read mpv-version"),
+    }
+    mpv.observe_properties();
+    events.send(PlayerEvent::Ready(wake));
+
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(PlayerCommand::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(command) => mpv.execute(command),
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        let mut event = mpv.wait_event(-1.0);
+        while !matches!(event, Event::None) {
+            if matches!(event, Event::Shutdown) {
+                warn!("mpv shut down on its own");
+                return Ok(());
+            }
+            mpv.handle_event(event);
+            event = mpv.wait_event(0.0);
+        }
+    }
+}
+
+const ID_TIME_POS: u64 = 1;
+const ID_DURATION: u64 = 2;
+const ID_PAUSE: u64 = 3;
+
+/// An `mpv_event` with everything we use copied out of mpv's memory.
+enum Event {
+    None,
+    Shutdown,
+    Log {
+        level: c_int,
+        prefix: String,
+        text: String,
+    },
+    FileLoaded,
+    EndFile {
+        reason: c_int,
+        error: c_int,
+    },
+    VideoReconfig,
+    PlaybackRestart,
+    Property(PlayerEvent),
+    QueueOverflow,
+    Other,
+}
+
+/// Owns the `mpv_handle`. Dropping it destroys the player.
+struct Mpv<'a> {
+    api: MpvApi,
+    ctx: *mut ffi::MpvHandle,
+    events: &'a EventSender,
+    released: Receiver<Infallible>,
+    file_loaded: Cell<bool>,
+    output_checked: Cell<bool>,
+}
+
+impl Drop for Mpv<'_> {
+    fn drop(&mut self) {
+        // If the main thread didn't ask for this, it still holds the wake handle. `recv` returns
+        // once that is dropped, as nothing can ever be sent.
+        self.events.send(PlayerEvent::Exiting);
+        let _ = self.released.recv();
+        info!("destroying mpv");
+        // SAFETY: `ctx` is valid, this is its only owner, and the wake handle is gone.
+        unsafe { (self.api.terminate_destroy)(self.ctx) };
+        info!("mpv destroyed");
+    }
+}
+
+impl<'a> Mpv<'a> {
+    fn create(api: MpvApi, events: &'a EventSender) -> Result<(Self, WakeHandle), String> {
+        if !ffi::set_c_numeric_locale() {
+            error!("setlocale(LC_NUMERIC, \"C\") failed");
+        }
+        // SAFETY: no preconditions besides LC_NUMERIC, which mpv checks itself.
+        let ctx = unsafe { (api.create)() };
+        if ctx.is_null() {
+            return Err("mpv_create returned NULL".into());
+        }
+        let (release, released) = unbounded();
+        let mpv = Self {
+            api,
+            ctx,
+            events,
+            released,
+            file_loaded: Cell::new(false),
+            output_checked: Cell::new(false),
+        };
+        let wake = WakeHandle {
+            ctx,
+            wakeup: api.wakeup,
+            _release: release,
+        };
+        Ok((mpv, wake))
+    }
+
+    fn error_text(&self, code: c_int) -> String {
+        // SAFETY: mpv_error_string accepts any code and returns a static string.
+        unsafe { copy_str((self.api.error_string)(code)) }
+    }
+
+    /// Logs a failed call together with what it was about.
+    fn check(&self, what: &str, code: c_int) -> Result<(), String> {
+        if code >= 0 {
+            return Ok(());
+        }
+        let message = format!("{what} failed: {} ({code})", self.error_text(code));
+        error!("{message}");
+        Err(message)
+    }
+
+    fn initialize(&self) -> c_int {
+        // SAFETY: `ctx` is valid and not initialised yet.
+        unsafe { (self.api.initialize)(self.ctx) }
+    }
+
+    /// Sets every option. Fails only for those the video pipeline can't exist without.
+    fn configure(&self, video: VideoWindowId) -> Result<(), String> {
+        // SAFETY: `ctx` is valid and the level is a C string.
+        let code = unsafe { (self.api.request_log_messages)(self.ctx, c"warn".as_ptr()) };
+        // Already logged, and not worth giving up playback for.
+        let _ = self.check("mpv_request_log_messages(warn)", code);
+
+        let mut wid = video.as_wid();
+        // SAFETY: the data pointer refers to an i64, as MPV_FORMAT_INT64 requires, and mpv copies
+        // it during the call.
+        let code = unsafe {
+            (self.api.set_option)(
+                self.ctx,
+                c"wid".as_ptr(),
+                ffi::MPV_FORMAT_INT64,
+                (&raw mut wid).cast(),
+            )
+        };
+        self.check(&format!("option wid={wid}"), code)?;
+
+        for (name, value) in [(c"vo", c"gpu-next"), (c"gpu-api", c"d3d11")] {
+            self.set_option(name, value)?;
+        }
+        for (name, value) in [
+            (c"d3d11-flip", c"yes"),
+            (c"hwdec", c"d3d11va"),
+            (c"target-colorspace-hint", c"auto"),
+            (c"osc", c"no"),
+            (c"osd-bar", c"no"),
+            (c"input-default-bindings", c"no"),
+            (c"keepaspect-window", c"no"),
+            (c"input-vo-keyboard", c"no"),
+            (c"input-cursor", c"no"),
+            (c"cursor-autohide", c"no"),
+            (c"keep-open", c"yes"),
+        ] {
+            // Already logged at ERROR; startup continues without the option.
+            let _ = self.set_option(name, value);
+        }
+        Ok(())
+    }
+
+    fn set_option(&self, name: &CStr, value: &CStr) -> Result<(), String> {
+        // SAFETY: `ctx` is valid and both strings live for the whole call.
+        let code = unsafe { (self.api.set_option_string)(self.ctx, name.as_ptr(), value.as_ptr()) };
+        self.check(
+            &format!(
+                "option {}={}",
+                name.to_string_lossy(),
+                value.to_string_lossy()
+            ),
+            code,
+        )
+    }
+
+    fn observe_properties(&self) {
+        for (id, name, format) in [
+            (ID_TIME_POS, c"time-pos", ffi::MPV_FORMAT_DOUBLE),
+            (ID_DURATION, c"duration", ffi::MPV_FORMAT_DOUBLE),
+            (ID_PAUSE, c"pause", ffi::MPV_FORMAT_FLAG),
+        ] {
+            // SAFETY: `ctx` is valid and `name` is a C string.
+            let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
+            let _ = self.check(&format!("observing {}", name.to_string_lossy()), code);
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Result<(), String> {
+        let what = format!("command {args:?}");
+        let args = args
+            .iter()
+            .map(|arg| CString::new(*arg))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                error!("{what} contains a NUL byte");
+                err.to_string()
+            })?;
+        let mut pointers: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        pointers.push(ptr::null());
+        // SAFETY: the array is null-terminated, and `args` keeps its strings alive for the call.
+        let code = unsafe { (self.api.command)(self.ctx, pointers.as_mut_ptr()) };
+        self.check(&what, code)
+    }
+
+    /// Reads a property into `out`. `None` means unavailable or failed; failures are logged.
+    ///
+    /// # Safety
+    /// `out` must point to the type that `format` stands for.
+    unsafe fn get_property(
+        &self,
+        name: &CStr,
+        format: ffi::MpvFormat,
+        out: *mut c_void,
+    ) -> Option<()> {
+        // SAFETY: `ctx` and `name` are valid, and the caller guarantees `out`.
+        let code = unsafe { (self.api.get_property)(self.ctx, name.as_ptr(), format, out) };
+        if code == ffi::MPV_ERROR_PROPERTY_UNAVAILABLE {
+            return None;
+        }
+        self.check(&format!("property {}", name.to_string_lossy()), code)
+            .ok()
+    }
+
+    fn get_string(&self, name: &CStr) -> Option<String> {
+        let mut value: *mut c_char = ptr::null_mut();
+        // SAFETY: MPV_FORMAT_STRING writes a `char *`.
+        unsafe { self.get_property(name, ffi::MPV_FORMAT_STRING, (&raw mut value).cast())? };
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: on success `value` is a C string allocated by mpv, which we copy and then free
+        // exactly once.
+        unsafe {
+            let copy = copy_str(value);
+            (self.api.free)(value.cast());
+            Some(copy)
+        }
+    }
+
+    fn get_flag(&self, name: &CStr) -> Option<bool> {
+        let mut value: c_int = 0;
+        // SAFETY: MPV_FORMAT_FLAG writes an `int`.
+        unsafe { self.get_property(name, ffi::MPV_FORMAT_FLAG, (&raw mut value).cast())? };
+        Some(value != 0)
+    }
+
+    fn get_int(&self, name: &CStr) -> Option<i64> {
+        let mut value: i64 = 0;
+        // SAFETY: MPV_FORMAT_INT64 writes an `int64_t`.
+        unsafe { self.get_property(name, ffi::MPV_FORMAT_INT64, (&raw mut value).cast())? };
+        Some(value)
+    }
+
+    fn get_double(&self, name: &CStr) -> Option<f64> {
+        let mut value: f64 = 0.0;
+        // SAFETY: MPV_FORMAT_DOUBLE writes a `double`.
+        unsafe { self.get_property(name, ffi::MPV_FORMAT_DOUBLE, (&raw mut value).cast())? };
+        Some(value)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut value = c_int::from(paused);
+        // SAFETY: MPV_FORMAT_FLAG reads an `int`, which mpv copies during the call.
+        let code = unsafe {
+            (self.api.set_property)(
+                self.ctx,
+                c"pause".as_ptr(),
+                ffi::MPV_FORMAT_FLAG,
+                (&raw mut value).cast(),
+            )
+        };
+        let _ = self.check(&format!("property pause={paused}"), code);
+    }
+
+    // Failures of the calls below are logged by `check`; playback simply carries on.
+    fn execute(&self, command: PlayerCommand) {
+        match command {
+            PlayerCommand::LoadFile(path) => {
+                info!("loading {path}");
+                if self.command(&["loadfile", &path]).is_ok() {
+                    // `keep-open` leaves the player paused at the end of the previous file.
+                    self.set_paused(false);
+                }
+            }
+            PlayerCommand::TogglePause | PlayerCommand::SeekRelative(_)
+                if !self.file_loaded.get() =>
+            {
+                debug!("ignoring a playback command: no file is loaded");
+            }
+            PlayerCommand::TogglePause => {
+                if self.get_flag(c"eof-reached") == Some(true) {
+                    // Unpausing here would reach the end again and pause at once.
+                    if self.command(&["seek", "0", "absolute"]).is_ok() {
+                        self.set_paused(false);
+                    }
+                } else {
+                    let _ = self.command(&["cycle", "pause"]);
+                }
+            }
+            PlayerCommand::SeekRelative(seconds) => {
+                let _ = self.command(&["seek", &seconds.to_string(), "relative"]);
+            }
+            // Ends the thread's loop before it gets here.
+            PlayerCommand::Quit => {}
+        }
+    }
+
+    fn wait_event(&self, timeout: f64) -> Event {
+        // SAFETY: `ctx` is valid and only this thread waits on it. The event and its data stay
+        // valid until the next call, and everything returned is copied. Each `data` cast matches
+        // the struct client.h documents for that event ID.
+        unsafe {
+            let Some(event) = (self.api.wait_event)(self.ctx, timeout).as_ref() else {
+                return Event::None;
+            };
+            match event.event_id {
+                ffi::MPV_EVENT_NONE => Event::None,
+                ffi::MPV_EVENT_SHUTDOWN => Event::Shutdown,
+                ffi::MPV_EVENT_LOG_MESSAGE => {
+                    match event.data.cast::<ffi::MpvEventLogMessage>().as_ref() {
+                        Some(message) => Event::Log {
+                            level: message.log_level,
+                            prefix: copy_str(message.prefix),
+                            text: copy_str(message.text),
+                        },
+                        None => Event::Other,
+                    }
+                }
+                ffi::MPV_EVENT_FILE_LOADED => Event::FileLoaded,
+                ffi::MPV_EVENT_END_FILE => {
+                    match event.data.cast::<ffi::MpvEventEndFile>().as_ref() {
+                        Some(end) => Event::EndFile {
+                            reason: end.reason,
+                            error: end.error,
+                        },
+                        None => Event::Other,
+                    }
+                }
+                ffi::MPV_EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
+                ffi::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
+                ffi::MPV_EVENT_PROPERTY_CHANGE => {
+                    match event.data.cast::<ffi::MpvEventProperty>().as_ref() {
+                        Some(property) => property_event(event.reply_userdata, property),
+                        None => Event::Other,
+                    }
+                }
+                ffi::MPV_EVENT_QUEUE_OVERFLOW => Event::QueueOverflow,
+                _ => Event::Other,
+            }
+        }
+    }
+
+    fn handle_event(&self, event: Event) {
+        match event {
+            Event::Log {
+                level,
+                prefix,
+                text,
+            } => {
+                let text = text.trim_end();
+                if level <= ffi::MPV_LOG_LEVEL_ERROR {
+                    error!(target: "mpv", "[{prefix}] {text}");
+                } else if level <= ffi::MPV_LOG_LEVEL_WARN {
+                    warn!(target: "mpv", "[{prefix}] {text}");
+                } else {
+                    info!(target: "mpv", "[{prefix}] {text}");
+                }
+            }
+            Event::FileLoaded => {
+                self.file_loaded.set(true);
+                self.output_checked.set(false);
+                info!("file loaded");
+            }
+            Event::EndFile { reason, error } => {
+                self.file_loaded.set(false);
+                if reason == ffi::MPV_END_FILE_REASON_ERROR {
+                    error!("playback failed: {} ({error})", self.error_text(error));
+                } else {
+                    debug!(reason, "file ended");
+                }
+            }
+            Event::VideoReconfig => {
+                self.events
+                    .send(PlayerEvent::VideoAspect(self.video_aspect()));
+                self.log_pipeline();
+            }
+            Event::PlaybackRestart => self.check_video_output(),
+            Event::Property(event) => self.events.send(event),
+            Event::QueueOverflow => warn!("mpv's event queue overflowed, events were lost"),
+            Event::None | Event::Shutdown | Event::Other => {}
+        }
+    }
+
+    fn video_aspect(&self) -> Option<f64> {
+        let aspect = self
+            .get_double(c"video-out-params/aspect")
+            .filter(|aspect| aspect.is_finite() && *aspect > 0.0)?;
+        // The output applies the rotation, so `aspect` doesn't include it.
+        let rotation = self.get_int(c"video-out-params/rotate").unwrap_or(0);
+        Some(if rotation % 180 == 90 {
+            1.0 / aspect
+        } else {
+            aspect
+        })
+    }
+
+    fn log_pipeline(&self) {
+        // mpv also sends this event while tearing video down, when there is nothing to verify.
+        let Some(vo) = self.get_string(c"current-vo") else {
+            debug!("video reconfigured without a video output");
+            return;
+        };
+        // The output outlives a file, but its parameters don't: no parameters, no decoded video.
+        let Some(colormatrix) = self.get_string(c"video-params/colormatrix") else {
+            debug!("video reconfigured without decoded video");
+            return;
+        };
+        let read = |name| self.get_string(name).unwrap_or_default();
+        let context = read(c"current-gpu-context");
+        let hwdec = read(c"hwdec-current");
+        info!(
+            "video pipeline: hwdec-current={hwdec} current-vo={vo} current-gpu-context={context} \
+             gpu-api={} colormatrix={colormatrix} primaries={} gamma={}",
+            read(c"gpu-api"),
+            read(c"video-params/primaries"),
+            read(c"video-params/gamma"),
+        );
+        if vo != "gpu-next" || context != "d3d11" {
+            error!(
+                "wrong video pipeline: current-vo={vo} (expected gpu-next), \
+                 current-gpu-context={context} (expected d3d11)"
+            );
+        }
+        if hwdec.is_empty() || hwdec == "no" {
+            warn!("software decoding: hwdec-current={hwdec:?}");
+        }
+        self.events.send(PlayerEvent::VideoConfigured);
+    }
+
+    /// Once per file, reports a video track that plays without any video output.
+    fn check_video_output(&self) {
+        if self.output_checked.replace(true) || self.get_string(c"current-vo").is_some() {
+            return;
+        }
+        let has_video = (0..self.get_int(c"track-list/count").unwrap_or(0)).any(|index| {
+            let read = |field: &str| {
+                CString::new(format!("track-list/{index}/{field}"))
+                    .ok()
+                    .and_then(|name| self.get_string(&name))
+            };
+            read("type").as_deref() == Some("video") && read("albumart").as_deref() != Some("yes")
+        });
+        if has_video {
+            error!("the file has video, but there is no video output");
+        }
+    }
+}
+
+/// # Safety
+/// `property` must come from an `MPV_EVENT_PROPERTY_CHANGE` that is still current.
+unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
+    // MPV_FORMAT_NONE means that the property is currently unavailable.
+    let available = property.format != ffi::MPV_FORMAT_NONE && !property.data.is_null();
+    let double = || {
+        (available && property.format == ffi::MPV_FORMAT_DOUBLE)
+            // SAFETY: with this format `data` points to a double.
+            .then(|| unsafe { *property.data.cast::<f64>() })
+    };
+    let flag = || {
+        (available && property.format == ffi::MPV_FORMAT_FLAG)
+            // SAFETY: with this format `data` points to an int.
+            .then(|| unsafe { *property.data.cast::<c_int>() } != 0)
+    };
+    match id {
+        ID_TIME_POS => Event::Property(PlayerEvent::TimePos(double())),
+        ID_DURATION => Event::Property(PlayerEvent::Duration(double())),
+        ID_PAUSE => Event::Property(PlayerEvent::Paused(flag())),
+        _ => Event::Other,
+    }
+}
+
+/// # Safety
+/// `text` must be null or a valid C string.
+unsafe fn copy_str(text: *const c_char) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: not null, and the caller guarantees a valid C string.
+    unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
+}

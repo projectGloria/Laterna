@@ -1,0 +1,245 @@
+mod core;
+mod platform;
+
+use std::cell::{Cell, OnceCell};
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+
+use libloading::os::windows::Library;
+use tracing::level_filters::LevelFilter;
+use tracing::{debug, error, info, trace, warn};
+use windows::Win32::Foundation::HWND;
+
+use crate::core::ffi::{self, MpvApi};
+use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
+use crate::platform::win32::{self, HostEvent, HostWindow};
+
+fn main() -> ExitCode {
+    let level = std::env::var("LATERNA_LOG")
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(LevelFilter::INFO);
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+
+    // Declared before everything that uses its function pointers, so it is unloaded last. `run`
+    // joins the mpv thread before it returns.
+    let Some((_library, api)) = load_mpv() else {
+        return ExitCode::FAILURE;
+    };
+    run(api)
+}
+
+fn load_mpv() -> Option<(Library, MpvApi)> {
+    let path = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name("libmpv-2.dll"),
+        Err(err) => {
+            error!(%err, "could not determine the executable's directory");
+            return None;
+        }
+    };
+    let library = match ffi::load_library(&path) {
+        Ok(library) => library,
+        Err(err) => {
+            error!("could not load {}: {}", path.display(), describe(&err));
+            return None;
+        }
+    };
+    let api = match MpvApi::resolve(&library) {
+        Ok(api) => api,
+        Err(err) => {
+            error!("{} is not usable: {}", path.display(), describe(&err));
+            return None;
+        }
+    };
+    // SAFETY: this function has no preconditions, and `library` is loaded.
+    let version = unsafe { (api.client_api_version)() };
+    let (major, minor) = (version >> 16, version & 0xffff);
+    let header = format!("{}.{}", ffi::MPV_MAJOR_VERSION, ffi::MPV_MINOR_VERSION);
+    if major != ffi::MPV_MAJOR_VERSION {
+        error!("libmpv client API mismatch: DLL {major}.{minor}, header {header}");
+        return None;
+    }
+    info!(
+        "loaded {} (client API {major}.{minor}, header {header})",
+        path.display()
+    );
+    Some((library, api))
+}
+
+/// An error with its causes, which is where libloading keeps the OS error.
+fn describe(err: &dyn Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text = format!("{text}: {cause}");
+        source = cause.source();
+    }
+    text
+}
+
+fn run(api: MpvApi) -> ExitCode {
+    let app = Rc::new(App::default());
+    let handler = {
+        let app = Rc::clone(&app);
+        Box::new(move |host, event| app.handle(host, event))
+    };
+    let window = match HostWindow::create(handler) {
+        Ok(window) => window,
+        Err(err) => {
+            error!(%err, "could not create the window");
+            return ExitCode::FAILURE;
+        }
+    };
+    let player = match PlayerClient::spawn(api, window.video_id(), window.notifier()) {
+        Ok(player) => app.player.get_or_init(|| player),
+        Err(err) => {
+            error!(%err, "could not start the mpv thread");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(path) = file_argument() {
+        player.send(PlayerCommand::LoadFile(path));
+    }
+    window.show();
+
+    win32::run_message_loop();
+
+    // Normally mpv is gone already. If the loop failed, this keeps `join` from waiting forever.
+    player.send(PlayerCommand::Quit);
+    player.release_wake();
+    while player.next_event().is_some() {}
+    player.join();
+    info!("exiting");
+    if app.failed.get() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// The file given on the command line, as an absolute UTF-8 path.
+fn file_argument() -> Option<String> {
+    let mut args = std::env::args_os().skip(1);
+    let file = args.next()?;
+    let ignored = args.count();
+    if ignored > 0 {
+        warn!("opening the first file, ignoring {ignored} more argument(s)");
+    }
+    let path = std::path::absolute(Path::new(&file)).unwrap_or(PathBuf::from(file));
+    OsString::from(path)
+        .into_string()
+        .inspect_err(|path| {
+            error!(
+                "skipping a file whose path isn't valid Unicode: {}",
+                path.display()
+            );
+        })
+        .ok()
+}
+
+/// Connects the host window to the player. Lives on the main thread.
+#[derive(Default)]
+struct App {
+    player: OnceCell<PlayerClient>,
+    closing: Cell<bool>,
+    failed: Cell<bool>,
+    video_windows_logged: Cell<bool>,
+}
+
+impl App {
+    fn handle(&self, host: HWND, event: HostEvent) {
+        match event {
+            HostEvent::CloseRequested => self.close(host),
+            HostEvent::PlayerEvent => self.drain_player_events(host),
+            HostEvent::MpvDestroyed => {
+                if !self.closing.replace(true) {
+                    error!("the player stopped unexpectedly, closing");
+                    self.failed.set(true);
+                }
+                win32::destroy_host(host);
+            }
+            HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
+            HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
+            HostEvent::OpenFile(path) => self.send(PlayerCommand::LoadFile(path)),
+        }
+    }
+
+    fn send(&self, command: PlayerCommand) {
+        if self.closing.get() {
+            return;
+        }
+        if !self.player.get().is_some_and(|player| player.send(command)) {
+            warn!("command dropped: the player isn't running");
+        }
+    }
+
+    /// Asks the mpv thread to quit. The window is destroyed once mpv is, on `MpvDestroyed`.
+    fn close(&self, host: HWND) {
+        let Some(player) = self.player.get() else {
+            win32::destroy_host(host);
+            return;
+        };
+        if self.closing.replace(true) {
+            // Only if `WM_APP_MPV_DESTROYED` got lost: never leave a window that can't be closed.
+            if player.is_finished() {
+                win32::destroy_host(host);
+            }
+            return;
+        }
+        info!("closing");
+        if !player.send(PlayerCommand::Quit) {
+            win32::destroy_host(host);
+            return;
+        }
+        player.release_wake();
+    }
+
+    fn drain_player_events(&self, host: HWND) {
+        let Some(player) = self.player.get() else {
+            return;
+        };
+        player.clear_wakeup_flag();
+        while let Some(event) = player.next_event() {
+            if self.closing.get() {
+                // Even now a late `Ready` has to wake the mpv thread, so that it sees `Quit`.
+                // Letting go of the handle right after allows it to destroy mpv.
+                if let PlayerEvent::Ready(wake) = event {
+                    player.attach_wake(wake);
+                    player.release_wake();
+                }
+                continue;
+            }
+            match event {
+                PlayerEvent::Ready(wake) => {
+                    player.attach_wake(wake);
+                    win32::log_child_windows(host, "after mpv_initialize");
+                }
+                PlayerEvent::VideoConfigured => {
+                    if !self.video_windows_logged.replace(true) {
+                        win32::log_child_windows(host, "after the first video reconfig");
+                    }
+                }
+                PlayerEvent::VideoAspect(aspect) => {
+                    debug!(?aspect);
+                    win32::set_video_aspect(host, aspect);
+                }
+                PlayerEvent::Exiting => {
+                    error!("the player is stopping unexpectedly, closing");
+                    self.failed.set(true);
+                    self.closing.set(true);
+                    player.release_wake();
+                }
+                PlayerEvent::Paused(paused) => debug!(?paused),
+                PlayerEvent::Duration(duration) => debug!(?duration),
+                PlayerEvent::TimePos(position) => trace!(?position),
+            }
+        }
+    }
+}
