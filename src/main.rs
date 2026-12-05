@@ -1,5 +1,6 @@
 mod core;
 mod platform;
+mod ui;
 
 use std::cell::{Cell, OnceCell};
 use std::error::Error;
@@ -17,6 +18,7 @@ use windows::Win32::Foundation::HWND;
 use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
 use crate::platform::win32::{self, HostEvent, HostWindow};
+use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
     let level = std::env::var("LATERNA_LOG")
@@ -97,6 +99,14 @@ fn run(api: MpvApi) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let overlay = match Overlay::create(window.hwnd()) {
+        Ok(overlay) => overlay,
+        Err(err) => {
+            error!(%err, "could not set up the overlay");
+            return ExitCode::FAILURE;
+        }
+    };
+    app.overlay.get_or_init(|| overlay);
     let player = match PlayerClient::spawn(api, window.video_id(), window.notifier()) {
         Ok(player) => app.player.get_or_init(|| player),
         Err(err) => {
@@ -109,9 +119,18 @@ fn run(api: MpvApi) -> ExitCode {
     }
     window.show();
 
-    win32::run_message_loop();
+    if let Err(err) = slint::run_event_loop() {
+        error!(%err, "the event loop failed");
+        app.failed.set(true);
+    }
+    // Normally the window is gone by now. If the loop ended early, mpv still needs it and its
+    // messages until it has shut down.
+    if win32::is_window(window.hwnd()) {
+        app.close(window.hwnd());
+        win32::run_until_destroyed(window.hwnd());
+    }
 
-    // Normally mpv is gone already. If the loop failed, this keeps `join` from waiting forever.
+    // Normally mpv is gone too. This keeps `join` from waiting forever if a message got lost.
     player.send(PlayerCommand::Quit);
     player.release_wake();
     while player.next_event().is_some() {}
@@ -148,6 +167,7 @@ fn file_argument() -> Option<String> {
 #[derive(Default)]
 struct App {
     player: OnceCell<PlayerClient>,
+    overlay: OnceCell<Overlay>,
     closing: Cell<bool>,
     failed: Cell<bool>,
     video_windows_logged: Cell<bool>,
@@ -156,6 +176,11 @@ struct App {
 impl App {
     fn handle(&self, host: HWND, event: HostEvent) {
         match event {
+            HostEvent::MoveFinished => {
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.release_pointer(host);
+                }
+            }
             HostEvent::CloseRequested => self.close(host),
             HostEvent::PlayerEvent => self.drain_player_events(host),
             HostEvent::MpvDestroyed => {
@@ -163,7 +188,7 @@ impl App {
                     error!("the player stopped unexpectedly, closing");
                     self.failed.set(true);
                 }
-                win32::destroy_host(host);
+                self.finish(host);
             }
             HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
@@ -183,22 +208,33 @@ impl App {
     /// Asks the mpv thread to quit. The window is destroyed once mpv is, on `MpvDestroyed`.
     fn close(&self, host: HWND) {
         let Some(player) = self.player.get() else {
-            win32::destroy_host(host);
+            self.finish(host);
             return;
         };
         if self.closing.replace(true) {
             // Only if `WM_APP_MPV_DESTROYED` got lost: never leave a window that can't be closed.
             if player.is_finished() {
-                win32::destroy_host(host);
+                self.finish(host);
             }
             return;
         }
         info!("closing");
         if !player.send(PlayerCommand::Quit) {
-            win32::destroy_host(host);
+            self.finish(host);
             return;
         }
         player.release_wake();
+    }
+
+    /// The end of the shutdown, with mpv gone.
+    fn finish(&self, host: HWND) {
+        if let Some(overlay) = self.overlay.get() {
+            overlay.close(host);
+        }
+        win32::destroy_host(host);
+        if let Err(err) = slint::quit_event_loop() {
+            error!(%err, "could not quit the event loop");
+        }
     }
 
     fn drain_player_events(&self, host: HWND) {

@@ -1,0 +1,130 @@
+//! The Slint side of the overlay window. Its Win32 side is in `platform::overlay`.
+
+use std::ffi::c_void;
+
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::dpi::PhysicalPosition;
+use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::winit::window::Window as WinitWindow;
+use slint::{
+    BackendSelector, CloseRequestResponse, ComponentHandle, LogicalPosition, PhysicalSize,
+    PlatformError,
+};
+use tracing::{error, warn};
+use windows::Win32::Foundation::HWND;
+
+use super::generated::OverlayWindow;
+use crate::platform::{overlay as platform, win32};
+
+pub struct Overlay {
+    component: OverlayWindow,
+}
+
+impl Overlay {
+    /// Sets up Slint and the overlay above `host`. Its window only gets created once the event loop
+    /// runs.
+    pub fn create(host: HWND) -> Result<Self, PlatformError> {
+        let bounds = win32::overlay_bounds(host);
+        let owner = host.0 as isize;
+        BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("skia".into())
+            .require_d3d()
+            .with_winit_window_attributes_hook(move |attributes| {
+                let attributes = attributes
+                    .with_active(false)
+                    .with_owner_window(owner)
+                    // winit's OLE drop target would keep WM_DROPFILES from arriving.
+                    .with_drag_and_drop(false);
+                match bounds {
+                    Some(rect) => {
+                        attributes.with_position(PhysicalPosition::new(rect.left, rect.top))
+                    }
+                    None => attributes,
+                }
+            })
+            .select()?;
+
+        let component = OverlayWindow::new()?;
+        if let Some(rect) = bounds {
+            // Without a size of its own, the window would first appear at its preferred size.
+            component.window().set_size(PhysicalSize::new(
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32,
+            ));
+        }
+        component.window().on_close_requested(move || {
+            win32::request_close(host);
+            CloseRequestResponse::KeepWindowShown
+        });
+        request_moves(&component, host);
+        attach_when_created(&component, host)?;
+        component.show()?;
+        Ok(Self { component })
+    }
+
+    /// Tells Slint that the button is up. The system's move loop swallowed the real release.
+    pub fn release_pointer(&self, host: HWND) {
+        // Outside the window, so that the end of a drag doesn't count as a click. This has to come
+        // first: the real message below would release inside the window.
+        let released = WindowEvent::PointerReleased {
+            position: LogicalPosition::new(-1.0, -1.0),
+            button: PointerEventButton::Left,
+        };
+        if let Err(err) = self.component.window().dispatch_event_with_result(released) {
+            warn!(%err, "could not release the pointer after a drag");
+        }
+        win32::release_overlay_button(host);
+    }
+
+    /// Takes the window off the screen. Call before destroying the host, which owns it.
+    pub fn close(&self, host: HWND) {
+        platform::detach(host);
+        if let Err(err) = self.component.hide() {
+            error!(%err, "could not hide the overlay");
+        }
+    }
+}
+
+/// Asks the host to move once the pointer is dragged beyond the system's threshold.
+fn request_moves(component: &OverlayWindow, host: HWND) {
+    let window = component.as_weak();
+    component.on_pointer_dragged(move |dx, dy| {
+        let Some(component) = window.upgrade() else {
+            return;
+        };
+        let scale = component.window().scale_factor();
+        let (limit_x, limit_y) = win32::drag_threshold(host);
+        if (dx * scale).abs() > limit_x as f32 || (dy * scale).abs() > limit_y as f32 {
+            // The move loop is modal, so it must not start in here, inside a Slint callback.
+            win32::request_move(host);
+        }
+    });
+}
+
+fn attach_when_created(component: &OverlayWindow, host: HWND) -> Result<(), PlatformError> {
+    let window = component.as_weak();
+    slint::spawn_local(async move {
+        let Some(component) = window.upgrade() else {
+            return;
+        };
+        match component.window().winit_window().await {
+            Ok(window) => attach(&window, host),
+            Err(err) => error!(%err, "the overlay window wasn't created"),
+        }
+    })
+    .map_err(|err| PlatformError::Other(err.to_string()))?;
+    Ok(())
+}
+
+fn attach(window: &WinitWindow, host: HWND) {
+    match window.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => {
+            platform::attach(host, HWND(handle.hwnd.get() as *mut c_void));
+        }
+        Ok(other) => error!(?other, "the overlay isn't a Win32 window"),
+        Err(err) => error!(%err, "the overlay has no window handle"),
+    }
+}

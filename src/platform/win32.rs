@@ -1,4 +1,4 @@
-//! The frameless host window, its video child, and the message loop.
+//! The frameless host window and its video child.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -13,16 +13,16 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+    HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, VIRTUAL_KEY, VK_ESCAPE, VK_F, VK_LEFT, VK_Q, VK_RIGHT,
-    VK_SPACE,
+    EnableWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, ReleaseCapture, VIRTUAL_KEY,
+    VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_Q, VK_RBUTTON, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
@@ -33,7 +33,8 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 
 pub const WM_APP_PLAYER_EVENT: u32 = WM_APP + 1;
 pub const WM_APP_MPV_DESTROYED: u32 = WM_APP + 2;
-// WM_APP + 3 is reserved for WM_APP_DRAG_MOVE (Phase 1b-ii).
+/// The overlay asks for the window to follow the mouse.
+const WM_APP_DRAG_MOVE: u32 = WM_APP + 3;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -48,6 +49,8 @@ pub enum HostEvent {
     TogglePause,
     SeekRelative(i32),
     OpenFile(String),
+    /// A move requested through [`request_move`] is over.
+    MoveFinished,
     CloseRequested,
     PlayerEvent,
     MpvDestroyed,
@@ -91,6 +94,7 @@ type EventHandler = Box<dyn Fn(HWND, HostEvent)>;
 /// window procedure is re-entered from inside many Win32 calls.
 struct HostState {
     video: Cell<HWND>,
+    overlay: Cell<Option<HWND>>,
     /// `Some` while in fullscreen: the style and placement to go back to.
     fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     /// Width / height that resizing keeps. `None` without video, when resizing is free.
@@ -126,6 +130,7 @@ impl HostWindow {
 
         let state = Rc::new(HostState {
             video: Cell::new(HWND::default()),
+            overlay: Cell::new(None),
             fullscreen: Cell::new(None),
             video_aspect: Cell::new(None),
             handler,
@@ -215,6 +220,10 @@ impl HostWindow {
         }
     }
 
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn notifier(&self) -> HostNotifier {
         HostNotifier(self.hwnd.0 as isize)
     }
@@ -225,23 +234,23 @@ impl HostWindow {
     }
 }
 
-/// Runs until `PostQuitMessage`, which destroying the host window triggers.
-pub fn run_message_loop() {
+pub fn is_window(hwnd: HWND) -> bool {
+    // SAFETY: accepts any handle.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Finishes a shutdown without Slint's event loop: runs until the host window is destroyed.
+pub fn run_until_destroyed(host: HWND) {
     let mut message = MSG::default();
-    loop {
-        // SAFETY: `message` is a valid MSG, and it was filled in whenever it is dispatched.
-        unsafe {
-            match GetMessageW(&mut message, None, 0, 0).0 {
-                0 => return,
-                -1 => {
-                    error!(err = %windows::core::Error::from_thread(), "GetMessageW failed");
-                    return;
-                }
-                _ => {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
+    // SAFETY: `message` is a valid MSG, and it was filled in whenever it is dispatched.
+    unsafe {
+        while is_window(host) {
+            if GetMessageW(&mut message, None, 0, 0).0 == -1 {
+                error!(err = %windows::core::Error::from_thread(), "GetMessageW failed");
+                return;
             }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
 }
@@ -253,12 +262,108 @@ pub fn destroy_host(host: HWND) {
     }
 }
 
+/// The host's state. `None` before its creation and after its destruction.
+fn host_state<'a>(host: HWND) -> Option<&'a HostState> {
+    // SAFETY: the value is null or the HostState that HostWindow keeps alive, and it is only ever
+    // shared. HostWindow resets it before releasing the state, which happens after the event loop.
+    unsafe { (GetWindowLongPtrW(host, GWLP_USERDATA) as *const HostState).as_ref() }
+}
+
 /// Sets the aspect ratio that resizing by the edges keeps. Call on the window's own thread.
 pub fn set_video_aspect(host: HWND, aspect: Option<f64>) {
-    // SAFETY: as in `handle_message`: null or the live HostState, only ever shared.
-    let state = unsafe { (GetWindowLongPtrW(host, GWLP_USERDATA) as *const HostState).as_ref() };
-    if let Some(state) = state {
+    if let Some(state) = host_state(host) {
         state.video_aspect.set(aspect);
+    }
+}
+
+/// Sets the window that is kept above the host, and returns the previous one.
+pub fn set_overlay(host: HWND, overlay: Option<HWND>) -> Option<HWND> {
+    let previous = host_state(host)?.overlay.replace(overlay);
+    sync_overlay(host);
+    previous
+}
+
+/// Moves the overlay to where the host is now.
+pub fn sync_overlay(host: HWND) {
+    let Some(overlay) = host_state(host).and_then(|state| state.overlay.get()) else {
+        return;
+    };
+    if let Some(bounds) = overlay_bounds(host) {
+        move_window(
+            overlay,
+            bounds,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+/// The overlay's bounds in screen coordinates: the client area without the resize borders, which
+/// stay exposed. `None` while the host is minimized, when there is nothing sensible to return.
+pub fn overlay_bounds(host: HWND) -> Option<RECT> {
+    let state = host_state(host)?;
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: the host has state, so it is valid, and both structs are writable.
+    let borderless = unsafe {
+        if IsIconic(host).as_bool() {
+            return None;
+        }
+        GetClientRect(host, &mut client).ok()?;
+        ClientToScreen(host, &mut origin).ok().ok()?;
+        state.fullscreen.get().is_some() || IsZoomed(host).as_bool()
+    };
+    let border = if borderless {
+        0
+    } else {
+        scale(RESIZE_BORDER_DIP, window_dpi(host))
+    };
+    inset(origin, client.right, client.bottom, border)
+}
+
+/// A rect at `origin`, reduced by `border` on every side. `None` if nothing remains.
+fn inset(origin: POINT, width: i32, height: i32, border: i32) -> Option<RECT> {
+    let rect = RECT {
+        left: origin.x + border,
+        top: origin.y + border,
+        right: origin.x + width - border,
+        bottom: origin.y + height - border,
+    };
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+/// How far the mouse may move with the button held, in pixels, before it counts as dragging.
+pub fn drag_threshold(host: HWND) -> (i32, i32) {
+    let dpi = window_dpi(host);
+    // SAFETY: no preconditions.
+    unsafe {
+        (
+            GetSystemMetricsForDpi(SM_CXDRAG, dpi),
+            GetSystemMetricsForDpi(SM_CYDRAG, dpi),
+        )
+    }
+}
+
+/// Lets the host follow the mouse until the button is released. [`HostEvent::MoveFinished`] follows.
+pub fn request_move(host: HWND) {
+    post(host, WM_APP_DRAG_MOVE);
+}
+
+/// Delivers the button release that the move loop swallowed. Without it, winit and Slint's adapter
+/// keep treating the button as held, and the pointer never counts as having left the overlay.
+pub fn release_overlay_button(host: HWND) {
+    if let Some(overlay) = host_state(host).and_then(|state| state.overlay.get()) {
+        post(overlay, WM_LBUTTONUP);
+    }
+}
+
+pub fn request_close(host: HWND) {
+    post(host, WM_CLOSE);
+}
+
+fn post(hwnd: HWND, message: u32) {
+    // SAFETY: a stale handle is reported as an error.
+    if let Err(err) = unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) } {
+        error!(%err, message, "PostMessageW failed");
     }
 }
 
@@ -376,9 +481,7 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         return None;
     }
 
-    // SAFETY: the value is null or the HostState that HostWindow keeps alive, and it is only ever
-    // shared. HostWindow resets it before releasing the state.
-    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState).as_ref()? };
+    let state = host_state(hwnd)?;
 
     match message {
         WM_NCCALCSIZE => {
@@ -404,6 +507,11 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             }
             Some(LRESULT(0))
         }
+        WM_WINDOWPOSCHANGED => {
+            sync_overlay(hwnd);
+            // DefWindowProcW sends WM_SIZE and WM_MOVE from here.
+            None
+        }
         WM_SIZING => {
             let aspect = state.video_aspect.get()?;
             // SAFETY: `lparam` points to the proposed window rect, which we may change.
@@ -419,6 +527,8 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
                 move_window(hwnd, suggested, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            // The resize border scales too, even if the window stays where it is.
+            sync_overlay(hwnd);
             Some(LRESULT(0))
         }
         WM_DISPLAYCHANGE => {
@@ -435,12 +545,12 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             let repeated = lparam.0 & (1 << 30) != 0;
             on_key(hwnd, state, VIRTUAL_KEY(wparam.0 as u16), repeated).then_some(LRESULT(0))
         }
-        // The video counts as caption, except in fullscreen.
+        // Only the resize borders get here, because the overlay covers the rest.
         WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
             // SAFETY: no preconditions.
             let focus = unsafe { GetFocus() };
             debug!(
-                "click on the video: host has keyboard focus: {}",
+                "click on the host: it has keyboard focus: {}",
                 focus == hwnd
             );
             None
@@ -464,9 +574,12 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             (state.handler)(hwnd, HostEvent::MpvDestroyed);
             Some(LRESULT(0))
         }
-        WM_DESTROY => {
-            // SAFETY: ends this thread's message loop.
-            unsafe { PostQuitMessage(0) };
+        WM_APP_DRAG_MOVE => {
+            if state.fullscreen.get().is_none() && is_primary_button_down() {
+                move_with_mouse(hwnd);
+                // The window may be gone by now, but its state isn't before the event loop ends.
+                (state.handler)(hwnd, HostEvent::MoveFinished);
+            }
             Some(LRESULT(0))
         }
         WM_NCDESTROY => {
@@ -476,6 +589,48 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         }
         _ => None,
     }
+}
+
+/// Asks the hardware: a posted message overtakes queued input, so for `GetKeyState` a button that
+/// was just released could still be down.
+fn is_primary_button_down() -> bool {
+    // SAFETY: no preconditions.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(i32::from(button.0)) < 0
+    }
+}
+
+/// Runs the system's move loop, as if the caption had been pressed. Returns when it ends.
+fn move_with_mouse(hwnd: HWND) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is writable and `hwnd` is valid. No state is borrowed mutably while the
+    // modal loop dispatches messages.
+    unsafe {
+        if let Err(err) = GetCursorPos(&mut cursor) {
+            error!(%err, "GetCursorPos failed");
+            return;
+        }
+        // winit captured the mouse for the overlay when the button went down.
+        if let Err(err) = ReleaseCapture() {
+            warn!(%err, "ReleaseCapture failed");
+        }
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            Some(WPARAM(HTCAPTION as usize)),
+            Some(pack_point(cursor)),
+        );
+    }
+}
+
+/// Screen coordinates in the form mouse messages carry them, which may be negative.
+fn pack_point(point: POINT) -> LPARAM {
+    LPARAM(((point.y as u16 as u32) << 16 | point.x as u16 as u32) as i32 as isize)
 }
 
 /// Returns whether the key is one of ours.
@@ -797,7 +952,7 @@ fn extend_frame(hwnd: HWND) {
 }
 
 /// For the cosmetic Windows 11 attributes, which all take a 32-bit value.
-fn set_dwm_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
+pub fn set_dwm_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
     // SAFETY: the pointer and size describe `value`.
     let result = unsafe {
         DwmSetWindowAttribute(
@@ -914,6 +1069,27 @@ mod tests {
         };
         let rect = lock_aspect(tiny, WMSZ_RIGHT, 4.0, (100, 50), (2000, 1000));
         assert_eq!((rect.right, rect.bottom), (200, 50));
+    }
+
+    #[test]
+    fn overlay_leaves_the_borders_free() {
+        let origin = POINT { x: -100, y: 50 };
+        let bounds = |width, height, border| {
+            inset(origin, width, height, border)
+                .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+        };
+        assert_eq!(bounds(1000, 600, 8), Some((-92, 58, 892, 642)));
+        assert_eq!(bounds(1000, 600, 0), Some((-100, 50, 900, 650)));
+        assert_eq!(bounds(16, 600, 8), None);
+        assert_eq!(bounds(0, 0, 0), None);
+    }
+
+    #[test]
+    fn packed_points_keep_their_sign() {
+        let packed = pack_point(POINT { x: -5, y: -300 }).0;
+        assert_eq!((packed as i16, (packed >> 16) as i16), (-5, -300));
+        let packed = pack_point(POINT { x: 1900, y: 7 }).0;
+        assert_eq!((packed as i16, (packed >> 16) as i16), (1900, 7));
     }
 
     #[test]

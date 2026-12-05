@@ -1,0 +1,30 @@
+// Floats over the video and receives all pointer input there. It has no size of its own: the host
+// window keeps its bounds in sync.
+export component OverlayWindow inherits Window {
+    title: "Laterna";
+    no-frame: true;
+    background: transparent;
+
+    // Called while the primary button is held, with the distance from where it was pressed.
+    callback pointer-dragged(dx: length, dy: length);
+
+    touch := TouchArea {
+        moved => {
+            if (self.pressed) {
+                root.pointer-dragged(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+            }
+        }
+    }
+
+    // Phase 1b-i test rectangle. The frame shows the overlay's exact bounds.
+    Rectangle {
+        border-width: 1px;
+        border-color: #ffffff80;
+    }
+
+    Rectangle {
+        width: min(320px, parent.width);
+        height: min(120px, parent.height);
+        background: touch.pressed ? #f59e0b80 : #3b82f680;
+    }
+}

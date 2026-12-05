@@ -17,5 +17,10 @@ fn main() -> ExitCode {
         "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
         manifest.display()
     );
+
+    if let Err(err) = slint_build::compile("ui/overlay.slint") {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

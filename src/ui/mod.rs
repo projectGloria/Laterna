@@ -1,0 +1,7 @@
+pub mod overlay;
+
+// Slint's generated code calls `unwrap`. It stays disallowed everywhere else.
+#[allow(clippy::unwrap_used)]
+mod generated {
+    slint::include_modules!();
+}
