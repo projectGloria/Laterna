@@ -99,7 +99,16 @@ fn run(api: MpvApi) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let overlay = match Overlay::create(window.hwnd()) {
+    let send = {
+        // Weak, because the app owns the overlay.
+        let app = Rc::downgrade(&app);
+        Box::new(move |command| {
+            if let Some(app) = app.upgrade() {
+                app.send(command);
+            }
+        })
+    };
+    let overlay = match Overlay::create(window.hwnd(), send) {
         Ok(overlay) => overlay,
         Err(err) => {
             error!(%err, "could not set up the overlay");
@@ -272,9 +281,24 @@ impl App {
                     self.closing.set(true);
                     player.release_wake();
                 }
-                PlayerEvent::Paused(paused) => debug!(?paused),
-                PlayerEvent::Duration(duration) => debug!(?duration),
-                PlayerEvent::TimePos(position) => trace!(?position),
+                PlayerEvent::Paused(paused) => {
+                    debug!(?paused);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_paused(paused.unwrap_or(false));
+                    }
+                }
+                PlayerEvent::Duration(duration) => {
+                    debug!(?duration);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_duration(duration);
+                    }
+                }
+                PlayerEvent::TimePos(position) => {
+                    trace!(?position);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_position(position);
+                    }
+                }
             }
         }
     }

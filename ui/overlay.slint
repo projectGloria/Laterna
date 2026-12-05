@@ -4,27 +4,145 @@ export component OverlayWindow inherits Window {
     title: "Laterna";
     no-frame: true;
     background: transparent;
+    // The HUD's layout must not keep the host from making the overlay smaller.
+    min-width: 0px;
+    min-height: 0px;
+
+    in property <bool> hud-visible: true;
+    in property <bool> playing;
+    // In seconds. The duration is 0 while it is unknown.
+    in property <float> position;
+    in property <float> duration;
+
+    out property <bool> pressed: touch.pressed || play.pressed || seek.pressed;
+    out property <bool> pointer-inside: touch.has-hover;
+    out property <length> pointer-x: touch.mouse-x;
+    out property <length> pointer-y: touch.mouse-y;
 
     // Called while the primary button is held, with the distance from where it was pressed.
     callback pointer-dragged(dx: length, dy: length);
+    callback toggle-fullscreen();
+    callback toggle-pause();
+    callback seek-to(seconds: float);
+    pure callback format-time(seconds: float) -> string;
 
+    // A single click on the video does nothing, so that a double click needs no delay.
     touch := TouchArea {
+        // Slint looks at this only when the pointer moves, see `Hud::hide`.
+        mouse-cursor: root.hud-visible ? default : none;
         moved => {
             if (self.pressed) {
                 root.pointer-dragged(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
             }
         }
-    }
+        double-clicked => {
+            root.toggle-fullscreen();
+        }
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up
+                && self.mouse-x >= 0 && self.mouse-x < self.width
+                && self.mouse-y >= 0 && self.mouse-y < self.height) {
+                root.toggle-pause();
+            }
+        }
 
-    // Phase 1b-i test rectangle. The frame shows the overlay's exact bounds.
-    Rectangle {
-        border-width: 1px;
-        border-color: #ffffff80;
-    }
+        // Inside the touch area, which this way notices the pointer over the HUD too.
+        Rectangle {
+            visible: root.hud-visible;
+            y: parent.height - self.height;
+            width: 100%;
+            height: 48px;
+            background: #000000b0;
 
-    Rectangle {
-        width: min(320px, parent.width);
-        height: min(120px, parent.height);
-        background: touch.pressed ? #f59e0b80 : #3b82f680;
+            // Placed by hand: in a layout, the bar's width would depend on the text next to it, which
+            // depends on where on the bar the pointer is.
+            play := TouchArea {
+                x: 4px;
+                width: 48px;
+                clicked => {
+                    root.toggle-pause();
+                }
+
+                Path {
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    fill: play.has-hover ? #ffffff : #ffffffd0;
+                    commands: root.playing
+                        ? "M 2 1 H 6 V 15 H 2 Z M 10 1 H 14 V 15 H 10 Z"
+                        : "M 3 1 L 15 8 L 3 15 Z";
+                }
+            }
+
+            Text {
+                x: 52px;
+                width: 56px;
+                horizontal-alignment: right;
+                text: root.format-time(seek.shown * root.duration);
+                visible: root.duration > 0 && seek.visible;
+                color: white;
+                font-size: 13px;
+            }
+
+            seek := TouchArea {
+                x: 120px;
+                width: max(parent.width - 204px, 0px);
+                // In a tiny window, there is only room for the button.
+                visible: root.width >= 300px;
+                // What the bar shows, from 0 to 1. While it is dragged, it follows the pointer.
+                property <float> pointed: clamp(self.mouse-x / max(self.width, 1px), 0, 1);
+                property <float> shown: self.pressed ? self.pointed
+                    : root.duration > 0 ? clamp(root.position / root.duration, 0, 1) : 0;
+
+                enabled: root.duration > 0;
+                // Unlike `clicked`, this also seeks when released beyond the ends of the bar. The
+                // press has to be remembered, because after the window was moved, a release can
+                // arrive here alone.
+                property <bool> held;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        self.held = event.button == PointerEventButton.left;
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        self.held = false;
+                    } else if (event.kind == PointerEventKind.up && self.held
+                        && event.button == PointerEventButton.left) {
+                        self.held = false;
+                        root.seek-to(self.pointed * root.duration);
+                    }
+                }
+
+                Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: #ffffff50;
+
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * seek.shown;
+                        border-radius: 2px;
+                        background: white;
+                    }
+                }
+
+                Rectangle {
+                    visible: seek.enabled;
+                    x: (parent.width - self.width) * seek.shown;
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: white;
+                }
+            }
+
+            Text {
+                x: parent.width - 72px;
+                width: 56px;
+                text: root.format-time(root.duration);
+                visible: root.duration > 0 && seek.visible;
+                color: white;
+                font-size: 13px;
+            }
+        }
     }
 }

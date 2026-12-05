@@ -1,6 +1,7 @@
 //! The Slint side of the overlay window. Its Win32 side is in `platform::overlay`.
 
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::winit_030::WinitWindowAccessor;
@@ -16,16 +17,19 @@ use tracing::{error, warn};
 use windows::Win32::Foundation::HWND;
 
 use super::generated::OverlayWindow;
+use super::hud::Hud;
+use crate::core::mpv::PlayerCommand;
 use crate::platform::{overlay as platform, win32};
 
 pub struct Overlay {
     component: OverlayWindow,
+    hud: Rc<Hud>,
 }
 
 impl Overlay {
     /// Sets up Slint and the overlay above `host`. Its window only gets created once the event loop
-    /// runs.
-    pub fn create(host: HWND) -> Result<Self, PlatformError> {
+    /// runs. The HUD controls the player through `send`.
+    pub fn create(host: HWND, send: Box<dyn Fn(PlayerCommand)>) -> Result<Self, PlatformError> {
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
         BackendSelector::new()
@@ -60,9 +64,16 @@ impl Overlay {
             CloseRequestResponse::KeepWindowShown
         });
         request_moves(&component, host);
+        // Posted, as the overlay must not be resized while Slint is handling one of its events.
+        component.on_toggle_fullscreen(move || win32::request_fullscreen_toggle(host));
+        let hud = Hud::create(&component, send);
         attach_when_created(&component, host)?;
         component.show()?;
-        Ok(Self { component })
+        Ok(Self { component, hud })
+    }
+
+    pub fn hud(&self) -> &Hud {
+        &self.hud
     }
 
     /// Tells Slint that the button is up. The system's move loop swallowed the real release.
@@ -77,6 +88,8 @@ impl Overlay {
             warn!(%err, "could not release the pointer after a drag");
         }
         win32::release_overlay_button(host);
+        // The host got all the movement so far.
+        self.hud.wake();
     }
 
     /// Takes the window off the screen. Call before destroying the host, which owns it.

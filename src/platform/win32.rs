@@ -35,6 +35,7 @@ pub const WM_APP_PLAYER_EVENT: u32 = WM_APP + 1;
 pub const WM_APP_MPV_DESTROYED: u32 = WM_APP + 2;
 /// The overlay asks for the window to follow the mouse.
 const WM_APP_DRAG_MOVE: u32 = WM_APP + 3;
+const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 4;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -348,12 +349,24 @@ pub fn request_move(host: HWND) {
     post(host, WM_APP_DRAG_MOVE);
 }
 
+pub fn request_fullscreen_toggle(host: HWND) {
+    post(host, WM_APP_TOGGLE_FULLSCREEN);
+}
+
 /// Delivers the button release that the move loop swallowed. Without it, winit and Slint's adapter
 /// keep treating the button as held, and the pointer never counts as having left the overlay.
 pub fn release_overlay_button(host: HWND) {
     if let Some(overlay) = host_state(host).and_then(|state| state.overlay.get()) {
         post(overlay, WM_LBUTTONUP);
     }
+}
+
+/// In screen coordinates. `None` while there is no access to the cursor.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is writable.
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    Some((cursor.x, cursor.y))
 }
 
 pub fn request_close(host: HWND) {
@@ -582,6 +595,10 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             }
             Some(LRESULT(0))
         }
+        WM_APP_TOGGLE_FULLSCREEN => {
+            toggle_fullscreen(hwnd, state);
+            Some(LRESULT(0))
+        }
         WM_NCDESTROY => {
             // SAFETY: this is the window's last message, so the state isn't needed any more.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
@@ -642,11 +659,7 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bo
         VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
         VK_Q => HostEvent::CloseRequested,
         VK_F => {
-            if state.fullscreen.get().is_some() {
-                leave_fullscreen(hwnd, state);
-            } else {
-                enter_fullscreen(hwnd, state);
-            }
+            toggle_fullscreen(hwnd, state);
             return true;
         }
         VK_ESCAPE => {
@@ -830,6 +843,14 @@ fn lock_aspect(rect: RECT, edge: u32, aspect: f64, min: (i32, i32), max: (i32, i
         fitted.bottom = rect.top + height;
     }
     fitted
+}
+
+fn toggle_fullscreen(hwnd: HWND, state: &HostState) {
+    if state.fullscreen.get().is_some() {
+        leave_fullscreen(hwnd, state);
+    } else {
+        enter_fullscreen(hwnd, state);
+    }
 }
 
 fn enter_fullscreen(hwnd: HWND, state: &HostState) {

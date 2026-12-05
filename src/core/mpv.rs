@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use tracing::{debug, error, info, warn};
@@ -17,10 +18,17 @@ use tracing::{debug, error, info, warn};
 use super::ffi::{self, MpvApi};
 use crate::platform::win32::{HostNotifier, VideoWindowId};
 
+/// mpv reports `time-pos` for every frame.
+const TIME_POS_INTERVAL: Duration = Duration::from_millis(250);
+
 pub enum PlayerCommand {
     LoadFile(String),
     TogglePause,
     SeekRelative(i32),
+    /// In seconds from the start.
+    SeekAbsolute(f64),
+    /// Asks for a [`PlayerEvent::TimePos`] right away.
+    RefreshTimePos,
     Quit,
 }
 
@@ -31,6 +39,7 @@ pub enum PlayerEvent {
     VideoConfigured,
     /// Width divided by height as displayed. `None` without video.
     VideoAspect(Option<f64>),
+    /// Sent a few times per second, and at once after a seek or when pausing or resuming.
     TimePos(Option<f64>),
     Duration(Option<f64>),
     Paused(Option<bool>),
@@ -266,6 +275,9 @@ struct Mpv<'a> {
     released: Receiver<Infallible>,
     file_loaded: Cell<bool>,
     output_checked: Cell<bool>,
+    /// From a seek command until playback restarts. Positions in between are outdated.
+    seeking: Cell<bool>,
+    time_pos_sent: Cell<Option<Instant>>,
 }
 
 impl Drop for Mpv<'_> {
@@ -299,6 +311,8 @@ impl<'a> Mpv<'a> {
             released,
             file_loaded: Cell::new(false),
             output_checked: Cell::new(false),
+            seeking: Cell::new(false),
+            time_pos_sent: Cell::new(None),
         };
         let wake = WakeHandle {
             ctx,
@@ -492,7 +506,9 @@ impl<'a> Mpv<'a> {
                     self.set_paused(false);
                 }
             }
-            PlayerCommand::TogglePause | PlayerCommand::SeekRelative(_)
+            PlayerCommand::TogglePause
+            | PlayerCommand::SeekRelative(_)
+            | PlayerCommand::SeekAbsolute(_)
                 if !self.file_loaded.get() =>
             {
                 debug!("ignoring a playback command: no file is loaded");
@@ -500,7 +516,7 @@ impl<'a> Mpv<'a> {
             PlayerCommand::TogglePause => {
                 if self.get_flag(c"eof-reached") == Some(true) {
                     // Unpausing here would reach the end again and pause at once.
-                    if self.command(&["seek", "0", "absolute"]).is_ok() {
+                    if self.seek("0", "absolute").is_ok() {
                         self.set_paused(false);
                     }
                 } else {
@@ -508,11 +524,42 @@ impl<'a> Mpv<'a> {
                 }
             }
             PlayerCommand::SeekRelative(seconds) => {
-                let _ = self.command(&["seek", &seconds.to_string(), "relative"]);
+                let _ = self.seek(&seconds.to_string(), "relative");
             }
+            PlayerCommand::SeekAbsolute(seconds) => {
+                let _ = self.seek(&format!("{seconds:.3}"), "absolute");
+            }
+            PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
         }
+    }
+
+    fn seek(&self, target: &str, mode: &str) -> Result<(), String> {
+        self.command(&["seek", target, mode])?;
+        self.seeking.set(true);
+        Ok(())
+    }
+
+    fn on_time_pos(&self, position: Option<f64>) {
+        let due = self
+            .time_pos_sent
+            .get()
+            .is_none_or(|sent| sent.elapsed() >= TIME_POS_INTERVAL);
+        if position.is_none() || (due && !self.seeking.get()) {
+            self.send_time_pos(position);
+        }
+    }
+
+    fn refresh_time_pos(&self) {
+        if !self.seeking.get() {
+            self.send_time_pos(self.get_double(c"time-pos"));
+        }
+    }
+
+    fn send_time_pos(&self, position: Option<f64>) {
+        self.time_pos_sent.set(Some(Instant::now()));
+        self.events.send(PlayerEvent::TimePos(position));
     }
 
     fn wait_event(&self, timeout: f64) -> Event {
@@ -583,6 +630,7 @@ impl<'a> Mpv<'a> {
             }
             Event::EndFile { reason, error } => {
                 self.file_loaded.set(false);
+                self.seeking.set(false);
                 if reason == ffi::MPV_END_FILE_REASON_ERROR {
                     error!("playback failed: {} ({error})", self.error_text(error));
                 } else {
@@ -594,8 +642,19 @@ impl<'a> Mpv<'a> {
                     .send(PlayerEvent::VideoAspect(self.video_aspect()));
                 self.log_pipeline();
             }
-            Event::PlaybackRestart => self.check_video_output(),
-            Event::Property(event) => self.events.send(event),
+            Event::PlaybackRestart => {
+                self.seeking.set(false);
+                self.refresh_time_pos();
+                self.check_video_output();
+            }
+            Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
+            Event::Property(event) => {
+                let pause_changed = matches!(event, PlayerEvent::Paused(_));
+                self.events.send(event);
+                if pause_changed {
+                    self.refresh_time_pos();
+                }
+            }
             Event::QueueOverflow => warn!("mpv's event queue overflowed, events were lost"),
             Event::None | Event::Shutdown | Event::Other => {}
         }
