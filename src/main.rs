@@ -3,7 +3,7 @@ mod platform;
 mod plugins;
 mod ui;
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -20,7 +20,7 @@ use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
 use crate::core::storage::{self, Storage};
 use crate::platform::win32::{self, Awake, HostEvent, HostWindow, Layout};
-use crate::plugins::{PluginEvent, PluginHost, Request};
+use crate::plugins::{PluginButton, PluginEvent, PluginHost, Request};
 use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
@@ -120,7 +120,15 @@ fn run(api: MpvApi) -> ExitCode {
             }
         })
     };
-    let overlay = match Overlay::create(window.hwnd(), send) {
+    let click = {
+        let app = Rc::downgrade(&app);
+        Box::new(move |index| {
+            if let Some(app) = app.upgrade() {
+                app.click_plugin_button(index);
+            }
+        })
+    };
+    let overlay = match Overlay::create(window.hwnd(), send, click) {
         Ok(overlay) => overlay,
         Err(err) => {
             error!(%err, "could not set up the overlay");
@@ -251,6 +259,8 @@ struct App {
     overlay: OnceCell<Overlay>,
     storage: OnceCell<Storage>,
     plugins: OnceCell<PluginHost>,
+    /// As the bar shows them.
+    plugin_buttons: RefCell<Vec<PluginButton>>,
     closing: Cell<bool>,
     failed: Cell<bool>,
     video_windows_logged: Cell<bool>,
@@ -375,7 +385,35 @@ impl App {
             match request {
                 Request::Player(command) => self.send(command),
                 Request::Keys(keys) => win32::set_plugin_keys(host, keys),
+                Request::Toast(toast) => {
+                    info!(target: "plugin", "[{}] toast: {}", toast.plugin, toast.text);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().show_toast(&toast.text, toast.duration);
+                    }
+                }
+                Request::Buttons(buttons) => {
+                    debug!(count = buttons.len(), "plugin buttons");
+                    if let Some(overlay) = self.overlay.get() {
+                        let labels = buttons.iter().map(|button| button.label.as_str().into());
+                        overlay.hud().set_plugin_buttons(labels.collect());
+                    }
+                    self.plugin_buttons.replace(buttons);
+                }
             }
+        }
+    }
+
+    fn click_plugin_button(&self, index: usize) {
+        let Some(plugins) = self.plugins.get() else {
+            return;
+        };
+        if let Some(button) = self.plugin_buttons.borrow().get(index) {
+            debug!(
+                plugin = button.plugin,
+                id = button.id,
+                "plugin button clicked"
+            );
+            plugins.click(button);
         }
     }
 

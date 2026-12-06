@@ -7,7 +7,7 @@ use std::time::Duration;
 use slint::platform::WindowEvent;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, LogicalPosition, Timer, TimerMode};
+use slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use tracing::{debug, warn};
 
 use super::generated::OverlayWindow;
@@ -15,6 +15,8 @@ use crate::core::mpv::PlayerCommand;
 use crate::platform::win32::{self, WindowMode};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a toast stays at most, as plugins ask for longer ones.
+const TOAST_LIMIT: Duration = Duration::from_secs(10);
 /// How long "Resumed at …" stays.
 const RESUMED_TIMEOUT: Duration = Duration::from_secs(5);
 /// What one notch of the mouse wheel changes the volume by.
@@ -29,6 +31,8 @@ pub struct Hud {
     idle: Timer,
     /// Hides "Resumed at …".
     resumed: Timer,
+    /// Hides the toast.
+    toast: Timer,
     /// The last known cursor position on the screen.
     cursor: Cell<Option<(i32, i32)>>,
     position: Cell<Option<f64>>,
@@ -43,6 +47,7 @@ impl Hud {
             send,
             idle: Timer::default(),
             resumed: Timer::default(),
+            toast: Timer::default(),
             cursor: Cell::new(None),
             position: Cell::new(None),
             duration: Cell::new(None),
@@ -160,6 +165,31 @@ impl Hud {
                     component.set_resumed_visible(false);
                 }
             });
+    }
+
+    /// Shows a plugin's message, in place of the one before.
+    pub fn show_toast(&self, text: &str, duration: Duration) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        component.set_toast_text(text.into());
+        component.set_toast_visible(true);
+        let weak = self.component.clone();
+        self.toast.start(
+            TimerMode::SingleShot,
+            duration.min(TOAST_LIMIT),
+            move || {
+                if let Some(component) = weak.upgrade() {
+                    component.set_toast_visible(false);
+                }
+            },
+        );
+    }
+
+    pub fn set_plugin_buttons(&self, labels: Vec<SharedString>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_plugin_buttons(ModelRc::new(VecModel::from(labels)));
+        }
     }
 
     pub fn hide_resumed(&self) {

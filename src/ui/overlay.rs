@@ -29,8 +29,12 @@ pub struct Overlay {
 
 impl Overlay {
     /// Sets up Slint and the overlay above `host`. Its window only gets created once the event loop
-    /// runs. The HUD controls the player through `send`.
-    pub fn create(host: HWND, send: Box<dyn Fn(PlayerCommand)>) -> Result<Self, PlatformError> {
+    /// runs. The HUD controls the player through `send`; `click` gets the index of a plugin's button.
+    pub fn create(
+        host: HWND,
+        send: Box<dyn Fn(PlayerCommand)>,
+        click: Box<dyn Fn(usize)>,
+    ) -> Result<Self, PlatformError> {
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
         BackendSelector::new()
@@ -74,6 +78,11 @@ impl Overlay {
         component.on_toggle_maximize(move || win32::request(host, WindowAction::ToggleMaximize));
         component.on_open_file(move || win32::request(host, WindowAction::OpenFile));
         component.on_close_window(move || win32::request_close(host));
+        component.on_plugin_button_clicked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                click(index);
+            }
+        });
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;

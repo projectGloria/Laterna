@@ -2,9 +2,9 @@
 //! changes. Plugins only get the API the prelude defines: no files, network or processes.
 //!
 //! QuickJS runtimes aren't `Send`, so they all live on this thread. The main thread forwards
-//! player events and bound keys here; plugins send player commands back, which the main thread
-//! passes on to mpv as it does the HUD's, and the keys they bind. What they store goes straight to
-//! the storage thread.
+//! player events, bound keys and button clicks here; plugins send back player commands, which the
+//! main thread passes on to mpv as it does the HUD's, toasts, and the keys and buttons they add.
+//! What they store goes straight to the storage thread.
 
 mod script;
 
@@ -94,7 +94,25 @@ impl PlayerState {
 enum Message {
     Event(PluginEvent),
     Key { key: KeyChord, repeat: bool },
+    Click { plugin: String, id: u32 },
     Quit,
+}
+
+/// A message for the user.
+pub struct Toast {
+    /// Which plugin it is from.
+    pub plugin: String,
+    pub text: String,
+    pub duration: Duration,
+}
+
+/// A plugin's button in the bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginButton {
+    pub plugin: String,
+    /// Unique within the plugin.
+    pub id: u32,
+    pub label: String,
 }
 
 /// What plugins ask of the main thread.
@@ -102,6 +120,9 @@ pub enum Request {
     Player(PlayerCommand),
     /// All the keys bound now.
     Keys(BTreeSet<KeyChord>),
+    Toast(Toast),
+    /// All the buttons now, in order.
+    Buttons(Vec<PluginButton>),
 }
 
 /// Sends requests to the main thread, with at most one window message pending at a time.
@@ -180,6 +201,14 @@ impl PluginHost {
         let _ = self.messages.send(Message::Key { key, repeat });
     }
 
+    /// One of the plugins' buttons was clicked.
+    pub fn click(&self, button: &PluginButton) {
+        let _ = self.messages.send(Message::Click {
+            plugin: button.plugin.clone(),
+            id: button.id,
+        });
+    }
+
     /// Call before reading the requests, so that a request sent meanwhile posts a new message.
     pub fn clear_wakeup_flag(&self) {
         self.pending.store(false, Ordering::Release);
@@ -247,6 +276,7 @@ fn plugin_thread(messages: Receiver<Message>, services: Services) {
         state: PlayerState::default(),
         services,
         keys: BTreeSet::new(),
+        buttons: Vec::new(),
     };
     plugins.rescan();
     let mut reload_at = None;
@@ -256,6 +286,7 @@ fn plugin_thread(messages: Receiver<Message>, services: Services) {
             recv(messages) -> message => match message {
                 Ok(Message::Event(event)) => plugins.dispatch(&event),
                 Ok(Message::Key { key, repeat }) => plugins.key(key, repeat),
+                Ok(Message::Click { plugin, id }) => plugins.click(&plugin, id),
                 Ok(Message::Quit) | Err(_) => break,
             },
             recv(changes) -> change => match change {
@@ -304,8 +335,9 @@ struct Plugins {
     loaded: BTreeMap<String, Entry>,
     state: PlayerState,
     services: Services,
-    /// The keys the main thread was last told about.
+    /// The keys and buttons the main thread was last told about.
     keys: BTreeSet<KeyChord>,
+    buttons: Vec<PluginButton>,
 }
 
 impl Plugins {
@@ -351,7 +383,7 @@ impl Plugins {
             }
             self.loaded.insert(name, Entry { stamp, plugin });
         }
-        self.sync_keys();
+        self.sync();
     }
 
     /// The `*.js` files in the folder.
@@ -437,7 +469,7 @@ impl Plugins {
                 }
             }
         }
-        self.sync_keys();
+        self.sync();
     }
 
     /// Calls the handlers bound to the key, in every plugin that bound it.
@@ -456,11 +488,47 @@ impl Plugins {
                 }
             }
         }
-        self.sync_keys();
+        self.sync();
     }
 
-    /// Tells the main thread which keys to send here, if that changed.
-    fn sync_keys(&mut self) {
+    fn click(&mut self, name: &str, id: u32) {
+        let Some(entry) = self.loaded.get_mut(name) else {
+            return;
+        };
+        // The button may be gone by now.
+        let Some(plugin) = entry.plugin.as_ref().filter(|plugin| plugin.has_button(id)) else {
+            return;
+        };
+        if let Err(failure) = plugin.click(id) {
+            report(name, &failure, "handling a click");
+            if matches!(failure, Failure::TimedOut) {
+                entry.plugin = None;
+            }
+        }
+        self.sync();
+    }
+
+    /// Tells the main thread about keys and buttons, if they changed.
+    fn sync(&mut self) {
+        let buttons: Vec<PluginButton> = self
+            .loaded
+            .iter()
+            .filter_map(|(name, entry)| Some((name, entry.plugin.as_ref()?)))
+            .flat_map(|(name, plugin)| {
+                plugin
+                    .buttons()
+                    .into_iter()
+                    .map(|(id, label)| PluginButton {
+                        plugin: name.clone(),
+                        id,
+                        label,
+                    })
+            })
+            .collect();
+        if buttons != self.buttons {
+            self.buttons.clone_from(&buttons);
+            self.services.requests.send(Request::Buttons(buttons));
+        }
         let keys: BTreeSet<KeyChord> = self
             .loaded
             .values()

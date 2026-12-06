@@ -38,6 +38,30 @@ component BarButton inherits TouchArea {
     }
 }
 
+// A plugin's button on the bar: its label, on a faint background so that it reads as a button.
+component PluginButton inherits TouchArea {
+    in property <string> label;
+    preferred-width: min(text.preferred-width + 20px, 160px);
+    horizontal-stretch: 0;
+    height: 28px;
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.pressed ? #ffffff40 : root.has-hover ? #ffffff2c : #ffffff14;
+    }
+
+    text := Text {
+        x: 10px;
+        width: parent.width - 20px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        text: root.label;
+        overflow: elide;
+        color: root.has-hover ? #ffffff : #ffffffe0;
+        font-size: 12px;
+    }
+}
+
 // A caption button as Windows draws them: 46 by 32, with a 10px glyph.
 component CaptionButton inherits TouchArea {
     in property <string> glyph;
@@ -85,6 +109,11 @@ export component OverlayWindow inherits Window {
     // "Resumed at …", shown for a while after a file picks up where it was left.
     in property <bool> resumed-visible;
     in property <string> resumed-text;
+    // A plugin's message, shown for a while.
+    in property <bool> toast-visible;
+    in property <string> toast-text;
+    // The labels of the plugins' buttons.
+    in property <[string]> plugin-buttons;
 
     out property <bool> pressed: touch.pressed || play.pressed || seek.pressed || mute.pressed
         || volume-bar.pressed || open.pressed || pip-button.pressed || fullscreen-button.pressed
@@ -108,6 +137,7 @@ export component OverlayWindow inherits Window {
     // The wheel's distance, 60px a notch, positive away from the user.
     callback volume-scrolled(delta: length);
     callback start-over();
+    callback plugin-button-clicked(index: int);
     pure callback format-time(seconds: float) -> string;
 
     // A single click on the video does nothing, so that a double click needs no delay.
@@ -195,6 +225,28 @@ export component OverlayWindow inherits Window {
             }
         }
 
+        // Above the HUD's top bar, and like the video, it lets clicks through.
+        Rectangle {
+            visible: root.toast-visible;
+            x: (parent.width - self.width) / 2;
+            y: 56px;
+            width: min(toast-label.preferred-width + 32px, parent.width - 24px);
+            height: 32px;
+            border-radius: 16px;
+            background: #000000c0;
+
+            toast-label := Text {
+                x: 16px;
+                width: parent.width - 32px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                text: root.toast-text;
+                overflow: elide;
+                color: white;
+                font-size: 13px;
+            }
+        }
+
         resumed := TouchArea {
             visible: root.resumed-visible;
             x: 12px;
@@ -251,6 +303,11 @@ export component OverlayWindow inherits Window {
             // has room only for playing and seeking, a medium one has no volume slider.
             property <bool> wide: root.width >= 640px;
             property <length> right-width: root.width < 360px ? 0px : self.wide ? 252px : 164px;
+            // The plugins' buttons, between the seekbar and the controls on the right. They show
+            // only when the seekbar keeps enough room, all of them or none.
+            property <length> plugins-width: self.wide && root.plugin-buttons.length > 0
+                && plugin-row.preferred-width <= self.width - 560px
+                ? plugin-row.preferred-width + 8px : 0px;
 
             // Placed by hand: in a layout, the bar's width would depend on the text next to it, which
             // depends on where on the bar the pointer is.
@@ -285,7 +342,7 @@ export component OverlayWindow inherits Window {
 
             seek := TouchArea {
                 x: 120px;
-                width: max(parent.width - 204px - parent.right-width, 0px);
+                width: max(parent.width - 204px - parent.right-width - parent.plugins-width, 0px);
                 // In a tiny window, there is only room for the button.
                 visible: root.width >= 300px;
                 // What the bar shows, from 0 to 1. While it is dragged, it follows the pointer.
@@ -334,12 +391,28 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
-                x: parent.width - parent.right-width - 72px;
+                x: parent.width - parent.right-width - parent.plugins-width - 72px;
                 width: 56px;
                 text: root.format-time(root.duration);
                 visible: root.duration > 0 && seek.visible;
                 color: white;
                 font-size: 13px;
+            }
+
+            plugin-row := HorizontalLayout {
+                visible: parent.plugins-width > 0;
+                x: parent.width - parent.right-width - parent.plugins-width;
+                y: (parent.height - 28px) / 2;
+                width: self.preferred-width;
+                height: 28px;
+                spacing: 4px;
+
+                for label[index] in root.plugin-buttons: PluginButton {
+                    label: label;
+                    clicked => {
+                        root.plugin-button-clicked(index);
+                    }
+                }
             }
 
             Rectangle {

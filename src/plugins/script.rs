@@ -13,7 +13,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
 use tracing::{debug, error, info, warn};
 
-use super::{PlayerState, PluginEvent, Request, Services};
+use super::{PlayerState, PluginEvent, Request, Services, Toast};
 use crate::core::mpv::PlayerCommand;
 use crate::core::storage::Storage;
 use crate::platform::keys::KeyChord;
@@ -36,6 +36,14 @@ const STORAGE_VALUE_LIMIT: usize = 64 << 10;
 const STORAGE_LIMIT: usize = 1 << 20;
 /// How many storage changes one call into a plugin may make.
 const WRITE_LIMIT: u32 = 1000;
+/// In characters. Longer toasts are cut.
+const TOAST_LIMIT: usize = 200;
+/// How long a toast may stay, in seconds.
+const TOAST_SECONDS: (f64, f64) = (1.0, 10.0);
+/// How many buttons one plugin may add to the bar.
+const BUTTON_LIMIT: usize = 4;
+/// In characters.
+const LABEL_LIMIT: usize = 24;
 
 /// Why a plugin can't go on.
 pub enum Failure {
@@ -63,6 +71,13 @@ struct Store {
     bytes: Cell<usize>,
 }
 
+/// The plugin's buttons in the bar, in the order it added them.
+#[derive(Default)]
+struct Buttons {
+    list: RefCell<Vec<(u32, String)>>,
+    next_id: Cell<u32>,
+}
+
 pub struct Plugin {
     // Fields drop in order: the function holds the context, and both need the runtime.
     dispatch: Persistent<Function<'static>>,
@@ -70,6 +85,7 @@ pub struct Plugin {
     _runtime: Runtime,
     limits: Rc<Limits>,
     keys: Rc<RefCell<BTreeSet<KeyChord>>>,
+    buttons: Rc<Buttons>,
 }
 
 impl Plugin {
@@ -108,6 +124,7 @@ impl Plugin {
         let context = Context::full(&runtime).map_err(error)?;
         let plugin_name: Rc<str> = name.into();
         let keys = Rc::new(RefCell::new(BTreeSet::new()));
+        let buttons = Rc::new(Buttons::default());
         let data: Option<BTreeMap<String, String>> = data.map(|data| data.into_iter().collect());
         let store = Rc::new(Store {
             plugin: Rc::clone(&plugin_name),
@@ -121,8 +138,15 @@ impl Plugin {
         });
         let dispatch = limits.guard(|| {
             context.with(|ctx| {
-                let native = native(&ctx, &plugin_name, services, &limits, &keys, &store)
-                    .map_err(|err| describe(&ctx, err))?;
+                let shared = Shared {
+                    plugin: &plugin_name,
+                    services,
+                    limits: &limits,
+                    keys: &keys,
+                    store: &store,
+                    buttons: &buttons,
+                };
+                let native = native(&ctx, &shared).map_err(|err| describe(&ctx, err))?;
                 let initial = snapshot(&ctx, state).map_err(|err| describe(&ctx, err))?;
                 let mut options = EvalOptions::default();
                 options.filename = Some("laterna-prelude.js".to_owned());
@@ -148,6 +172,7 @@ impl Plugin {
             _runtime: runtime,
             limits,
             keys,
+            buttons,
         })
     }
 
@@ -162,6 +187,23 @@ impl Plugin {
 
     pub fn keys(&self) -> Vec<KeyChord> {
         self.keys.borrow().iter().copied().collect()
+    }
+
+    pub fn buttons(&self) -> Vec<(u32, String)> {
+        self.buttons.list.borrow().clone()
+    }
+
+    pub fn has_button(&self, id: u32) -> bool {
+        self.buttons
+            .list
+            .borrow()
+            .iter()
+            .any(|(button, _)| *button == id)
+    }
+
+    /// Calls the handler of one of its buttons.
+    pub fn click(&self, id: u32) -> Result<(), Failure> {
+        self.call(|ctx| Ok(("click", Value::new_int(ctx.clone(), id as i32))))
     }
 
     /// Calls the handler bound to the key.
@@ -262,7 +304,40 @@ impl Store {
     }
 }
 
+/// Cuts a text longer than `limit` characters, and marks where.
+fn cut(text: String, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// A button's label: trimmed, on one line, and not empty.
+fn check_label(ctx: &Ctx<'_>, label: String) -> rquickjs::Result<String> {
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let length = label.chars().count();
+    if length == 0 || length > LABEL_LIMIT {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("labels must have 1 to {LABEL_LIMIT} characters"),
+        ));
+    }
+    Ok(label)
+}
+
 impl Limits {
+    fn count_command(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        let count = self.commands.get() + 1;
+        if count > COMMAND_LIMIT {
+            return Err(Exception::throw_range(
+                ctx,
+                "too many player and UI commands in one call",
+            ));
+        }
+        self.commands.set(count);
+        Ok(())
+    }
+
     /// Runs a call into the plugin under the time and command limits.
     fn guard<R>(&self, call: impl FnOnce() -> R) -> R {
         self.deadline.set(Some(Instant::now() + TIME_LIMIT));
@@ -289,28 +364,32 @@ fn drain_jobs(ctx: &Ctx<'_>) -> Result<(), String> {
     })
 }
 
+/// What the native functions share with the plugin.
+struct Shared<'a> {
+    plugin: &'a Rc<str>,
+    services: &'a Services,
+    limits: &'a Rc<Limits>,
+    keys: &'a Rc<RefCell<BTreeSet<KeyChord>>>,
+    store: &'a Rc<Store>,
+    buttons: &'a Rc<Buttons>,
+}
+
 /// The functions the prelude builds the plugin's API on.
-fn native<'js>(
-    ctx: &Ctx<'js>,
-    plugin: &Rc<str>,
-    services: &Services,
-    limits: &Rc<Limits>,
-    keys: &Rc<RefCell<BTreeSet<KeyChord>>>,
-    store: &Rc<Store>,
-) -> rquickjs::Result<Object<'js>> {
+fn native<'js>(ctx: &Ctx<'js>, shared: &Shared<'_>) -> rquickjs::Result<Object<'js>> {
+    let Shared {
+        plugin,
+        services,
+        limits,
+        keys,
+        store,
+        buttons,
+    } = *shared;
     let native = Object::new(ctx.clone())?;
     let command = {
         let requests = services.requests.clone();
         let limits = Rc::clone(limits);
         move |ctx: Ctx<'js>, name: String, number: f64, text: String| -> rquickjs::Result<()> {
-            let count = limits.commands.get() + 1;
-            if count > COMMAND_LIMIT {
-                return Err(Exception::throw_range(
-                    &ctx,
-                    "too many player commands in one call",
-                ));
-            }
-            limits.commands.set(count);
+            limits.count_command(&ctx)?;
             let command = player_command(&name, number, text)
                 .map_err(|message| Exception::throw_type(&ctx, &message))?;
             requests.send(Request::Player(command));
@@ -378,13 +457,72 @@ fn native<'js>(
         move |ctx: Ctx<'js>| store.clear().map_err(|err| thrown(&ctx, err))
     };
     native.set("storageClear", Function::new(ctx.clone(), storage_clear)?)?;
+    let toast = {
+        let requests = services.requests.clone();
+        let limits = Rc::clone(limits);
+        let plugin = Rc::clone(plugin);
+        move |ctx: Ctx<'js>, text: String, seconds: f64| -> rquickjs::Result<()> {
+            limits.count_command(&ctx)?;
+            requests.send(Request::Toast(Toast {
+                plugin: plugin.to_string(),
+                text: cut(text, TOAST_LIMIT),
+                duration: Duration::from_secs_f64(seconds.clamp(TOAST_SECONDS.0, TOAST_SECONDS.1)),
+            }));
+            Ok(())
+        }
+    };
+    native.set("toast", Function::new(ctx.clone(), toast)?)?;
+    let add_button = {
+        let buttons = Rc::clone(buttons);
+        move |ctx: Ctx<'js>, label: String| -> rquickjs::Result<u32> {
+            let label = check_label(&ctx, label)?;
+            let mut list = buttons.list.borrow_mut();
+            if list.len() >= BUTTON_LIMIT {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    &format!("a plugin may add {BUTTON_LIMIT} buttons"),
+                ));
+            }
+            let id = buttons.next_id.get();
+            buttons.next_id.set(id.wrapping_add(1));
+            list.push((id, label));
+            Ok(id)
+        }
+    };
+    native.set("addButton", Function::new(ctx.clone(), add_button)?)?;
+    let set_button_label = {
+        let buttons = Rc::clone(buttons);
+        move |ctx: Ctx<'js>, id: u32, label: String| -> rquickjs::Result<()> {
+            let label = check_label(&ctx, label)?;
+            if let Some((_, old)) = buttons
+                .list
+                .borrow_mut()
+                .iter_mut()
+                .find(|(button, _)| *button == id)
+            {
+                *old = label;
+            }
+            Ok(())
+        }
+    };
+    native.set(
+        "setButtonLabel",
+        Function::new(ctx.clone(), set_button_label)?,
+    )?;
+    let remove_button = {
+        let buttons = Rc::clone(buttons);
+        move |id: u32| {
+            buttons
+                .list
+                .borrow_mut()
+                .retain(|(button, _)| *button != id)
+        }
+    };
+    native.set("removeButton", Function::new(ctx.clone(), remove_button)?)?;
     let log = {
         let plugin = Rc::clone(plugin);
         move |level: i32, text: String| {
-            let text = match text.char_indices().nth(LOG_LIMIT) {
-                Some((end, _)) => format!("{}…", &text[..end]),
-                None => text,
-            };
+            let text = cut(text, LOG_LIMIT);
             match level {
                 0 => debug!(target: "plugin", "[{plugin}] {text}"),
                 1 => info!(target: "plugin", "[{plugin}] {text}"),

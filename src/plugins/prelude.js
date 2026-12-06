@@ -1,7 +1,7 @@
 // Runs first in every plugin's context, before the plugin itself. It gets the native functions,
 // which stay private to this closure, and the player's current state. It defines the globals
-// `player`, `keys`, `storage` and `console`, and returns the function that events are dispatched
-// to.
+// `player`, `keys`, `storage`, `ui` and `console`, and returns the function that events are
+// dispatched to.
 (function (native, initial) {
     "use strict";
 
@@ -186,6 +186,35 @@
         },
     });
 
+    // By the id `native.addButton` gives.
+    const buttons = new Map();
+    const ui = Object.freeze({
+        /** Shows a short message over the video, for 1 to 10 seconds. */
+        toast(message, seconds = 3) {
+            native.toast(text(message), finite(seconds, "seconds"));
+        },
+        /** Adds a button to the bar, which calls `handler()` when clicked. */
+        addButton(label, handler) {
+            if (typeof handler !== "function") {
+                throw new TypeError("handler must be a function");
+            }
+            const id = native.addButton(string(label, "label"));
+            buttons.set(id, handler);
+            return Object.freeze({
+                setLabel(label) {
+                    if (buttons.has(id)) {
+                        native.setButtonLabel(id, string(label, "label"));
+                    }
+                },
+                remove() {
+                    if (buttons.delete(id)) {
+                        native.removeButton(id);
+                    }
+                },
+            });
+        },
+    });
+
     const print =
         (level) =>
         (...values) =>
@@ -201,6 +230,7 @@
     Object.defineProperty(globalThis, "player", { value: player, enumerable: true });
     Object.defineProperty(globalThis, "keys", { value: keys, enumerable: true });
     Object.defineProperty(globalThis, "storage", { value: storage, enumerable: true });
+    Object.defineProperty(globalThis, "ui", { value: ui, enumerable: true });
     Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
 
     return function dispatch(event, value) {
@@ -211,6 +241,17 @@
                     handler(Object.freeze(value));
                 } catch (error) {
                     native.log(3, `the handler for ${value.key} failed: ${text(error)}`);
+                }
+            }
+            return;
+        }
+        if (event === "click") {
+            const handler = buttons.get(value);
+            if (handler !== undefined) {
+                try {
+                    handler();
+                } catch (error) {
+                    native.log(3, `a button's handler failed: ${text(error)}`);
                 }
             }
             return;
