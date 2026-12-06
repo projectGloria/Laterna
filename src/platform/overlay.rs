@@ -4,9 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, HDROP, RemoveWindowSubclass, SetWindowSubclass,
@@ -42,11 +40,6 @@ pub fn attach(host: HWND, overlay: HWND) {
         }
         DragAcceptFiles(overlay, true);
     }
-    win32::set_dwm_attribute(
-        overlay,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_DONOTROUND.0 as u32,
-    );
     win32::set_dwm_attribute(overlay, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
     win32::set_overlay(host, Some(overlay));
 
@@ -122,6 +115,10 @@ fn handle_message(
             styles.styleNew &= !WS_EX_APPWINDOW.0;
             None
         }
+        // Let the host handle resizing along its outer edges even though the overlay covers the
+        // full client area.
+        WM_NCHITTEST => win32::is_resize_border(host, lparam)
+            .then_some(LRESULT(HTTRANSPARENT as i32 as isize)),
         WM_MOUSEACTIVATE => {
             activate_host(host);
             Some(LRESULT(MA_NOACTIVATE as isize))

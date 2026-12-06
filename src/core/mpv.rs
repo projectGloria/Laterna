@@ -21,8 +21,49 @@ use crate::platform::win32::{HostNotifier, VideoWindowId};
 
 /// mpv reports `time-pos` for every frame.
 const TIME_POS_INTERVAL: Duration = Duration::from_millis(250);
+/// How often cache duration updates are forwarded while buffering.
+const CACHE_INTERVAL: Duration = Duration::from_millis(500);
 /// How often progress is saved during playback, in case Laterna doesn't get to save it on exit.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg",
+    "ogv", "3gp", "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "wma",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    Current,
+    Playlist,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Current,
+            Self::Current => Self::Playlist,
+            Self::Playlist => Self::Off,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Current => 1,
+            Self::Playlist => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Repeat: Off",
+            Self::Current => "Repeat: Current",
+            Self::Playlist => "Repeat: Playlist",
+        }
+    }
+}
 
 pub enum PlayerCommand {
     LoadFile(String),
@@ -49,6 +90,10 @@ pub enum PlayerCommand {
     AdjustVolume(f64),
     ToggleMute,
     SetMute(bool),
+    PlaylistPrev,
+    PlaylistNext,
+    SetSpeed(f64),
+    CycleRepeat,
     Quit,
 }
 
@@ -93,6 +138,8 @@ pub enum PlayerEvent {
     VideoConfigured,
     /// Width divided by height as displayed. `None` without video.
     VideoAspect(Option<f64>),
+    /// Active output video dimensions `(width, height)`. `None` without video.
+    VideoResolution(Option<(u32, u32)>),
     /// Sent a few times per second, and at once after a seek or when pausing or resuming.
     TimePos(Option<f64>),
     Duration(Option<f64>),
@@ -106,6 +153,14 @@ pub enum PlayerEvent {
     Tracks(Vec<Track>),
     /// The loaded file starts where it was left, at this many seconds.
     Resumed(f64),
+    /// Playback speed multiplier (e.g. 1.0, 1.5, 2.0).
+    Speed(Option<f64>),
+    /// Active repeat mode.
+    Repeat(RepeatMode),
+    /// Network demuxer cache duration in seconds, or `None` for local/uncached media.
+    CacheDuration(Option<f64>),
+    /// Whether the playlist has more than one item (enables prev/next buttons).
+    HasPlaylist(bool),
     /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
     Exiting,
 }
@@ -330,6 +385,8 @@ const ID_VOLUME: u64 = 4;
 const ID_MUTE: u64 = 5;
 const ID_MEDIA_TITLE: u64 = 6;
 const ID_TRACK_LIST: u64 = 7;
+const ID_SPEED: u64 = 8;
+const ID_CACHE_DURATION: u64 = 9;
 
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
@@ -367,6 +424,8 @@ struct Mpv<'a> {
     /// From a seek command until playback restarts. Positions in between are outdated.
     seeking: Cell<bool>,
     time_pos_sent: Cell<Option<Instant>>,
+    cache_sent: Cell<Option<Instant>>,
+    repeat: Cell<RepeatMode>,
     storage: Storage,
     /// The file that is loaded, for the watch history.
     current: RefCell<Option<Current>>,
@@ -421,6 +480,8 @@ impl<'a> Mpv<'a> {
             output_checked: Cell::new(false),
             seeking: Cell::new(false),
             time_pos_sent: Cell::new(None),
+            cache_sent: Cell::new(None),
+            repeat: Cell::new(RepeatMode::Off),
             storage,
             current: RefCell::new(None),
             resuming: Cell::new(None),
@@ -488,6 +549,10 @@ impl<'a> Mpv<'a> {
             (c"volume-max", c"100"),
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
+            (c"sub-font", c"Montserrat"),
+            (c"sub-bold", c"yes"),
+            (c"osd-font", c"Montserrat"),
+            (c"osd-bold", c"yes"),
         ] {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
@@ -547,6 +612,12 @@ impl<'a> Mpv<'a> {
             (ID_MEDIA_TITLE, c"media-title", ffi::MPV_FORMAT_STRING),
             // Read with `track-list/…` when it changes.
             (ID_TRACK_LIST, c"track-list", ffi::MPV_FORMAT_NONE),
+            (ID_SPEED, c"speed", ffi::MPV_FORMAT_DOUBLE),
+            (
+                ID_CACHE_DURATION,
+                c"demuxer-cache-duration",
+                ffi::MPV_FORMAT_DOUBLE,
+            ),
         ] {
             // SAFETY: `ctx` is valid and `name` is a C string.
             let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
@@ -652,6 +723,7 @@ impl<'a> Mpv<'a> {
                 self.stream.replace(None);
                 info!("loading {path}{}", resume_text(resume));
                 self.load(&path, &options, resume);
+                self.populate_folder_playlist(&path);
             }
             PlayerCommand::LoadStream(stream) => {
                 self.save_progress();
@@ -748,9 +820,82 @@ impl<'a> Mpv<'a> {
             PlayerCommand::SetMute(muted) => {
                 let _ = self.command(&["set", "mute", if muted { "yes" } else { "no" }]);
             }
+            PlayerCommand::PlaylistPrev => {
+                let _ = self.command(&["playlist-prev", "weak"]);
+            }
+            PlayerCommand::PlaylistNext => {
+                let _ = self.command(&["playlist-next", "weak"]);
+            }
+            PlayerCommand::SetSpeed(speed) => {
+                let clamped = speed.clamp(0.25, 4.0);
+                let _ = self.command(&["set", "speed", &format!("{clamped:.2}")]);
+            }
+            PlayerCommand::CycleRepeat => {
+                let next = self.repeat.get().next();
+                self.repeat.set(next);
+                let (loop_file, loop_playlist) = match next {
+                    RepeatMode::Off => ("no", "no"),
+                    RepeatMode::Current => ("inf", "no"),
+                    RepeatMode::Playlist => ("no", "inf"),
+                };
+                let _ = self.command(&["set", "loop-file", loop_file]);
+                let _ = self.command(&["set", "loop-playlist", loop_playlist]);
+                self.events.send(PlayerEvent::Repeat(next));
+            }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
         }
+    }
+
+    /// Adds sibling media files in the same folder to mpv's playlist in natural order.
+    fn populate_folder_playlist(&self, path: &str) {
+        let current = std::path::Path::new(path);
+        let Some(dir) = current.parent() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|p| p.is_file() && is_media_file(p))
+            .collect();
+        if files.len() <= 1 {
+            self.events.send(PlayerEvent::HasPlaylist(false));
+            return;
+        }
+        files.sort_by(|a, b| {
+            let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            natural_cmp(a_name, b_name)
+        });
+        let current_name = current.file_name().map(|n| n.to_ascii_lowercase());
+        let Some(index) = files
+            .iter()
+            .position(|p| p.file_name().map(|n| n.to_ascii_lowercase()) == current_name)
+        else {
+            return;
+        };
+        // Append files after the current item.
+        for file in &files[index + 1..] {
+            if let Some(s) = file.to_str() {
+                let _ = self.command(&["loadfile", s, "append"]);
+            }
+        }
+        // Prepend files before the current item, preserving their natural order.
+        for (insert_at, file) in files[..index].iter().enumerate() {
+            if let Some(s) = file.to_str() {
+                let count_before = self.get_int(c"playlist-count").unwrap_or(0);
+                if self.command(&["loadfile", s, "append"]).is_ok() {
+                    let from = count_before.to_string();
+                    let to = insert_at.to_string();
+                    let _ = self.command(&["playlist-move", &from, &to]);
+                }
+            }
+        }
+        let count = self.get_int(c"playlist-count").unwrap_or(0);
+        self.events.send(PlayerEvent::HasPlaylist(count > 1));
     }
 
     /// Replaces the file. `resume` is reported once it has loaded.
@@ -865,6 +1010,24 @@ impl<'a> Mpv<'a> {
         self.events.send(PlayerEvent::TimePos(position));
     }
 
+    fn on_cache_duration(&self, duration: Option<f64>) {
+        let network = self.get_flag(c"demuxer-via-network") == Some(true);
+        if !network {
+            if self.cache_sent.replace(None).is_some() {
+                self.events.send(PlayerEvent::CacheDuration(None));
+            }
+            return;
+        }
+        let due = self
+            .cache_sent
+            .get()
+            .is_none_or(|sent| sent.elapsed() >= CACHE_INTERVAL);
+        if duration.is_none() || due {
+            self.cache_sent.set(duration.map(|_| Instant::now()));
+            self.events.send(PlayerEvent::CacheDuration(duration));
+        }
+    }
+
     fn wait_event(&self, timeout: f64) -> Event {
         // SAFETY: `ctx` is valid and only this thread waits on it. The event and its data stay
         // valid until the next call, and everything returned is copied. Each `data` cast matches
@@ -948,6 +1111,10 @@ impl<'a> Mpv<'a> {
                     None => error!("could not read the path of the loaded file"),
                 }
                 self.events.send(PlayerEvent::FileLoaded(true));
+                let count = self.get_int(c"playlist-count").unwrap_or(0);
+                self.events.send(PlayerEvent::HasPlaylist(count > 1));
+                self.cache_sent.set(None);
+                self.on_cache_duration(self.get_double(c"demuxer-cache-duration"));
                 if let Some(position) = self.resuming.take() {
                     self.events.send(PlayerEvent::Resumed(position));
                 }
@@ -962,6 +1129,9 @@ impl<'a> Mpv<'a> {
                 self.current.replace(None);
                 self.file_loaded.set(false);
                 self.seeking.set(false);
+                self.cache_sent.set(None);
+                self.events.send(PlayerEvent::CacheDuration(None));
+                self.events.send(PlayerEvent::VideoResolution(None));
                 self.events.send(PlayerEvent::FileLoaded(false));
                 if reason == ffi::MPV_END_FILE_REASON_ERROR {
                     error!("playback failed: {} ({error})", self.error_text(error));
@@ -972,6 +1142,8 @@ impl<'a> Mpv<'a> {
             Event::VideoReconfig => {
                 self.events
                     .send(PlayerEvent::VideoAspect(self.video_aspect()));
+                self.events
+                    .send(PlayerEvent::VideoResolution(self.video_resolution()));
                 self.log_pipeline();
             }
             Event::TracksChanged => self.events.send(PlayerEvent::Tracks(self.tracks())),
@@ -981,6 +1153,9 @@ impl<'a> Mpv<'a> {
                 self.check_video_output();
             }
             Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
+            Event::Property(PlayerEvent::CacheDuration(duration)) => {
+                self.on_cache_duration(duration);
+            }
             Event::Property(event) => {
                 let paused = match event {
                     PlayerEvent::Paused(paused) => Some(paused == Some(true)),
@@ -1004,6 +1179,16 @@ impl<'a> Mpv<'a> {
             Event::QueueOverflow => warn!("mpv's event queue overflowed, events were lost"),
             Event::None | Event::Shutdown | Event::Other => {}
         }
+    }
+
+    fn video_resolution(&self) -> Option<(u32, u32)> {
+        let dims = |w_prop: &CStr, h_prop: &CStr| -> Option<(u32, u32)> {
+            let w = self.get_int(w_prop)?;
+            let h = self.get_int(h_prop)?;
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        };
+        dims(c"video-out-params/w", c"video-out-params/h")
+            .or_else(|| dims(c"video-params/w", c"video-params/h"))
     }
 
     fn video_aspect(&self) -> Option<f64> {
@@ -1072,6 +1257,55 @@ impl<'a> Mpv<'a> {
 }
 
 /// A per-file option for `loadfile`, quoted so that the value may hold commas and the like.
+fn is_media_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
+}
+
+/// Natural filename comparison so `ep2.mkv` sorts before `ep10.mkv`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.as_bytes().iter().peekable();
+    let mut bi = b.as_bytes().iter().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&&ac), Some(&&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut an: u64 = 0;
+                while let Some(&&c) = ai.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    an = an.saturating_mul(10).saturating_add(u64::from(c - b'0'));
+                    ai.next();
+                }
+                let mut bn: u64 = 0;
+                while let Some(&&c) = bi.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    bn = bn.saturating_mul(10).saturating_add(u64::from(c - b'0'));
+                    bi.next();
+                }
+                match an.cmp(&bn) {
+                    std::cmp::Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ac = ai.next().unwrap().to_ascii_lowercase();
+                let bc = bi.next().unwrap().to_ascii_lowercase();
+                match ac.cmp(&bc) {
+                    std::cmp::Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
 fn option(name: &str, value: &str) -> String {
     format!("{name}=%{}%{value}", value.len())
 }
@@ -1108,6 +1342,8 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
         ID_VOLUME => Event::Property(PlayerEvent::Volume(double())),
         ID_MUTE => Event::Property(PlayerEvent::Muted(flag())),
         ID_TRACK_LIST => Event::TracksChanged,
+        ID_SPEED => Event::Property(PlayerEvent::Speed(double())),
+        ID_CACHE_DURATION => Event::Property(PlayerEvent::CacheDuration(double())),
         ID_MEDIA_TITLE => {
             let title = (available && property.format == ffi::MPV_FORMAT_STRING)
                 // SAFETY: with this format `data` points to a C string pointer.

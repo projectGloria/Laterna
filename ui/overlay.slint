@@ -1,24 +1,41 @@
 // Floats over the video and receives all pointer input there. It has no size of its own: the host
 // window keeps its bounds in sync.
 
-// A 16px icon on a button of the bottom bar. An icon is a filled path, a stroked one, or both.
+// Branded SVG icon for known streaming sites (1=YouTube, 2=Twitch, 3=Kick, etc.).
+component SiteIcon inherits Image {
+    in property <int> site-id;
+    image-fit: contain;
+    source: site-id == 1 ? @image-url("icons/youtube.svg")
+        : site-id == 2 ? @image-url("icons/twitch.svg")
+        : site-id == 3 ? @image-url("icons/kick.svg")
+        : site-id == 4 ? @image-url("icons/x.svg")
+        : site-id == 5 ? @image-url("icons/vimeo.svg")
+        : site-id == 6 ? @image-url("icons/reddit.svg")
+        : site-id == 7 ? @image-url("icons/tiktok.svg")
+        : site-id == 8 ? @image-url("icons/bilibili.svg")
+        : site-id == 9 ? @image-url("icons/dailymotion.svg")
+        : @image-url("icons/link.svg");
+}
+
+// A 16px (scaled) icon on a button of the bottom bar. An icon is a filled path, a stroked one, or both.
 component BarButton inherits TouchArea {
     in property <string> fill-commands;
     in property <string> stroke-commands;
-    width: 40px;
-    height: 48px;
+    in property <float> ui-scale: 1.0;
+    width: 40px * self.ui-scale;
+    height: 48px * self.ui-scale;
 
     Rectangle {
-        width: 34px;
-        height: 34px;
-        border-radius: 4px;
+        width: 34px * root.ui-scale;
+        height: 34px * root.ui-scale;
+        border-radius: 4px * root.ui-scale;
         background: root.has-hover ? #ffffff24 : transparent;
     }
 
     Path {
         visible: root.fill-commands != "";
-        width: 16px;
-        height: 16px;
+        width: 16px * root.ui-scale;
+        height: 16px * root.ui-scale;
         viewbox-width: 16;
         viewbox-height: 16;
         fill: root.has-hover ? #ffffff : #ffffffd0;
@@ -27,8 +44,8 @@ component BarButton inherits TouchArea {
 
     Path {
         visible: root.stroke-commands != "";
-        width: 16px;
-        height: 16px;
+        width: 16px * root.ui-scale;
+        height: 16px * root.ui-scale;
         viewbox-width: 16;
         viewbox-height: 16;
         fill: transparent;
@@ -102,7 +119,6 @@ component MenuItem inherits TouchArea {
         overflow: elide;
         color: root.entry.heading ? #ffffff90 : white;
         font-size: root.entry.heading ? 11px : 13px;
-        font-weight: root.entry.heading ? 600 : 400;
     }
 }
 
@@ -134,6 +150,8 @@ export component OverlayWindow inherits Window {
     title: "Laterna";
     no-frame: true;
     background: transparent;
+    default-font-family: "Montserrat";
+    default-font-weight: 700;
     // The HUD's layout must not keep the host from making the overlay smaller.
     min-width: 0px;
     min-height: 0px;
@@ -147,12 +165,19 @@ export component OverlayWindow inherits Window {
     in property <float> volume: 100;
     in property <bool> muted;
     in property <string> file-title;
+    // Active site icon in the title bar (0 = none/local file, 1..10 = streaming site).
+    in property <int> site-id;
     in property <bool> fullscreen;
     in property <bool> pip;
     in property <bool> window-maximized;
     // "Resumed at …", shown for a while after a file picks up where it was left.
     in property <bool> resumed-visible;
     in property <string> resumed-text;
+    // Branded link-status card: 1 = Opening, 2 = Opened, 3 = Failed.
+    in property <bool> loading-visible;
+    in property <int> loading-site;
+    in property <int> loading-state: 1;
+    in property <string> loading-text;
     // A plugin's message, shown for a while.
     in property <bool> toast-visible;
     in property <string> toast-text;
@@ -161,14 +186,39 @@ export component OverlayWindow inherits Window {
     // Qualities, audio and subtitle tracks. The menu button shows only when there are some.
     in property <[MenuRow]> menu-rows;
     in-out property <bool> menu-open;
+    // Active video resolution badge (e.g. "1080p", "4K"), empty when there is no video.
+    in property <string> quality-label;
+    // Active playback speed label (e.g. "1×", "1.5×") and whether it differs from 1×.
+    in property <string> speed-label: "1×";
+    in property <bool> speed-active;
+    // 0 = Off, 1 = Current item, 2 = Playlist/directory.
+    in property <int> repeat-mode;
+    // Network cache indicator (e.g. "Cache: 1m 23s"), empty for local files.
+    in property <string> cache-text;
+    // Buffered seconds ahead of current position (0 for local/uncached media).
+    in property <float> cache-duration;
+    // Whether prev/next playlist items exist.
+    in property <bool> has-playlist;
+    // Whether clicking total time shows remaining time ("-M:SS") instead of total duration.
+    in-out property <bool> show-remaining;
     // The seekbar's preview of where the pointer is, if it is ready.
     in property <image> preview-image;
     in property <bool> preview-ready;
 
-    out property <bool> pressed: touch.pressed || play.pressed || seek.pressed || mute.pressed
-        || volume-bar.pressed || open.pressed || pip-button.pressed || fullscreen-button.pressed
-        || minimize.pressed || maximize.pressed || close.pressed || resumed.pressed
-        || menu-button.pressed;
+    // Responsive scale factor for top and bottom bars: 0.72x in PiP, 1.0x at 720p, 1.25x fullscreen.
+    property <float> ui-scale: clamp(min(self.width / 1280px, self.height / 720px), 0.72, 1.25);
+    // Smooth asymmetric HUD fade: snappy 140ms fade-in, gentler 320ms fade-out.
+    property <float> hud-opacity: self.hud-visible ? 1.0 : 0.0;
+    animate hud-opacity {
+        duration: root.hud-visible ? 140ms : 320ms;
+        easing: ease-out;
+    }
+
+    out property <bool> pressed: touch.pressed || prev.pressed || play.pressed || next.pressed
+        || seek.pressed || duration-toggle.pressed || mute.pressed || volume-bar.pressed
+        || speed-button.pressed || repeat-button.pressed || open.pressed || pip-button.pressed
+        || fullscreen-button.pressed || minimize.pressed || maximize.pressed || close.pressed
+        || resumed.pressed || menu-button.pressed;
     out property <bool> pointer-inside: touch.has-hover;
     out property <length> pointer-x: touch.mouse-x;
     out property <length> pointer-y: touch.mouse-y;
@@ -182,6 +232,11 @@ export component OverlayWindow inherits Window {
     callback close-window();
     callback open-file();
     callback toggle-pause();
+    callback playlist-prev();
+    callback playlist-next();
+    callback cycle-repeat();
+    callback cycle-speed();
+    callback reset-speed();
     callback seek-to(seconds: float);
     callback toggle-mute();
     callback set-volume(volume: float);
@@ -230,24 +285,37 @@ export component OverlayWindow inherits Window {
         // too, and drags the window from any place that isn't a control.
 
         top := Rectangle {
-            visible: root.hud-visible;
+            visible: root.hud-opacity > 0.001;
+            opacity: root.hud-opacity;
             y: 0;
             width: 100%;
-            height: 48px;
-            background: @linear-gradient(180deg, #000000a0 0%, #00000000 100%);
+            height: 60px * root.ui-scale;
+            background: @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
             // Only close in picture-in-picture, and none in fullscreen.
             property <length> buttons-width: root.fullscreen ? 0px : root.pip ? 46px : 138px;
+            property <length> row-h: max(44px * root.ui-scale, 32px);
+            property <length> icon-sz: 22px * root.ui-scale;
+            property <length> pad-x: 16px * root.ui-scale;
+
+            SiteIcon {
+                visible: root.site-id > 0;
+                site-id: root.site-id;
+                x: top.pad-x;
+                y: (top.row-h - self.height) / 2;
+                width: top.icon-sz;
+                height: top.icon-sz;
+            }
 
             Text {
-                x: 12px;
+                x: root.site-id > 0 ? top.pad-x + top.icon-sz + 8px * root.ui-scale : top.pad-x;
                 y: 0;
-                width: max(parent.width - parent.buttons-width - 24px, 0px);
-                height: 32px;
+                width: max(parent.width - parent.buttons-width - self.x - top.pad-x, 0px);
+                height: top.row-h;
                 vertical-alignment: center;
                 text: root.file-title;
                 overflow: elide;
                 color: white;
-                font-size: 13px;
+                font-size: max(18px * root.ui-scale, 12px);
             }
 
             minimize := CaptionButton {
@@ -284,6 +352,156 @@ export component OverlayWindow inherits Window {
             }
         }
 
+        // Branded corner-bracket status card (Opening / Opened / Failed), responsive to window size.
+        loading-card := Rectangle {
+            visible: root.loading-visible;
+            property <color> brand: root.loading-site == 1 ? #ff0033
+                : root.loading-site == 2 ? #9146ff
+                : root.loading-site == 3 ? #53fc18
+                : root.loading-site == 5 ? #1ab7ea
+                : root.loading-site == 6 ? #ff4500
+                : root.loading-site == 7 ? #fe2c55
+                : root.loading-site == 8 ? #00a1d6
+                : root.loading-site == 9 ? #0066dc
+                : #ffffff;
+            property <color> bracket-color: root.loading-state == 2 ? #2ecc87
+                : root.loading-state == 3 ? #e06c6c
+                : self.brand;
+            // Smooth ping-pong phase (0..1..0) while Opening.
+            property <float> slide: root.loading-visible && root.loading-state == 1
+                ? 0.5 - 0.5 * cos(mod(animation-tick() / 1ms, 1200) / 1200.0 * 360deg) : 0.5;
+            // Scales smoothly from PiP (0.62x) through 720p (1.0x) up to fullscreen (1.15x).
+            property <float> s: clamp(min(parent.width / 1280px, parent.height / 720px), 0.62, 1.15);
+            property <length> arm: 12px * self.s;
+            property <length> stroke: max(1.75px * self.s, 1.5px);
+            property <length> pad-x: 16px * self.s;
+            property <length> icon-sz: 23px * self.s;
+            property <length> badge-sz: 26px * self.s;
+            property <length> track-w: 28px * self.s;
+
+            x: (parent.width - self.width) / 2;
+            y: clamp(parent.height * 0.09, 44px, 84px);
+            width: min(max(loading-label.preferred-width + 116px * self.s, 250px * self.s), parent.width - 24px);
+            height: 50px * self.s;
+            background: #0d0e11f2;
+
+            // Top-left L bracket
+            Rectangle { x: 0; y: 0; width: loading-card.arm; height: loading-card.stroke; background: loading-card.bracket-color; }
+            Rectangle { x: 0; y: 0; width: loading-card.stroke; height: loading-card.arm; background: loading-card.bracket-color; }
+            // Top-right L bracket
+            Rectangle { x: parent.width - loading-card.arm; y: 0; width: loading-card.arm; height: loading-card.stroke; background: loading-card.bracket-color; }
+            Rectangle { x: parent.width - loading-card.stroke; y: 0; width: loading-card.stroke; height: loading-card.arm; background: loading-card.bracket-color; }
+            // Bottom-left L bracket
+            Rectangle { x: 0; y: parent.height - loading-card.stroke; width: loading-card.arm; height: loading-card.stroke; background: loading-card.bracket-color; }
+            Rectangle { x: 0; y: parent.height - loading-card.arm; width: loading-card.stroke; height: loading-card.arm; background: loading-card.bracket-color; }
+            // Bottom-right L bracket
+            Rectangle { x: parent.width - loading-card.arm; y: parent.height - loading-card.stroke; width: loading-card.arm; height: loading-card.stroke; background: loading-card.bracket-color; }
+            Rectangle { x: parent.width - loading-card.stroke; y: parent.height - loading-card.arm; width: loading-card.stroke; height: loading-card.arm; background: loading-card.bracket-color; }
+
+            SiteIcon {
+                site-id: root.loading-site;
+                x: loading-card.pad-x;
+                y: (parent.height - self.height) / 2;
+                width: loading-card.icon-sz;
+                height: loading-card.icon-sz;
+            }
+
+            loading-label := Text {
+                x: loading-card.pad-x + loading-card.icon-sz + 12px * loading-card.s;
+                y: 0;
+                width: max(parent.width - self.x - loading-card.pad-x - loading-card.track-w - 12px * loading-card.s, 0px);
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.loading-text;
+                overflow: elide;
+                color: #ffffff;
+                font-size: max(13px * loading-card.s, 10px);
+            }
+
+            // State 1 (Opening): horizontal dark track with sliding brand-colored bar.
+            Rectangle {
+                visible: root.loading-state == 1;
+                x: parent.width - loading-card.pad-x - self.width;
+                y: (parent.height - self.height) / 2;
+                width: loading-card.track-w;
+                height: max(2.5px * loading-card.s, 2px);
+                border-radius: self.height / 2;
+                background: #2b2c32;
+                clip: true;
+
+                Rectangle {
+                    y: 0;
+                    width: parent.width * 0.45;
+                    height: parent.height;
+                    border-radius: self.height / 2;
+                    x: (parent.width - self.width) * loading-card.slide;
+                    background: loading-card.brand;
+                }
+            }
+
+            // State 2 (Opened): emerald halo circle with checkmark.
+            Rectangle {
+                visible: root.loading-state == 2;
+                x: parent.width - loading-card.pad-x - self.width;
+                y: (parent.height - self.height) / 2;
+                width: loading-card.badge-sz;
+                height: loading-card.badge-sz;
+                border-radius: self.width / 2;
+                background: #2ecc8718;
+
+                Rectangle {
+                    x: 2.5px * loading-card.s;
+                    y: 2.5px * loading-card.s;
+                    width: parent.width - 5px * loading-card.s;
+                    height: parent.height - 5px * loading-card.s;
+                    border-radius: self.width / 2;
+                    background: #143326;
+
+                    Path {
+                        width: 11px * loading-card.s;
+                        height: 11px * loading-card.s;
+                        viewbox-width: 14;
+                        viewbox-height: 14;
+                        fill: transparent;
+                        stroke: #2ecc87;
+                        stroke-width: max(2px * loading-card.s, 1.5px);
+                        commands: "M 2 7.5 L 5.5 11 L 12 3.5";
+                    }
+                }
+            }
+
+            // State 3 (Failed): soft-red halo circle with cross.
+            Rectangle {
+                visible: root.loading-state == 3;
+                x: parent.width - loading-card.pad-x - self.width;
+                y: (parent.height - self.height) / 2;
+                width: loading-card.badge-sz;
+                height: loading-card.badge-sz;
+                border-radius: self.width / 2;
+                background: #e06c6c18;
+
+                Rectangle {
+                    x: 2.5px * loading-card.s;
+                    y: 2.5px * loading-card.s;
+                    width: parent.width - 5px * loading-card.s;
+                    height: parent.height - 5px * loading-card.s;
+                    border-radius: self.width / 2;
+                    background: #2d181a;
+
+                    Path {
+                        width: 10px * loading-card.s;
+                        height: 10px * loading-card.s;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        fill: transparent;
+                        stroke: #e06c6c;
+                        stroke-width: max(2px * loading-card.s, 1.5px);
+                        commands: "M 1.5 1.5 L 10.5 10.5 M 10.5 1.5 L 1.5 10.5";
+                    }
+                }
+            }
+        }
+
         // Above the HUD's top bar, and like the video, it lets clicks through.
         Rectangle {
             visible: root.toast-visible;
@@ -308,8 +526,8 @@ export component OverlayWindow inherits Window {
 
         resumed := TouchArea {
             visible: root.resumed-visible;
-            x: 12px;
-            y: parent.height - 48px - 12px - self.height;
+            x: 12px * root.ui-scale;
+            y: parent.height - bar.height - 12px * root.ui-scale - self.height;
             width: pill.preferred-width;
             height: 32px;
             mouse-cursor: pointer;
@@ -346,43 +564,89 @@ export component OverlayWindow inherits Window {
                     text: "Start over";
                     color: white;
                     font-size: 13px;
-                    font-weight: 600;
                 }
             }
         }
 
         bar := Rectangle {
-            visible: root.hud-visible;
+            visible: root.hud-opacity > 0.001;
+            opacity: root.hud-opacity;
+            property <float> s: root.ui-scale;
             y: parent.height - self.height;
             width: 100%;
-            height: 48px;
+            height: 48px * self.s;
             background: #000000b0;
 
             // The controls on the right, which leave the seekbar what remains. A small window
-            // has room only for playing and seeking, a medium one has no volume slider.
-            property <bool> wide: root.width >= 640px;
+            // has room only for playing and seeking, a medium one has no volume slider or speed.
+            property <bool> wide: root.width >= 700px;
             property <bool> has-menu: root.menu-rows.length > 0;
-            property <length> menu-width: self.has-menu ? 40px : 0px;
-            property <length> right-width: root.width < 360px ? 0px
-                : (self.wide ? 252px : 164px) + self.menu-width;
+            property <bool> show-quality: self.has-menu || root.quality-label != "";
+            property <length> btn-w: 38px * self.s;
+            property <length> after-vol: self.wide ? 128px * self.s : 44px * self.s;
+            property <length> speed-width: self.wide
+                ? max(speed-text.preferred-width + 16px * self.s, self.btn-w) : 0px;
+            property <length> menu-width: self.show-quality
+                ? (root.quality-label != ""
+                    ? max(quality-text.preferred-width + 18px * self.s, 40px * self.s)
+                    : 40px * self.s)
+                : 0px;
+            property <length> right-width: root.width < 340px ? 0px
+                : self.after-vol + self.speed-width + 4 * self.btn-w + self.menu-width + 4px * self.s;
+            property <length> cache-width: self.wide && root.cache-text != ""
+                ? cache-label.preferred-width + 14px * self.s : 0px;
             // The plugins' buttons, between the seekbar and the controls on the right. They show
             // only when the seekbar keeps enough room, all of them or none.
             property <length> plugins-width: self.wide && root.plugin-buttons.length > 0
-                && plugin-row.preferred-width <= self.width - 560px
-                ? plugin-row.preferred-width + 8px : 0px;
+                && plugin-row.preferred-width <= self.width - 680px * self.s
+                ? plugin-row.preferred-width + 8px * self.s : 0px;
 
             // Placed by hand: in a layout, the bar's width would depend on the text next to it, which
             // depends on where on the bar the pointer is.
+            prev := TouchArea {
+                x: 4px * bar.s;
+                width: 32px * bar.s;
+                height: bar.height;
+                enabled: root.has-playlist;
+                clicked => {
+                    root.playlist-prev();
+                }
+
+                Rectangle {
+                    width: 28px * bar.s;
+                    height: 34px * bar.s;
+                    border-radius: 4px * bar.s;
+                    background: prev.enabled && prev.has-hover ? #ffffff24 : transparent;
+                }
+
+                Path {
+                    width: 14px * bar.s;
+                    height: 14px * bar.s;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    fill: !prev.enabled ? #ffffff50 : prev.has-hover ? #ffffff : #ffffffd0;
+                    commands: "M 2.5 3 H 4.5 V 13 H 2.5 Z M 13.5 3 L 5.5 8 L 13.5 13 Z";
+                }
+            }
+
             play := TouchArea {
-                x: 4px;
-                width: 48px;
+                x: 36px * bar.s;
+                width: 40px * bar.s;
+                height: bar.height;
                 clicked => {
                     root.toggle-pause();
                 }
 
+                Rectangle {
+                    width: 34px * bar.s;
+                    height: 34px * bar.s;
+                    border-radius: 4px * bar.s;
+                    background: play.has-hover ? #ffffff24 : transparent;
+                }
+
                 Path {
-                    width: 16px;
-                    height: 16px;
+                    width: 16px * bar.s;
+                    height: 16px * bar.s;
                     viewbox-width: 16;
                     viewbox-height: 16;
                     fill: play.has-hover ? #ffffff : #ffffffd0;
@@ -392,20 +656,46 @@ export component OverlayWindow inherits Window {
                 }
             }
 
+            next := TouchArea {
+                x: 76px * bar.s;
+                width: 32px * bar.s;
+                height: bar.height;
+                enabled: root.has-playlist;
+                clicked => {
+                    root.playlist-next();
+                }
+
+                Rectangle {
+                    width: 28px * bar.s;
+                    height: 34px * bar.s;
+                    border-radius: 4px * bar.s;
+                    background: next.enabled && next.has-hover ? #ffffff24 : transparent;
+                }
+
+                Path {
+                    width: 14px * bar.s;
+                    height: 14px * bar.s;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    fill: !next.enabled ? #ffffff50 : next.has-hover ? #ffffff : #ffffffd0;
+                    commands: "M 2.5 3 L 10.5 8 L 2.5 13 Z M 11.5 3 H 13.5 V 13 H 11.5 Z";
+                }
+            }
+
             Text {
-                x: 52px;
-                width: 56px;
+                x: 108px * bar.s;
+                width: 56px * bar.s;
                 horizontal-alignment: right;
                 text: root.format-time(seek.shown * root.duration);
                 visible: root.duration > 0 && seek.visible;
                 color: white;
-                font-size: 13px;
+                font-size: max(13px * bar.s, 10px);
             }
 
             seek := TouchArea {
-                x: 120px;
-                width: max(parent.width - 204px - parent.right-width - parent.plugins-width, 0px);
-                // In a tiny window, there is only room for the button.
+                x: 174px * bar.s;
+                width: max(parent.width - 256px * bar.s - parent.cache-width - parent.right-width - parent.plugins-width, 0px);
+                // In a tiny window, there is only room for the transport buttons.
                 visible: root.width >= 300px;
                 // What the bar shows, from 0 to 1. While it is dragged, it follows the pointer.
                 property <float> pointed: clamp(self.mouse-x / max(self.width, 1px), 0, 1);
@@ -440,14 +730,23 @@ export component OverlayWindow inherits Window {
                 }
 
                 Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: #ffffff50;
+                    height: max(4px * bar.s, 3px);
+                    border-radius: self.height / 2;
+                    background: #ffffff38;
+
+                    // Cached / buffered range ahead of playback position on network streams.
+                    Rectangle {
+                        visible: root.duration > 0 && root.cache-duration > 0;
+                        x: 0;
+                        width: parent.width * clamp((root.position + root.cache-duration) / max(root.duration, 0.001), 0, 1);
+                        border-radius: parent.border-radius;
+                        background: #ffffff80;
+                    }
 
                     Rectangle {
                         x: 0;
                         width: parent.width * seek.shown;
-                        border-radius: 2px;
+                        border-radius: parent.border-radius;
                         background: white;
                     }
                 }
@@ -455,9 +754,9 @@ export component OverlayWindow inherits Window {
                 Rectangle {
                     visible: seek.enabled;
                     x: (parent.width - self.width) * seek.shown;
-                    width: 12px;
-                    height: 12px;
-                    border-radius: 6px;
+                    width: max(12px * bar.s, 9px);
+                    height: self.width;
+                    border-radius: self.width / 2;
                     background: white;
                 }
             }
@@ -465,12 +764,12 @@ export component OverlayWindow inherits Window {
             // Above the seekbar, where the pointer is: the frame there, if it is ready, and the time.
             preview := Rectangle {
                 visible: seek.has-hover && seek.enabled && seek.visible && !root.menu-open;
-                property <length> image-width: 160px;
+                property <length> image-width: 160px * bar.s;
                 property <length> image-height: root.preview-ready
                     ? self.image-width * root.preview-image.height / max(root.preview-image.width, 1)
                     : 0px;
-                width: root.preview-ready ? self.image-width + 4px : 64px;
-                height: self.image-height + (root.preview-ready ? 4px : 0px) + 24px;
+                width: root.preview-ready ? self.image-width + 4px : 64px * bar.s;
+                height: self.image-height + (root.preview-ready ? 4px : 0px) + 24px * bar.s;
                 x: clamp(seek.x + seek.mouse-x - self.width / 2, 4px, parent.width - self.width - 4px);
                 y: -self.height - 6px;
                 border-radius: 4px;
@@ -487,33 +786,57 @@ export component OverlayWindow inherits Window {
                 }
 
                 Text {
-                    y: parent.height - 24px;
-                    height: 24px;
+                    y: parent.height - 24px * bar.s;
+                    height: 24px * bar.s;
                     width: parent.width;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     text: root.format-time(seek.pointed * root.duration);
                     color: white;
-                    font-size: 12px;
+                    font-size: max(12px * bar.s, 10px);
                 }
             }
 
-            Text {
-                x: parent.width - parent.right-width - parent.plugins-width - 72px;
-                width: 56px;
-                text: root.format-time(root.duration);
+            duration-toggle := TouchArea {
+                x: parent.width - parent.right-width - parent.plugins-width - parent.cache-width - 74px * bar.s;
+                width: 66px * bar.s;
+                height: bar.height;
                 visible: root.duration > 0 && seek.visible;
-                color: white;
-                font-size: 13px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.show-remaining = !root.show-remaining;
+                }
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    horizontal-alignment: left;
+                    text: root.show-remaining
+                        ? "-" + root.format-time(max(root.duration - seek.shown * root.duration, 0))
+                        : root.format-time(root.duration);
+                    color: duration-toggle.has-hover ? #ffffff : #ffffffe0;
+                    font-size: max(13px * bar.s, 10px);
+                }
+            }
+
+            cache-label := Text {
+                visible: parent.cache-width > 0;
+                x: parent.width - parent.right-width - parent.plugins-width - parent.cache-width;
+                height: bar.height;
+                vertical-alignment: center;
+                text: root.cache-text;
+                color: #ffffffb0;
+                font-size: max(11px * bar.s, 9.5px);
             }
 
             plugin-row := HorizontalLayout {
                 visible: parent.plugins-width > 0;
                 x: parent.width - parent.right-width - parent.plugins-width;
-                y: (parent.height - 28px) / 2;
+                y: (parent.height - 28px * bar.s) / 2;
                 width: self.preferred-width;
-                height: 28px;
-                spacing: 4px;
+                height: 28px * bar.s;
+                spacing: 4px * bar.s;
 
                 for label[index] in root.plugin-buttons: PluginButton {
                     label: label;
@@ -530,6 +853,7 @@ export component OverlayWindow inherits Window {
 
                 mute := BarButton {
                     x: 0;
+                    ui-scale: bar.s;
                     fill-commands: "M 1 5.5 H 4 L 8 2 V 14 L 4 10.5 H 1 Z";
                     stroke-commands: root.muted || root.volume <= 0
                         ? "M 10.5 5.5 L 15 10 M 15 5.5 L 10.5 10"
@@ -542,9 +866,9 @@ export component OverlayWindow inherits Window {
 
                 volume-bar := TouchArea {
                     visible: bar.wide;
-                    x: 40px;
-                    width: 84px;
-                    property <float> pointed: clamp((self.mouse-x - 4px) / (self.width - 8px), 0, 1);
+                    x: 40px * bar.s;
+                    width: 84px * bar.s;
+                    property <float> pointed: clamp((self.mouse-x - 4px * bar.s) / max(self.width - 8px * bar.s, 1px), 0, 1);
                     property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100, 0, 1);
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
@@ -558,42 +882,170 @@ export component OverlayWindow inherits Window {
                     }
 
                     Rectangle {
-                        x: 4px;
-                        width: parent.width - 8px;
-                        height: 4px;
-                        border-radius: 2px;
+                        x: 4px * bar.s;
+                        width: parent.width - 8px * bar.s;
+                        height: max(4px * bar.s, 3px);
+                        border-radius: self.height / 2;
                         background: #ffffff50;
 
                         Rectangle {
                             x: 0;
                             width: parent.width * volume-bar.shown;
-                            border-radius: 2px;
+                            border-radius: parent.border-radius;
                             background: root.muted ? #ffffff80 : white;
                         }
                     }
 
                     Rectangle {
-                        x: 4px + (parent.width - 8px - self.width) * volume-bar.shown;
-                        width: 12px;
-                        height: 12px;
-                        border-radius: 6px;
+                        x: 4px * bar.s + (parent.width - 8px * bar.s - self.width) * volume-bar.shown;
+                        width: max(12px * bar.s, 9px);
+                        height: self.width;
+                        border-radius: self.width / 2;
                         background: root.muted ? #c0c0c0 : white;
                     }
                 }
 
-                menu-button := BarButton {
-                    visible: bar.has-menu;
-                    x: bar.wide ? 132px : 44px;
-                    // Sliders: tracks and quality.
-                    stroke-commands: "M 1 4 H 15 M 1 12 H 15";
-                    fill-commands: "M 9 2 H 12 V 6 H 9 Z M 4 10 H 7 V 14 H 4 Z";
+                speed-button := TouchArea {
+                    visible: bar.wide;
+                    x: bar.after-vol;
+                    width: bar.speed-width;
+                    height: bar.height;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up
+                            && self.mouse-x >= 0 && self.mouse-x < self.width
+                            && self.mouse-y >= 0 && self.mouse-y < self.height) {
+                            if (event.button == PointerEventButton.right) {
+                                root.reset-speed();
+                            } else if (event.button == PointerEventButton.left) {
+                                root.cycle-speed();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: max(parent.width - 6px * bar.s, 0px);
+                        height: 34px * bar.s;
+                        border-radius: 4px * bar.s;
+                        background: speed-button.has-hover ? #ffffff24
+                            : root.speed-active ? #ffffff18 : transparent;
+                    }
+
+                    speed-text := Text {
+                        text: root.speed-label;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        color: root.speed-active || speed-button.has-hover ? #ffffff : #ffffffd0;
+                        font-size: max(12px * bar.s, 10px);
+                    }
+                }
+
+                repeat-button := TouchArea {
+                    x: bar.after-vol + bar.speed-width;
+                    width: bar.btn-w;
+                    height: bar.height;
                     clicked => {
-                        root.menu-open = !root.menu-open;
+                        root.cycle-repeat();
+                    }
+
+                    Rectangle {
+                        width: 34px * bar.s;
+                        height: 34px * bar.s;
+                        border-radius: 4px * bar.s;
+                        background: repeat-button.has-hover ? #ffffff24
+                            : root.repeat-mode > 0 ? #ffffff18 : transparent;
+                    }
+
+                    Path {
+                        width: 16px * bar.s;
+                        height: 16px * bar.s;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: transparent;
+                        stroke: root.repeat-mode > 0 ? #ffffff
+                            : repeat-button.has-hover ? #ffffffd0 : #ffffff70;
+                        stroke-width: 1.5px;
+                        commands: "M 3 5 H 12.5 L 10.5 3 M 13 11 H 3.5 L 5.5 13 M 3 5 V 8 M 13 11 V 8";
+                    }
+
+                    Text {
+                        visible: root.repeat-mode == 1;
+                        text: "1";
+                        color: #ffffff;
+                        font-size: max(8px * bar.s, 7px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        visible: root.repeat-mode == 2;
+                        text: "∞";
+                        color: #ffffff;
+                        font-size: max(9px * bar.s, 7.5px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                menu-button := TouchArea {
+                    visible: bar.show-quality;
+                    enabled: bar.has-menu;
+                    x: bar.after-vol + bar.speed-width + bar.btn-w;
+                    width: bar.menu-width;
+                    height: bar.height;
+                    clicked => {
+                        if (bar.has-menu) {
+                            root.menu-open = !root.menu-open;
+                        }
+                    }
+
+                    Rectangle {
+                        width: max(parent.width - 6px * bar.s, 0px);
+                        height: 34px * bar.s;
+                        border-radius: 4px * bar.s;
+                        background: root.menu-open ? #ffffff30
+                            : (menu-button.enabled && menu-button.has-hover) ? #ffffff24
+                            : transparent;
+                    }
+
+                    quality-text := Text {
+                        visible: root.quality-label != "";
+                        text: root.quality-label;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        color: root.menu-open || (menu-button.enabled && menu-button.has-hover)
+                            ? #ffffff : #ffffffd0;
+                        font-size: max(12px * bar.s, 10px);
+                        font-weight: 700;
+                    }
+
+                    // Fallback sliders icon for audio-only files that still have a track menu.
+                    Path {
+                        visible: root.quality-label == "";
+                        width: 16px * bar.s;
+                        height: 16px * bar.s;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: menu-button.has-hover ? #ffffff : #ffffffd0;
+                        commands: "M 9 2 H 12 V 6 H 9 Z M 4 10 H 7 V 14 H 4 Z";
+                    }
+
+                    Path {
+                        visible: root.quality-label == "";
+                        width: 16px * bar.s;
+                        height: 16px * bar.s;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: transparent;
+                        stroke: menu-button.has-hover ? #ffffff : #ffffffd0;
+                        stroke-width: 1.5px;
+                        commands: "M 1 4 H 15 M 1 12 H 15";
                     }
                 }
 
                 open := BarButton {
-                    x: (bar.wide ? 132px : 44px) + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width;
+                    width: bar.btn-w;
+                    ui-scale: bar.s;
                     fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
                     clicked => {
                         root.open-file();
@@ -601,7 +1053,9 @@ export component OverlayWindow inherits Window {
                 }
 
                 pip-button := BarButton {
-                    x: (bar.wide ? 172px : 84px) + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width;
+                    width: bar.btn-w;
+                    ui-scale: bar.s;
                     fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
                     stroke-commands: "M 1.5 2.5 H 14.5 V 13.5 H 1.5 Z";
                     clicked => {
@@ -610,7 +1064,9 @@ export component OverlayWindow inherits Window {
                 }
 
                 fullscreen-button := BarButton {
-                    x: (bar.wide ? 212px : 124px) + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width;
+                    width: bar.btn-w;
+                    ui-scale: bar.s;
                     stroke-commands: root.fullscreen
                         ? "M 5.5 1 V 5.5 H 1 M 10.5 1 V 5.5 H 15 M 15 10.5 H 10.5 V 15 M 5.5 15 V 10.5 H 1"
                         : "M 1.5 5.5 V 1.5 H 5.5 M 10.5 1.5 H 14.5 V 5.5 M 14.5 10.5 V 14.5 H 10.5 M 5.5 14.5 H 1.5 V 10.5";
@@ -625,10 +1081,10 @@ export component OverlayWindow inherits Window {
         menu := Rectangle {
             visible: root.menu-open && root.hud-visible && bar.has-menu && bar.right-width > 0;
             width: 240px;
-            height: min(menu-list.preferred-height + 8px, parent.height - 48px - 56px);
+            height: min(menu-list.preferred-height + 8px, parent.height - bar.height - top.height - 8px);
             x: clamp(bar.width - bar.right-width + menu-button.x + menu-button.width - self.width,
                 4px, parent.width - self.width - 4px);
-            y: parent.height - 48px - 6px - self.height;
+            y: parent.height - bar.height - 6px - self.height;
             border-radius: 6px;
             background: #141414f0;
 

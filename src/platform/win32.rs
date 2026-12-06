@@ -501,9 +501,21 @@ fn raise_overlay(host: HWND, state: &HostState) {
 }
 
 pub fn sync_overlay(host: HWND) {
-    let Some(overlay) = host_state(host).and_then(|state| state.overlay.get()) else {
+    let Some(state) = host_state(host) else {
         return;
     };
+    let Some(overlay) = state.overlay.get() else {
+        return;
+    };
+    // Match the host's corner rounding: rounded when windowed, square in fullscreen or maximized.
+    // SAFETY: `host` is valid.
+    let square = state.fullscreen.get().is_some() || unsafe { IsZoomed(host) }.as_bool();
+    let corners = if square {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    set_dwm_attribute(overlay, DWMWA_WINDOW_CORNER_PREFERENCE, corners.0 as u32);
     if let Some(bounds) = overlay_bounds(host) {
         move_window(
             overlay,
@@ -513,38 +525,39 @@ pub fn sync_overlay(host: HWND) {
     }
 }
 
-/// The overlay's bounds in screen coordinates: the client area without the resize borders, which
-/// stay exposed. `None` while the host is minimized, when there is nothing sensible to return.
+/// The overlay's bounds in screen coordinates: the full client area of the host. Resize borders
+/// are passed through to the host via `WM_NCHITTEST` (`HTTRANSPARENT`). `None` while the host is
+/// minimized, when there is nothing sensible to return.
 pub fn overlay_bounds(host: HWND) -> Option<RECT> {
-    let state = host_state(host)?;
     let mut client = RECT::default();
     let mut origin = POINT::default();
-    // SAFETY: the host has state, so it is valid, and both structs are writable.
-    let borderless = unsafe {
+    // SAFETY: `host` is valid, and both structs are writable.
+    unsafe {
         if IsIconic(host).as_bool() {
             return None;
         }
         GetClientRect(host, &mut client).ok()?;
         ClientToScreen(host, &mut origin).ok().ok()?;
-        state.fullscreen.get().is_some() || IsZoomed(host).as_bool()
-    };
-    let border = if borderless {
-        0
-    } else {
-        scale(RESIZE_BORDER_DIP, window_dpi(host))
-    };
-    inset(origin, client.right, client.bottom, border)
+    }
+    client_rect(origin, client.right, client.bottom)
 }
 
-/// A rect at `origin`, reduced by `border` on every side. `None` if nothing remains.
-fn inset(origin: POINT, width: i32, height: i32, border: i32) -> Option<RECT> {
-    let rect = RECT {
-        left: origin.x + border,
-        top: origin.y + border,
-        right: origin.x + width - border,
-        bottom: origin.y + height - border,
+/// Whether the screen point in `lparam` falls on one of the host's resize borders.
+pub fn is_resize_border(host: HWND, lparam: LPARAM) -> bool {
+    let Some(state) = host_state(host) else {
+        return false;
     };
-    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+    !matches!(hit_test(host, state, lparam), HTCLIENT | HTCAPTION)
+}
+
+/// A rect at `origin` with the given `width` and `height`. `None` if empty.
+fn client_rect(origin: POINT, width: i32, height: i32) -> Option<RECT> {
+    (width > 0 && height > 0).then_some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + width,
+        bottom: origin.y + height,
+    })
 }
 
 /// How far the mouse may move with the button held, in pixels, before it counts as dragging.
@@ -1765,16 +1778,15 @@ mod tests {
     }
 
     #[test]
-    fn overlay_leaves_the_borders_free() {
+    fn overlay_covers_the_client_area() {
         let origin = POINT { x: -100, y: 50 };
-        let bounds = |width, height, border| {
-            inset(origin, width, height, border)
+        let bounds = |width, height| {
+            client_rect(origin, width, height)
                 .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
         };
-        assert_eq!(bounds(1000, 600, 8), Some((-92, 58, 892, 642)));
-        assert_eq!(bounds(1000, 600, 0), Some((-100, 50, 900, 650)));
-        assert_eq!(bounds(16, 600, 8), None);
-        assert_eq!(bounds(0, 0, 0), None);
+        assert_eq!(bounds(1000, 600), Some((-100, 50, 900, 650)));
+        assert_eq!(bounds(0, 600), None);
+        assert_eq!(bounds(1000, 0), None);
     }
 
     #[test]

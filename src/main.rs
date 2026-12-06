@@ -256,8 +256,6 @@ const WINDOW_KEY: &str = "window";
 const PIP_KEY: &str = "pip";
 /// The height of the stream quality picked last.
 const STREAM_HEIGHT_KEY: &str = "stream_height";
-/// How long the toasts about opening links stay.
-const LINK_TOAST: Duration = Duration::from_secs(10);
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -321,6 +319,8 @@ struct App {
     thumbs: RefCell<Option<Thumbnailer>>,
     /// The stream that is playing or being loaded.
     stream: RefCell<Option<Stream>>,
+    /// The link currently being opened, for transitioning Opening → Opened / Failed.
+    pending_link: RefCell<Option<(stream::Site, String)>>,
     tracks: RefCell<Vec<Track>>,
     /// What each row of the menu does.
     menu: RefCell<Vec<MenuAction>>,
@@ -563,12 +563,25 @@ impl App {
                 }
                 PlayerEvent::FileLoaded(loaded) => {
                     playback.loaded = loaded;
-                    if !loaded {
-                        if let Some(overlay) = self.overlay.get() {
+                    self.playback.set(playback);
+                    if let Some(overlay) = self.overlay.get() {
+                        if loaded {
+                            if let Some((site, url)) = self.pending_link.take() {
+                                overlay
+                                    .hud()
+                                    .show_loading_opened(site, &site.opened_label(&url));
+                            } else {
+                                overlay.hud().hide_loading();
+                            }
+                        } else {
                             overlay.hud().hide_resumed();
+                            overlay.hud().set_site(stream::Site::None);
                         }
+                    }
+                    if !loaded {
                         self.forward(PluginEvent::End);
                     }
+                    self.update_menu();
                 }
                 PlayerEvent::Path(path) => {
                     self.loaded(&path);
@@ -583,6 +596,15 @@ impl App {
                     debug!(?aspect);
                     playback.video = aspect.is_some();
                     win32::set_video_aspect(host, aspect);
+                }
+                PlayerEvent::VideoResolution(resolution) => {
+                    debug!(?resolution);
+                    let label = resolution
+                        .map(|(w, h)| ui::hud::format_quality(w, h))
+                        .unwrap_or_default();
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_quality_label(label);
+                    }
                 }
                 PlayerEvent::Exiting => {
                     error!("the player is stopping unexpectedly, closing");
@@ -647,6 +669,29 @@ impl App {
                         overlay.hud().show_resumed(position);
                     }
                 }
+                PlayerEvent::Speed(speed) => {
+                    debug!(?speed);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_speed(speed.unwrap_or(1.0));
+                    }
+                }
+                PlayerEvent::Repeat(mode) => {
+                    debug!(?mode);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_repeat(mode);
+                    }
+                    self.toast(mode.label(), Duration::from_secs(2));
+                }
+                PlayerEvent::CacheDuration(seconds) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_cache_duration(seconds);
+                    }
+                }
+                PlayerEvent::HasPlaylist(has) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_has_playlist(has);
+                    }
+                }
             }
         }
         if !self.closing.get() {
@@ -681,13 +726,17 @@ impl App {
     }
 
     fn open_link(&self, url: String) {
+        let site = stream::Site::from_url(&url);
         let request = self
             .resolver
             .borrow()
             .as_ref()
             .and_then(|resolver| resolver.resolve(url.clone()));
         if request.is_some() {
-            self.toast(&format!("Opening {url}"), LINK_TOAST);
+            self.pending_link.replace(Some((site, url.clone())));
+            if let Some(overlay) = self.overlay.get() {
+                overlay.hud().show_loading(site, &site.opening_label(&url));
+            }
         } else {
             // Without the net thread, mpv may still manage a direct link.
             self.send(PlayerCommand::LoadFile(url));
@@ -722,6 +771,7 @@ impl App {
                 Ok(info) => {
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().hide_toast();
+                        overlay.hud().set_site(stream::Site::from_url(&info.page_url));
                     }
                     let height = self
                         .storage
@@ -733,11 +783,30 @@ impl App {
                     self.load_stream(None);
                 }
                 Err(ResolveError::Missing) => {
-                    self.toast("yt-dlp not found: opening the link as it is", ERROR_TOAST);
+                    let site = self
+                        .pending_link
+                        .take()
+                        .map(|(site, _)| site)
+                        .unwrap_or_else(|| stream::Site::from_url(&resolved.url));
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay
+                            .hud()
+                            .show_loading_failed(site, &site.failed_label(&resolved.url));
+                    }
                     self.send(PlayerCommand::LoadFile(resolved.url));
                 }
                 Err(ResolveError::Failed(text)) => {
-                    self.toast(&format!("Can't play this link: {text}"), ERROR_TOAST);
+                    warn!("failed to open {}: {text}", resolved.url);
+                    let site = self
+                        .pending_link
+                        .take()
+                        .map(|(site, _)| site)
+                        .unwrap_or_else(|| stream::Site::from_url(&resolved.url));
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay
+                            .hud()
+                            .show_loading_failed(site, &site.failed_label(&resolved.url));
+                    }
                 }
             }
         }
@@ -785,6 +854,9 @@ impl App {
                 .as_ref()
                 .and_then(|stream| stream.info.storyboard.clone())
         };
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_site(stream::Site::from_url(path));
+        }
         self.update_menu();
         let source = match board {
             Some(board) => Some(Source::Storyboard(board)),
@@ -899,8 +971,9 @@ impl App {
         };
         let tracks = self.tracks.borrow();
         let stream = self.stream.borrow();
+        let loaded = self.playback.get().loaded || !tracks.is_empty() || stream.is_some();
         if let Some(stream) = stream.as_ref()
-            && stream.info.qualities.len() > 1
+            && !stream.info.qualities.is_empty()
         {
             push("QUALITY".into(), false, MenuAction::Heading);
             for (index, quality) in stream.info.qualities.iter().enumerate() {
@@ -915,14 +988,20 @@ impl App {
             .iter()
             .filter(|track| track.kind == TrackKind::Audio)
             .collect();
-        if audio.len() > 1 {
+        if loaded {
             push("AUDIO".into(), false, MenuAction::Heading);
-            for track in audio {
-                push(
-                    track.label.clone(),
-                    track.selected,
-                    MenuAction::Track(TrackKind::Audio, Some(track.id)),
-                );
+            if audio.is_empty() {
+                push("None".into(), false, MenuAction::Heading);
+            } else {
+                let off = !audio.iter().any(|track| track.selected);
+                push("Off".into(), off, MenuAction::Track(TrackKind::Audio, None));
+                for track in audio {
+                    push(
+                        track.label.clone(),
+                        track.selected,
+                        MenuAction::Track(TrackKind::Audio, Some(track.id)),
+                    );
+                }
             }
         }
         let subtitles: Vec<&Track> = tracks
@@ -947,7 +1026,7 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        if !subtitles.is_empty() || !offered.is_empty() {
+        if loaded {
             push("SUBTITLES".into(), false, MenuAction::Heading);
             let off = !subtitles.iter().any(|track| track.selected);
             push(

@@ -13,14 +13,21 @@ use slint::{
 use tracing::{debug, warn};
 
 use super::generated::{MenuRow, OverlayWindow};
-use crate::core::mpv::PlayerCommand;
+use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
+use crate::stream::Site;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short grace period before fading out after the cursor leaves the window.
+const LEAVE_TIMEOUT: Duration = Duration::from_millis(600);
 /// How long a toast stays at most, as plugins ask for longer ones.
 const TOAST_LIMIT: Duration = Duration::from_secs(10);
 /// How long "Resumed at …" stays.
 const RESUMED_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long "YouTube opened" stays before hiding.
+const OPENED_TIMEOUT: Duration = Duration::from_millis(1600);
+/// How long "Failed to open …" stays before hiding.
+const FAILED_TIMEOUT: Duration = Duration::from_millis(3500);
 /// What one notch of the mouse wheel changes the volume by.
 const VOLUME_PER_NOTCH: f64 = 5.0;
 /// Slint's distance for one notch.
@@ -31,15 +38,20 @@ pub struct Hud {
     component: slint::Weak<OverlayWindow>,
     send: Box<dyn Fn(PlayerCommand)>,
     idle: Timer,
+    /// Short delay before hiding after the cursor leaves the window.
+    leave: Timer,
     /// Hides "Resumed at …".
     resumed: Timer,
     /// Hides the toast.
     toast: Timer,
+    /// Hides the link-status card after "Opened" or "Failed".
+    loading_timer: Timer,
     /// The last known cursor position on the screen.
     cursor: Cell<Option<(i32, i32)>>,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     paused: Cell<bool>,
+    speed: Cell<f64>,
 }
 
 impl Hud {
@@ -48,12 +60,15 @@ impl Hud {
             component: component.as_weak(),
             send,
             idle: Timer::default(),
+            leave: Timer::default(),
             resumed: Timer::default(),
             toast: Timer::default(),
+            loading_timer: Timer::default(),
             cursor: Cell::new(None),
             position: Cell::new(None),
             duration: Cell::new(None),
             paused: Cell::new(false),
+            speed: Cell::new(1.0),
         });
 
         let weak = Rc::downgrade(&hud);
@@ -69,11 +84,15 @@ impl Hud {
             if let Some(hud) = weak.upgrade() {
                 match event {
                     WinitEvent::CursorMoved { .. } => hud.on_cursor_moved(),
+                    WinitEvent::CursorLeft { .. } => hud.on_cursor_left(),
                     // Shows the volume that the wheel changes.
                     WinitEvent::MouseWheel { .. } => hud.wake(),
                     // Only keeps the HUD from hiding. Showing it here would put it under a click
                     // that was meant for the video.
-                    WinitEvent::MouseInput { .. } if hud.idle.running() => hud.idle.restart(),
+                    WinitEvent::MouseInput { .. } if hud.idle.running() => {
+                        hud.leave.stop();
+                        hud.idle.restart();
+                    }
                     _ => {}
                 }
             }
@@ -121,6 +140,37 @@ impl Hud {
                 (hud.send)(PlayerCommand::SeekAbsolute(0.0));
             }
         });
+        let weak = Rc::downgrade(&hud);
+        component.on_playlist_prev(move || {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::PlaylistPrev);
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_playlist_next(move || {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::PlaylistNext);
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_cycle_repeat(move || {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::CycleRepeat);
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_cycle_speed(move || {
+            if let Some(hud) = weak.upgrade() {
+                let next = next_speed(hud.speed.get());
+                (hud.send)(PlayerCommand::SetSpeed(next));
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_reset_speed(move || {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::SetSpeed(1.0));
+            }
+        });
         component.on_format_time(|seconds| format_time(seconds).into());
         hud
     }
@@ -142,6 +192,97 @@ impl Hud {
     pub fn set_title(&self, title: String) {
         if let Some(component) = self.component.upgrade() {
             component.set_file_title(title.into());
+        }
+    }
+
+    pub fn set_site(&self, site: Site) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_site_id(site.id());
+        }
+    }
+
+    pub fn show_loading(&self, site: Site, label: &str) {
+        self.loading_timer.stop();
+        if let Some(component) = self.component.upgrade() {
+            component.set_loading_site(site.id());
+            component.set_loading_state(1);
+            component.set_loading_text(label.into());
+            component.set_loading_visible(true);
+        }
+    }
+
+    pub fn show_loading_opened(&self, site: Site, label: &str) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        component.set_loading_site(site.id());
+        component.set_loading_state(2);
+        component.set_loading_text(label.into());
+        component.set_loading_visible(true);
+        let weak = self.component.clone();
+        self.loading_timer
+            .start(TimerMode::SingleShot, OPENED_TIMEOUT, move || {
+                if let Some(component) = weak.upgrade() {
+                    component.set_loading_visible(false);
+                }
+            });
+    }
+
+    pub fn show_loading_failed(&self, site: Site, label: &str) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        component.set_loading_site(site.id());
+        component.set_loading_state(3);
+        component.set_loading_text(label.into());
+        component.set_loading_visible(true);
+        let weak = self.component.clone();
+        self.loading_timer
+            .start(TimerMode::SingleShot, FAILED_TIMEOUT, move || {
+                if let Some(component) = weak.upgrade() {
+                    component.set_loading_visible(false);
+                }
+            });
+    }
+
+    pub fn hide_loading(&self) {
+        self.loading_timer.stop();
+        if let Some(component) = self.component.upgrade() {
+            component.set_loading_visible(false);
+        }
+    }
+
+    pub fn set_quality_label(&self, label: String) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_quality_label(label.into());
+        }
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.speed.set(speed);
+        if let Some(component) = self.component.upgrade() {
+            component.set_speed_label(format_speed(speed).into());
+            component.set_speed_active((speed - 1.0).abs() > 0.01);
+        }
+    }
+
+    pub fn set_repeat(&self, mode: RepeatMode) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_repeat_mode(mode.as_i32());
+        }
+    }
+
+    pub fn set_cache_duration(&self, seconds: Option<f64>) {
+        if let Some(component) = self.component.upgrade() {
+            let text = seconds.map(format_cache).unwrap_or_default();
+            component.set_cache_text(text.into());
+            component.set_cache_duration(seconds.unwrap_or(0.0).max(0.0) as f32);
+        }
+    }
+
+    pub fn set_has_playlist(&self, has_playlist: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_has_playlist(has_playlist);
         }
     }
 
@@ -246,6 +387,7 @@ impl Hud {
 
     /// Shows the HUD and the cursor until the mouse has been idle for a while.
     pub fn wake(&self) {
+        self.leave.stop();
         self.idle.restart();
         let Some(component) = self.component.upgrade() else {
             return;
@@ -255,6 +397,21 @@ impl Hud {
             component.set_hud_visible(true);
             self.update();
             (self.send)(PlayerCommand::RefreshTimePos);
+        }
+    }
+
+    fn on_cursor_left(self: &Rc<Self>) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        if component.get_hud_visible() {
+            let weak = Rc::downgrade(self);
+            self.leave
+                .start(TimerMode::SingleShot, LEAVE_TIMEOUT, move || {
+                    if let Some(hud) = weak.upgrade() {
+                        hud.hide();
+                    }
+                });
         }
     }
 
@@ -276,6 +433,7 @@ impl Hud {
             return;
         }
         self.idle.stop();
+        self.leave.stop();
         debug!("hiding the HUD");
         component.set_hud_visible(false);
         if component.get_pointer_inside() {
@@ -307,6 +465,57 @@ impl Hud {
     }
 }
 
+pub fn format_quality(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return String::new();
+    }
+    let long = width.max(height);
+    let short = width.min(height);
+    if long >= 3600 || short >= 2000 {
+        "4K".into()
+    } else if long >= 2400 || short >= 1400 {
+        "2K".into()
+    } else if long >= 1800 || short >= 1000 {
+        "1080p".into()
+    } else if long >= 1200 || short >= 700 {
+        "720p".into()
+    } else {
+        format!("{short}p")
+    }
+}
+
+const SPEED_PRESETS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+fn next_speed(current: f64) -> f64 {
+    SPEED_PRESETS
+        .iter()
+        .copied()
+        .find(|&preset| preset > current + 0.01)
+        .unwrap_or(SPEED_PRESETS[0])
+}
+
+fn format_speed(speed: f64) -> String {
+    let rounded = (speed * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        format!("{}×", rounded.round() as i64)
+    } else if ((rounded * 10.0) - (rounded * 10.0).round()).abs() < 0.05 {
+        format!("{rounded:.1}×")
+    } else {
+        format!("{rounded:.2}×")
+    }
+}
+
+fn format_cache(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    let mins = total / 60;
+    let secs = total % 60;
+    if mins > 0 {
+        format!("Cache: {mins}m {secs:02}s")
+    } else {
+        format!("Cache: {secs}s")
+    }
+}
+
 fn format_time(seconds: f32) -> String {
     let seconds = seconds.max(0.0) as u32;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -328,5 +537,32 @@ mod tests {
         assert_eq!(format_time(754.0), "12:34");
         assert_eq!(format_time(3600.0), "1:00:00");
         assert_eq!(format_time(36_061.0), "10:01:01");
+    }
+
+    #[test]
+    fn quality_labels_match_standard_tiers() {
+        assert_eq!(format_quality(0, 0), "");
+        assert_eq!(format_quality(3840, 2160), "4K");
+        assert_eq!(format_quality(3840, 1600), "4K");
+        assert_eq!(format_quality(2560, 1440), "2K");
+        assert_eq!(format_quality(1920, 1080), "1080p");
+        assert_eq!(format_quality(1080, 1920), "1080p");
+        assert_eq!(format_quality(1920, 800), "1080p");
+        assert_eq!(format_quality(1280, 720), "720p");
+        assert_eq!(format_quality(854, 480), "480p");
+        assert_eq!(format_quality(640, 360), "360p");
+    }
+
+    #[test]
+    fn speed_and_cache_labels_format_cleanly() {
+        assert_eq!(format_speed(1.0), "1×");
+        assert_eq!(format_speed(1.5), "1.5×");
+        assert_eq!(format_speed(1.25), "1.25×");
+        assert_eq!(format_speed(2.0), "2×");
+        assert_eq!(next_speed(1.0), 1.25);
+        assert_eq!(next_speed(2.0), 0.5);
+        assert_eq!(format_cache(0.0), "Cache: 0s");
+        assert_eq!(format_cache(45.9), "Cache: 45s");
+        assert_eq!(format_cache(125.4), "Cache: 2m 05s");
     }
 }

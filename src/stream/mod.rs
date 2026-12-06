@@ -29,6 +29,124 @@ pub fn is_link(text: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Known streaming sites that get a branded icon in the title bar and loading overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Site {
+    #[default]
+    None,
+    YouTube,
+    Twitch,
+    Kick,
+    X,
+    Vimeo,
+    Reddit,
+    TikTok,
+    Bilibili,
+    Dailymotion,
+    Generic,
+}
+
+impl Site {
+    pub fn from_url(url: &str) -> Self {
+        if !is_link(url) {
+            return Self::None;
+        }
+        let Some(host) = extract_host(url) else {
+            return Self::Generic;
+        };
+        let host = host
+            .strip_prefix("www.")
+            .or_else(|| host.strip_prefix("m."))
+            .or_else(|| host.strip_prefix("mobile."))
+            .unwrap_or(&host);
+        if matches_domain(host, "youtube.com")
+            || matches_domain(host, "youtu.be")
+            || matches_domain(host, "youtube-nocookie.com")
+        {
+            Self::YouTube
+        } else if matches_domain(host, "twitch.tv") {
+            Self::Twitch
+        } else if matches_domain(host, "kick.com") {
+            Self::Kick
+        } else if matches_domain(host, "x.com") || matches_domain(host, "twitter.com") {
+            Self::X
+        } else if matches_domain(host, "vimeo.com") {
+            Self::Vimeo
+        } else if matches_domain(host, "reddit.com") || matches_domain(host, "redd.it") {
+            Self::Reddit
+        } else if matches_domain(host, "tiktok.com") {
+            Self::TikTok
+        } else if matches_domain(host, "bilibili.com") || matches_domain(host, "b23.tv") {
+            Self::Bilibili
+        } else if matches_domain(host, "dailymotion.com") || matches_domain(host, "dai.ly") {
+            Self::Dailymotion
+        } else {
+            Self::Generic
+        }
+    }
+
+    pub fn id(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::YouTube => 1,
+            Self::Twitch => 2,
+            Self::Kick => 3,
+            Self::X => 4,
+            Self::Vimeo => 5,
+            Self::Reddit => 6,
+            Self::TikTok => 7,
+            Self::Bilibili => 8,
+            Self::Dailymotion => 9,
+            Self::Generic => 10,
+        }
+    }
+
+    pub fn name(self, url: &str) -> String {
+        match self {
+            Self::YouTube => "YouTube".into(),
+            Self::Twitch => "Twitch".into(),
+            Self::Kick => "Kick".into(),
+            Self::X => "X".into(),
+            Self::Vimeo => "Vimeo".into(),
+            Self::Reddit => "Reddit".into(),
+            Self::TikTok => "TikTok".into(),
+            Self::Bilibili => "Bilibili".into(),
+            Self::Dailymotion => "Dailymotion".into(),
+            Self::Generic | Self::None => match extract_host(url) {
+                Some(host) => host.strip_prefix("www.").unwrap_or(&host).to_owned(),
+                None => "link".into(),
+            },
+        }
+    }
+
+    pub fn opening_label(self, url: &str) -> String {
+        format!("Opening {}", self.name(url))
+    }
+
+    pub fn opened_label(self, url: &str) -> String {
+        format!("{} opened", self.name(url))
+    }
+
+    pub fn failed_label(self, url: &str) -> String {
+        format!("Failed to open {}", self.name(url))
+    }
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 pub struct Resolved {
     /// Which [`Resolver::resolve`] this answers.
     pub request: u64,
@@ -260,6 +378,28 @@ mod tests {
         assert!(!is_link("C:\\videos\\a.mkv"));
         assert!(!is_link("http"));
         assert!(!is_link("ftp://example.com"));
+    }
+
+    #[test]
+    fn detects_known_sites_from_urls() {
+        assert_eq!(Site::from_url("https://www.youtube.com/watch?v=abc"), Site::YouTube);
+        assert_eq!(Site::from_url("https://youtu.be/abc"), Site::YouTube);
+        assert_eq!(Site::from_url("https://music.youtube.com/watch?v=abc"), Site::YouTube);
+        assert_eq!(Site::from_url("https://www.twitch.tv/shroud"), Site::Twitch);
+        assert_eq!(Site::from_url("https://kick.com/xqc"), Site::Kick);
+        assert_eq!(Site::from_url("https://x.com/user/status/1"), Site::X);
+        assert_eq!(Site::from_url("https://vimeo.com/12345"), Site::Vimeo);
+        assert_eq!(Site::from_url("https://www.reddit.com/r/videos/"), Site::Reddit);
+        assert_eq!(Site::from_url("https://www.tiktok.com/@a/video/1"), Site::TikTok);
+        assert_eq!(Site::from_url("https://www.bilibili.com/video/BV1"), Site::Bilibili);
+        assert_eq!(Site::from_url("https://www.dailymotion.com/video/x1"), Site::Dailymotion);
+        assert_eq!(Site::from_url("https://streamable.com/abc"), Site::Generic);
+        assert_eq!(Site::from_url("C:\\videos\\a.mkv"), Site::None);
+        assert_eq!(Site::YouTube.opening_label("https://youtu.be/abc"), "Opening YouTube");
+        assert_eq!(
+            Site::Generic.opening_label("https://www.streamable.com/abc"),
+            "Opening streamable.com"
+        );
     }
 
     #[test]
