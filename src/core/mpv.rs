@@ -27,6 +27,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 pub enum PlayerCommand {
     LoadFile(String),
     TogglePause,
+    SetPaused(bool),
     SeekRelative(i32),
     /// In seconds from the start.
     SeekAbsolute(f64),
@@ -37,6 +38,7 @@ pub enum PlayerCommand {
     /// Added to the volume, which stays between 0 and 100.
     AdjustVolume(f64),
     ToggleMute,
+    SetMute(bool),
     Quit,
 }
 
@@ -45,6 +47,8 @@ pub enum PlayerEvent {
     Ready(WakeHandle),
     /// A file was loaded (`true`) or has ended (`false`).
     FileLoaded(bool),
+    /// The loaded file, sent just before `FileLoaded(true)`. Absent if mpv can't say.
+    Path(String),
     /// Video output is (re)configured, so mpv's inner window exists.
     VideoConfigured,
     /// Width divided by height as displayed. `None` without video.
@@ -608,6 +612,7 @@ impl<'a> Mpv<'a> {
                 }
             }
             PlayerCommand::TogglePause
+            | PlayerCommand::SetPaused(_)
             | PlayerCommand::SeekRelative(_)
             | PlayerCommand::SeekAbsolute(_)
                 if !self.file_loaded.get() =>
@@ -622,6 +627,17 @@ impl<'a> Mpv<'a> {
                     }
                 } else {
                     let _ = self.command(&["cycle", "pause"]);
+                }
+            }
+            PlayerCommand::SetPaused(true) => self.set_paused(true),
+            PlayerCommand::SetPaused(false) => {
+                // As with `TogglePause`: resuming at the end starts over.
+                if self.get_flag(c"eof-reached") == Some(true) {
+                    if self.seek("0", "absolute").is_ok() {
+                        self.set_paused(false);
+                    }
+                } else {
+                    self.set_paused(false);
                 }
             }
             PlayerCommand::SeekRelative(seconds) => {
@@ -640,6 +656,9 @@ impl<'a> Mpv<'a> {
             }
             PlayerCommand::ToggleMute => {
                 let _ = self.command(&["cycle", "mute"]);
+            }
+            PlayerCommand::SetMute(muted) => {
+                let _ = self.command(&["set", "mute", if muted { "yes" } else { "no" }]);
             }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
@@ -773,6 +792,7 @@ impl<'a> Mpv<'a> {
                 self.file_loaded.set(true);
                 match self.get_string(c"path") {
                     Some(path) => {
+                        self.events.send(PlayerEvent::Path(path.clone()));
                         self.current.replace(Some(Current {
                             path,
                             position: None,

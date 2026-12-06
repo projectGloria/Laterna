@@ -1,5 +1,6 @@
 mod core;
 mod platform;
+mod plugins;
 mod ui;
 
 use std::cell::{Cell, OnceCell};
@@ -19,6 +20,7 @@ use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
 use crate::core::storage::{self, Storage};
 use crate::platform::win32::{self, Awake, HostEvent, HostWindow, Layout};
+use crate::plugins::{PluginEvent, PluginHost};
 use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
@@ -134,6 +136,13 @@ fn run(api: MpvApi) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    // Without plugins, Laterna still plays.
+    match PluginHost::spawn(window.notifier()) {
+        Ok(plugins) => {
+            app.plugins.get_or_init(|| plugins);
+        }
+        Err(err) => error!(%err, "could not start the plugin thread"),
+    }
     if let Some(path) = file_argument() {
         player.send(PlayerCommand::LoadFile(path));
     }
@@ -150,6 +159,9 @@ fn run(api: MpvApi) -> ExitCode {
         win32::run_until_destroyed(window.hwnd());
     }
 
+    if let Some(plugins) = app.plugins.get() {
+        plugins.stop();
+    }
     // Normally mpv is gone too. This keeps `join` from waiting forever if a message got lost.
     player.send(PlayerCommand::Quit);
     player.release_wake();
@@ -238,6 +250,7 @@ struct App {
     player: OnceCell<PlayerClient>,
     overlay: OnceCell<Overlay>,
     storage: OnceCell<Storage>,
+    plugins: OnceCell<PluginHost>,
     closing: Cell<bool>,
     failed: Cell<bool>,
     video_windows_logged: Cell<bool>,
@@ -276,6 +289,7 @@ impl App {
             }
             HostEvent::CloseRequested => self.close(host),
             HostEvent::PlayerEvent => self.drain_player_events(host),
+            HostEvent::PluginRequest => self.drain_plugin_requests(),
             HostEvent::MpvDestroyed => {
                 if !self.closing.replace(true) {
                     error!("the player stopped unexpectedly, closing");
@@ -347,6 +361,23 @@ impl App {
         }
     }
 
+    fn drain_plugin_requests(&self) {
+        let Some(plugins) = self.plugins.get() else {
+            return;
+        };
+        plugins.clear_wakeup_flag();
+        while let Some(command) = plugins.next_command() {
+            self.send(command);
+        }
+    }
+
+    /// Passes an event on to the plugins.
+    fn forward(&self, event: PluginEvent) {
+        if let Some(plugins) = self.plugins.get() {
+            plugins.notify(event);
+        }
+    }
+
     /// Shows the controls, so that a change made with the keyboard can be seen.
     fn wake_hud(&self) {
         if let Some(overlay) = self.overlay.get() {
@@ -382,10 +413,14 @@ impl App {
                 }
                 PlayerEvent::FileLoaded(loaded) => {
                     playback.loaded = loaded;
-                    if !loaded && let Some(overlay) = self.overlay.get() {
-                        overlay.hud().hide_resumed();
+                    if !loaded {
+                        if let Some(overlay) = self.overlay.get() {
+                            overlay.hud().hide_resumed();
+                        }
+                        self.forward(PluginEvent::End);
                     }
                 }
+                PlayerEvent::Path(path) => self.forward(PluginEvent::Load(path)),
                 PlayerEvent::VideoAspect(aspect) => {
                     debug!(?aspect);
                     playback.video = aspect.is_some();
@@ -403,23 +438,31 @@ impl App {
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_paused(paused.unwrap_or(false));
                     }
+                    if let Some(paused) = paused {
+                        self.forward(PluginEvent::Pause(paused));
+                    }
                 }
                 PlayerEvent::Duration(duration) => {
                     debug!(?duration);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_duration(duration);
                     }
+                    self.forward(PluginEvent::Duration(duration));
                 }
                 PlayerEvent::TimePos(position) => {
                     trace!(?position);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_position(position);
                     }
+                    self.forward(PluginEvent::Time(position));
                 }
                 PlayerEvent::Volume(volume) => {
                     debug!(?volume);
-                    if let (Some(overlay), Some(volume)) = (self.overlay.get(), volume) {
-                        overlay.hud().set_volume(volume);
+                    if let Some(volume) = volume {
+                        if let Some(overlay) = self.overlay.get() {
+                            overlay.hud().set_volume(volume);
+                        }
+                        self.forward(PluginEvent::Volume(volume));
                     }
                 }
                 PlayerEvent::Muted(muted) => {
@@ -427,12 +470,17 @@ impl App {
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_muted(muted.unwrap_or(false));
                     }
+                    if let Some(muted) = muted {
+                        self.forward(PluginEvent::Mute(muted));
+                    }
                 }
                 PlayerEvent::Title(title) => {
                     debug!(?title);
+                    let title = title.unwrap_or_default();
                     if let Some(overlay) = self.overlay.get() {
-                        overlay.hud().set_title(title.unwrap_or_default());
+                        overlay.hud().set_title(title.clone());
                     }
+                    self.forward(PluginEvent::Title(title));
                 }
                 PlayerEvent::Resumed(position) => {
                     if let Some(overlay) = self.overlay.get() {

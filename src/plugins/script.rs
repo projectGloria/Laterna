@@ -1,0 +1,295 @@
+//! One plugin: a script with its own QuickJS runtime, so that its memory limit, its time limit
+//! and its unloading concern it alone.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rquickjs::context::EvalOptions;
+use rquickjs::{Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
+use tracing::{debug, error, info, warn};
+
+use super::{PlayerState, PluginEvent, Requests};
+use crate::core::mpv::PlayerCommand;
+
+const PRELUDE: &str = include_str!("prelude.js");
+/// How long one call into a plugin may run before it is stopped.
+const TIME_LIMIT: Duration = Duration::from_secs(1);
+const MEMORY_LIMIT: usize = 64 << 20;
+/// Well below the plugin thread's own stack.
+const STACK_LIMIT: usize = 1 << 20;
+/// How many player commands one call into a plugin may make.
+const COMMAND_LIMIT: u32 = 100;
+/// Longer log lines are cut.
+const LOG_LIMIT: usize = 2000;
+
+/// Why a plugin can't go on.
+pub enum Failure {
+    /// It ran for longer than [`TIME_LIMIT`].
+    TimedOut,
+    Error(String),
+}
+
+/// Shared with the interrupt handler and the native functions.
+struct Limits {
+    deadline: Cell<Option<Instant>>,
+    timed_out: Cell<bool>,
+    commands: Cell<u32>,
+    stop: Arc<AtomicBool>,
+}
+
+pub struct Plugin {
+    // Fields drop in order: the function holds the context, and both need the runtime.
+    dispatch: Persistent<Function<'static>>,
+    context: Context,
+    _runtime: Runtime,
+    limits: Rc<Limits>,
+}
+
+impl Plugin {
+    /// Runs the plugin's script. `name` is its file name.
+    pub fn load(
+        name: &str,
+        source: String,
+        state: &PlayerState,
+        requests: &Requests,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self, Failure> {
+        let error = |err: rquickjs::Error| Failure::Error(err.to_string());
+        let runtime = Runtime::new().map_err(error)?;
+        runtime.set_memory_limit(MEMORY_LIMIT);
+        runtime.set_max_stack_size(STACK_LIMIT);
+        let limits = Rc::new(Limits {
+            deadline: Cell::new(None),
+            timed_out: Cell::new(false),
+            commands: Cell::new(0),
+            stop: Arc::clone(stop),
+        });
+        {
+            let limits = Rc::clone(&limits);
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                let late = limits
+                    .deadline
+                    .get()
+                    .is_some_and(|deadline| Instant::now() >= deadline);
+                if late {
+                    limits.timed_out.set(true);
+                }
+                late || limits.stop.load(Ordering::Acquire)
+            })));
+        }
+        let context = Context::full(&runtime).map_err(error)?;
+        let plugin_name: Rc<str> = name.into();
+        let dispatch = limits.guard(|| {
+            context.with(|ctx| {
+                let native = native(&ctx, &plugin_name, requests, &limits)
+                    .map_err(|err| describe(&ctx, err))?;
+                let initial = snapshot(&ctx, state).map_err(|err| describe(&ctx, err))?;
+                let mut options = EvalOptions::default();
+                options.filename = Some("laterna-prelude.js".to_owned());
+                let prelude: Function = ctx
+                    .eval_with_options(PRELUDE, options)
+                    .map_err(|err| describe(&ctx, err))?;
+                let dispatch: Function = prelude
+                    .call((native, initial))
+                    .map_err(|err| describe(&ctx, err))?;
+                let mut options = EvalOptions::default();
+                options.strict = false;
+                options.filename = Some(name.to_owned());
+                ctx.eval_with_options::<(), _>(source, options)
+                    .map_err(|err| describe(&ctx, err))?;
+                drain_jobs(&ctx)?;
+                Ok(Persistent::save(&ctx, dispatch))
+            })
+        });
+        let dispatch = limits.check(dispatch)?;
+        Ok(Self {
+            dispatch,
+            context,
+            _runtime: runtime,
+            limits,
+        })
+    }
+
+    /// Updates the plugin's view of the player and calls its handlers.
+    pub fn dispatch(&self, event: &PluginEvent) -> Result<(), Failure> {
+        let result = self.limits.guard(|| {
+            self.context.with(|ctx| {
+                let call = || {
+                    let (name, value) = event_value(&ctx, event)?;
+                    let dispatch = self.dispatch.clone().restore(&ctx)?;
+                    dispatch.call::<_, ()>((name, value))
+                };
+                call().map_err(|err| describe(&ctx, err))?;
+                drain_jobs(&ctx)
+            })
+        });
+        self.limits.check(result)
+    }
+}
+
+impl Limits {
+    /// Runs a call into the plugin under the time and command limits.
+    fn guard<R>(&self, call: impl FnOnce() -> R) -> R {
+        self.deadline.set(Some(Instant::now() + TIME_LIMIT));
+        self.commands.set(0);
+        let result = call();
+        self.deadline.set(None);
+        result
+    }
+
+    fn check<T>(&self, result: Result<T, String>) -> Result<T, Failure> {
+        if self.timed_out.get() {
+            return Err(Failure::TimedOut);
+        }
+        result.map_err(Failure::Error)
+    }
+}
+
+/// Runs the promise callbacks that are due.
+fn drain_jobs(ctx: &Ctx<'_>) -> Result<(), String> {
+    ctx.drain_jobs().map_err(|err| match err.into_value(ctx) {
+        Ok(value) => format!("in a promise callback: {}", describe_value(value)),
+        Err(err) => format!("in a promise callback: {err}"),
+    })
+}
+
+/// The functions the prelude builds the plugin's API on.
+fn native<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &Rc<str>,
+    requests: &Requests,
+    limits: &Rc<Limits>,
+) -> rquickjs::Result<Object<'js>> {
+    let native = Object::new(ctx.clone())?;
+    let command = {
+        let requests = requests.clone();
+        let limits = Rc::clone(limits);
+        move |ctx: Ctx<'js>, name: String, number: f64, text: String| -> rquickjs::Result<()> {
+            let count = limits.commands.get() + 1;
+            if count > COMMAND_LIMIT {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "too many player commands in one call",
+                ));
+            }
+            limits.commands.set(count);
+            let command = player_command(&name, number, text)
+                .map_err(|message| Exception::throw_type(&ctx, &message))?;
+            requests.send(command);
+            Ok(())
+        }
+    };
+    native.set("command", Function::new(ctx.clone(), command)?)?;
+    let log = {
+        let plugin = Rc::clone(plugin);
+        move |level: i32, text: String| {
+            let text = match text.char_indices().nth(LOG_LIMIT) {
+                Some((end, _)) => format!("{}…", &text[..end]),
+                None => text,
+            };
+            match level {
+                0 => debug!(target: "plugin", "[{plugin}] {text}"),
+                1 => info!(target: "plugin", "[{plugin}] {text}"),
+                2 => warn!(target: "plugin", "[{plugin}] {text}"),
+                _ => error!(target: "plugin", "[{plugin}] {text}"),
+            }
+        }
+    };
+    native.set("log", Function::new(ctx.clone(), log)?)?;
+    Ok(native)
+}
+
+/// A command as the prelude passes it on.
+fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand, String> {
+    Ok(match name {
+        "play" => PlayerCommand::SetPaused(false),
+        "pause" => PlayerCommand::SetPaused(true),
+        "togglePause" => PlayerCommand::TogglePause,
+        // Saturates, as a seek that far ends up at either end anyway.
+        "seek" => PlayerCommand::SeekRelative(number.round() as i32),
+        "seekTo" => PlayerCommand::SeekAbsolute(number.max(0.0)),
+        "open" => {
+            // Not a URL nor one of mpv's protocols: plugins only get to play local files.
+            if !Path::new(&text).is_absolute() {
+                return Err(format!("not an absolute path: {text}"));
+            }
+            PlayerCommand::LoadFile(text)
+        }
+        "setVolume" => PlayerCommand::SetVolume(number.clamp(0.0, 100.0)),
+        "setMuted" => PlayerCommand::SetMute(number != 0.0),
+        _ => return Err(format!("unknown command '{name}'")),
+    })
+}
+
+fn snapshot<'js>(ctx: &Ctx<'js>, state: &PlayerState) -> rquickjs::Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    match &state.path {
+        Some(path) => object.set("path", path.as_str())?,
+        None => object.set("path", Value::new_null(ctx.clone()))?,
+    }
+    object.set("position", number(ctx, state.position))?;
+    object.set("duration", number(ctx, state.duration))?;
+    object.set("paused", state.paused)?;
+    object.set("volume", state.volume)?;
+    object.set("muted", state.muted)?;
+    object.set("title", state.title.as_str())?;
+    Ok(object)
+}
+
+/// The event's name in the API, and the value its handlers get.
+fn event_value<'js>(
+    ctx: &Ctx<'js>,
+    event: &PluginEvent,
+) -> rquickjs::Result<(&'static str, Value<'js>)> {
+    let text = |text: &str| -> rquickjs::Result<Value<'js>> {
+        Ok(rquickjs::String::from_str(ctx.clone(), text)?.into_value())
+    };
+    Ok(match event {
+        PluginEvent::Load(path) => ("load", text(path)?),
+        PluginEvent::End => ("end", Value::new_null(ctx.clone())),
+        PluginEvent::Pause(paused) => ("pause", Value::new_bool(ctx.clone(), *paused)),
+        PluginEvent::Time(position) => ("time", number(ctx, *position)),
+        PluginEvent::Duration(duration) => ("duration", number(ctx, *duration)),
+        PluginEvent::Volume(volume) => ("volume", Value::new_float(ctx.clone(), *volume)),
+        PluginEvent::Mute(muted) => ("mute", Value::new_bool(ctx.clone(), *muted)),
+        PluginEvent::Title(title) => ("title", text(title)?),
+    })
+}
+
+/// `null` when unknown.
+fn number<'js>(ctx: &Ctx<'js>, value: Option<f64>) -> Value<'js> {
+    match value {
+        Some(value) => Value::new_float(ctx.clone(), value),
+        None => Value::new_null(ctx.clone()),
+    }
+}
+
+/// Takes the pending exception if that's what went wrong.
+fn describe(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
+    if err.is_exception() {
+        describe_value(ctx.catch())
+    } else {
+        err.to_string()
+    }
+}
+
+fn describe_value(value: Value<'_>) -> String {
+    if let Some(exception) = value
+        .as_object()
+        .and_then(|object| Exception::from_object(object.clone()))
+    {
+        let message = exception.message().unwrap_or_default();
+        return match exception.stack() {
+            Some(stack) if !stack.trim().is_empty() => format!("{message}\n{}", stack.trim_end()),
+            _ => message,
+        };
+    }
+    match value.get::<rquickjs::Coerced<String>>() {
+        Ok(text) => text.0.chars().take(LOG_LIMIT).collect(),
+        Err(_) => format!("a thrown {}", value.type_name()),
+    }
+}

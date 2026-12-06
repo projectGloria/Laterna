@@ -49,6 +49,8 @@ pub const WM_APP_MPV_DESTROYED: u32 = WM_APP + 2;
 const WM_APP_DRAG_MOVE: u32 = WM_APP + 3;
 /// `wparam` is a [`WindowAction`].
 const WM_APP_WINDOW_ACTION: u32 = WM_APP + 4;
+/// Plugins have requests waiting.
+const WM_APP_PLUGIN_REQUEST: u32 = WM_APP + 5;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -78,6 +80,8 @@ pub enum HostEvent {
     CloseRequested,
     PlayerEvent,
     MpvDestroyed,
+    /// Plugins have requests waiting.
+    PluginRequest,
     /// Added to the volume.
     AdjustVolume(f64),
     ToggleMute,
@@ -118,7 +122,7 @@ impl WindowAction {
     }
 }
 
-/// Posts the player's messages to the host window from any thread.
+/// Posts the player's and the plugins' messages to the host window from any thread.
 #[derive(Clone, Copy)]
 pub struct HostNotifier(isize);
 
@@ -129,6 +133,10 @@ impl HostNotifier {
 
     pub fn post_mpv_destroyed(self) -> Result<()> {
         self.post(WM_APP_MPV_DESTROYED)
+    }
+
+    pub fn post_plugin_request(self) -> Result<()> {
+        self.post(WM_APP_PLUGIN_REQUEST)
     }
 
     fn post(self, message: u32) -> Result<()> {
@@ -809,6 +817,10 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         }
         WM_APP_MPV_DESTROYED => {
             (state.handler)(hwnd, HostEvent::MpvDestroyed);
+            Some(LRESULT(0))
+        }
+        WM_APP_PLUGIN_REQUEST => {
+            (state.handler)(hwnd, HostEvent::PluginRequest);
             Some(LRESULT(0))
         }
         WM_APP_DRAG_MOVE => {

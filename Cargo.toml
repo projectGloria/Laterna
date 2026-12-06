@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 crossbeam-channel = "0.5.17"
 libloading = "0.9.1"
+notify = { version = "9.0.0", default-features = false }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 slint = { version = "~1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "unstable-winit-030"] }
 tracing = "0.1.44"
