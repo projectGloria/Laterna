@@ -229,7 +229,26 @@ impl HostWindow {
         }
     }
 
-    pub fn show(&self) {
+    /// Shows the window where `layout` says, or where it was created.
+    pub fn show(&self, layout: Layout) {
+        self.state.last_pip.set(layout.pip);
+        if let Some((rect, maximized)) = layout.window
+            && let Some(mut placement) = window_placement(self.hwnd)
+        {
+            placement.rcNormalPosition = rect;
+            placement.showCmd = if maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            }
+            .0 as u32;
+            // SAFETY: `hwnd` is valid and `placement` was read from it. A rect that is off every
+            // screen now is moved onto one.
+            match unsafe { SetWindowPlacement(self.hwnd, &placement) } {
+                Ok(()) => return,
+                Err(err) => error!(%err, "could not restore the window's placement"),
+            }
+        }
         // SAFETY: `hwnd` is valid.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
@@ -283,6 +302,48 @@ fn host_state<'a>(host: HWND) -> Option<&'a HostState> {
     // SAFETY: the value is null or the HostState that HostWindow keeps alive, and it is only ever
     // shared. HostWindow resets it before releasing the state, which happens after the event loop.
     unsafe { (GetWindowLongPtrW(host, GWLP_USERDATA) as *const HostState).as_ref() }
+}
+
+/// Where the window is, to open there next time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// The window when neither fullscreen nor in picture-in-picture, as `WINDOWPLACEMENT` gives it
+    /// (in workspace coordinates), and whether it is maximized.
+    pub window: Option<(RECT, bool)>,
+    /// Picture-in-picture, in screen coordinates.
+    pub pip: Option<RECT>,
+}
+
+pub fn layout(host: HWND) -> Layout {
+    let Some(state) = host_state(host) else {
+        return Layout::default();
+    };
+    let placement = state
+        .pip
+        .get()
+        .map(|(placement, _)| placement)
+        .or(state.fullscreen.get().map(|(_, placement)| placement))
+        .or_else(|| window_placement(host));
+    let window = placement.map(|placement| {
+        let shown = placement.showCmd as i32;
+        let maximized = shown == SW_SHOWMAXIMIZED.0
+            || (shown == SW_SHOWMINIMIZED.0 && placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
+        (placement.rcNormalPosition, maximized)
+    });
+    let mut pip = state.last_pip.get();
+    if state.pip.get().is_some() {
+        let mut rect = RECT::default();
+        // SAFETY: `host` is valid and `rect` is writable.
+        let placed = unsafe {
+            !IsZoomed(host).as_bool()
+                && !IsIconic(host).as_bool()
+                && GetWindowRect(host, &mut rect).is_ok()
+        };
+        if placed {
+            pip = Some(rect);
+        }
+    }
+    Layout { window, pip }
 }
 
 /// Sets the aspect ratio that resizing by the edges keeps. Call on the window's own thread.

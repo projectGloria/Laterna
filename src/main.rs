@@ -13,11 +13,12 @@ use std::rc::Rc;
 use libloading::os::windows::Library;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, trace, warn};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 
 use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
-use crate::platform::win32::{self, Awake, HostEvent, HostWindow};
+use crate::core::storage::{self, Storage};
+use crate::platform::win32::{self, Awake, HostEvent, HostWindow, Layout};
 use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
@@ -87,7 +88,16 @@ fn describe(err: &dyn Error) -> String {
 }
 
 fn run(api: MpvApi) -> ExitCode {
+    let (storage, storage_thread) = match Storage::spawn() {
+        Ok(storage) => storage,
+        Err(err) => {
+            error!(%err, "could not start the storage thread");
+            return ExitCode::FAILURE;
+        }
+    };
+    let layout = load_layout(&storage);
     let app = Rc::new(App::default());
+    app.storage.get_or_init(|| storage.clone());
     let handler = {
         let app = Rc::clone(&app);
         Box::new(move |host, event| app.handle(host, event))
@@ -116,17 +126,18 @@ fn run(api: MpvApi) -> ExitCode {
         }
     };
     app.overlay.get_or_init(|| overlay);
-    let player = match PlayerClient::spawn(api, window.video_id(), window.notifier()) {
-        Ok(player) => app.player.get_or_init(|| player),
-        Err(err) => {
-            error!(%err, "could not start the mpv thread");
-            return ExitCode::FAILURE;
-        }
-    };
+    let player =
+        match PlayerClient::spawn(api, window.video_id(), window.notifier(), storage.clone()) {
+            Ok(player) => app.player.get_or_init(|| player),
+            Err(err) => {
+                error!(%err, "could not start the mpv thread");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Some(path) = file_argument() {
         player.send(PlayerCommand::LoadFile(path));
     }
-    window.show();
+    window.show(layout);
 
     if let Err(err) = slint::run_event_loop() {
         error!(%err, "the event loop failed");
@@ -144,6 +155,9 @@ fn run(api: MpvApi) -> ExitCode {
     player.release_wake();
     while player.next_event().is_some() {}
     player.join();
+    // After the mpv thread, which saves the last progress as it ends.
+    storage.close();
+    storage_thread.join();
     info!("exiting");
     if app.failed.get() {
         ExitCode::FAILURE
@@ -172,11 +186,58 @@ fn file_argument() -> Option<String> {
         .ok()
 }
 
+const WINDOW_KEY: &str = "window";
+const PIP_KEY: &str = "pip";
+
+fn load_layout(storage: &Storage) -> Layout {
+    let window = storage
+        .preference(WINDOW_KEY)
+        .and_then(|text| storage::decode_ints::<5>(&text))
+        .and_then(|[left, top, right, bottom, maximized]| {
+            Some((rect(left, top, right, bottom)?, maximized != 0))
+        });
+    let pip = storage
+        .preference(PIP_KEY)
+        .and_then(|text| storage::decode_ints::<4>(&text))
+        .and_then(|[left, top, right, bottom]| rect(left, top, right, bottom));
+    debug!(?window, ?pip, "restoring the layout");
+    Layout { window, pip }
+}
+
+fn save_layout(storage: &Storage, layout: Layout) {
+    debug!(?layout, "saving the layout");
+    if let Some((rect, maximized)) = layout.window {
+        let values = [
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            i32::from(maximized),
+        ];
+        storage.set_preference(WINDOW_KEY, storage::encode_ints(&values));
+    }
+    if let Some(rect) = layout.pip {
+        let values = [rect.left, rect.top, rect.right, rect.bottom];
+        storage.set_preference(PIP_KEY, storage::encode_ints(&values));
+    }
+}
+
+/// A rect that isn't empty.
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<RECT> {
+    (right > left && bottom > top).then_some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
 /// Connects the host window to the player. Lives on the main thread.
 #[derive(Default)]
 struct App {
     player: OnceCell<PlayerClient>,
     overlay: OnceCell<Overlay>,
+    storage: OnceCell<Storage>,
     closing: Cell<bool>,
     failed: Cell<bool>,
     video_windows_logged: Cell<bool>,
@@ -261,6 +322,9 @@ impl App {
     /// The end of the shutdown, with mpv gone.
     fn finish(&self, host: HWND) {
         self.update_awake(Playback::default());
+        if let Some(storage) = self.storage.get() {
+            save_layout(storage, win32::layout(host));
+        }
         if let Some(overlay) = self.overlay.get() {
             overlay.close(host);
         }

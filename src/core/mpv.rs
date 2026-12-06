@@ -16,10 +16,13 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use tracing::{debug, error, info, warn};
 
 use super::ffi::{self, MpvApi};
+use super::storage::{Progress, Storage};
 use crate::platform::win32::{HostNotifier, VideoWindowId};
 
 /// mpv reports `time-pos` for every frame.
 const TIME_POS_INTERVAL: Duration = Duration::from_millis(250);
+/// How often progress is saved during playback, in case Laterna doesn't get to save it on exit.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 pub enum PlayerCommand {
     LoadFile(String),
@@ -106,6 +109,7 @@ impl PlayerClient {
         api: MpvApi,
         video: VideoWindowId,
         notifier: HostNotifier,
+        storage: Storage,
     ) -> std::io::Result<Self> {
         let (command_tx, command_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
@@ -117,7 +121,7 @@ impl PlayerClient {
         };
         let thread = thread::Builder::new()
             .name("mpv".into())
-            .spawn(move || mpv_thread(command_rx, api, video, sender))?;
+            .spawn(move || mpv_thread(command_rx, api, video, sender, storage))?;
         Ok(Self {
             commands: command_tx,
             events: event_rx,
@@ -197,10 +201,11 @@ fn mpv_thread(
     api: MpvApi,
     video: VideoWindowId,
     events: EventSender,
+    storage: Storage,
 ) {
     // Declared first, so dropped last: after the handle inside `run`, even when unwinding.
     let _notify = NotifyDestroyed(events.notifier);
-    match run(&commands, api, video, &events) {
+    match run(&commands, api, video, &events, storage) {
         Ok(()) => debug!("mpv thread finished"),
         Err(err) => error!("player stopped: {err}"),
     }
@@ -211,10 +216,11 @@ fn run(
     api: MpvApi,
     video: VideoWindowId,
     events: &EventSender,
+    storage: Storage,
 ) -> Result<(), String> {
     // `wake` is declared after `mpv` and therefore dropped before it, which an early return relies
     // on: dropping `mpv` waits for the wake handle to be gone.
-    let (mpv, wake) = Mpv::create(api, events)?;
+    let (mpv, wake) = Mpv::create(api, events, storage)?;
     mpv.configure(video)?;
     mpv.check("mpv_initialize", mpv.initialize())?;
     match mpv.get_string(c"mpv-version") {
@@ -227,7 +233,10 @@ fn run(
     loop {
         loop {
             match commands.try_recv() {
-                Ok(PlayerCommand::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(PlayerCommand::Quit) | Err(TryRecvError::Disconnected) => {
+                    mpv.save_progress();
+                    return Ok(());
+                }
                 Ok(command) => mpv.execute(command),
                 Err(TryRecvError::Empty) => break,
             }
@@ -280,6 +289,17 @@ struct Mpv<'a> {
     /// From a seek command until playback restarts. Positions in between are outdated.
     seeking: Cell<bool>,
     time_pos_sent: Cell<Option<Instant>>,
+    storage: Storage,
+    /// The file that is loaded, for the watch history.
+    current: RefCell<Option<Current>>,
+}
+
+struct Current {
+    path: String,
+    /// The last known position. `None` until playback has started.
+    position: Option<f64>,
+    duration: Option<f64>,
+    saved: Instant,
 }
 
 impl Drop for Mpv<'_> {
@@ -296,7 +316,11 @@ impl Drop for Mpv<'_> {
 }
 
 impl<'a> Mpv<'a> {
-    fn create(api: MpvApi, events: &'a EventSender) -> Result<(Self, WakeHandle), String> {
+    fn create(
+        api: MpvApi,
+        events: &'a EventSender,
+        storage: Storage,
+    ) -> Result<(Self, WakeHandle), String> {
         if !ffi::set_c_numeric_locale() {
             error!("setlocale(LC_NUMERIC, \"C\") failed");
         }
@@ -315,6 +339,8 @@ impl<'a> Mpv<'a> {
             output_checked: Cell::new(false),
             seeking: Cell::new(false),
             time_pos_sent: Cell::new(None),
+            storage,
+            current: RefCell::new(None),
         };
         let wake = WakeHandle {
             ctx,
@@ -502,8 +528,23 @@ impl<'a> Mpv<'a> {
     fn execute(&self, command: PlayerCommand) {
         match command {
             PlayerCommand::LoadFile(path) => {
-                info!("loading {path}");
-                if self.command(&["loadfile", &path]).is_ok() {
+                // Reopening the same file picks up where it is now.
+                self.save_progress();
+                let options = match self.storage.resume_point(&path) {
+                    Some(position) => {
+                        info!("loading {path}, resuming at {position:.1} s");
+                        format!("start={position:.3}")
+                    }
+                    None => {
+                        info!("loading {path}");
+                        String::new()
+                    }
+                };
+                // The index is only used by other flags; the options apply to this file only.
+                if self
+                    .command(&["loadfile", &path, "replace", "-1", &options])
+                    .is_ok()
+                {
                     // `keep-open` leaves the player paused at the end of the previous file.
                     self.set_paused(false);
                 }
@@ -544,6 +585,15 @@ impl<'a> Mpv<'a> {
     }
 
     fn on_time_pos(&self, position: Option<f64>) {
+        if let Some(position) = position {
+            let due = self.current.borrow_mut().as_mut().is_some_and(|current| {
+                current.position = Some(position);
+                current.saved.elapsed() >= PROGRESS_INTERVAL
+            });
+            if due {
+                self.save_progress();
+            }
+        }
         let due = self
             .time_pos_sent
             .get()
@@ -551,6 +601,32 @@ impl<'a> Mpv<'a> {
         if position.is_none() || (due && !self.seeking.get()) {
             self.send_time_pos(position);
         }
+    }
+
+    /// Records where the loaded file stands, if playback has started.
+    fn save_progress(&self) {
+        let ended = self.get_flag(c"eof-reached") == Some(true);
+        self.save_progress_ended(ended);
+    }
+
+    fn save_progress_ended(&self, ended: bool) {
+        let progress = {
+            let mut current = self.current.borrow_mut();
+            let Some(current) = current.as_mut() else {
+                return;
+            };
+            let Some(position) = current.position else {
+                return;
+            };
+            current.saved = Instant::now();
+            Progress {
+                path: current.path.clone(),
+                position,
+                duration: current.duration,
+                ended: false,
+            }
+        };
+        self.storage.save_progress(Progress { ended, ..progress });
     }
 
     fn refresh_time_pos(&self) {
@@ -627,11 +703,25 @@ impl<'a> Mpv<'a> {
             }
             Event::FileLoaded => {
                 self.file_loaded.set(true);
+                match self.get_string(c"path") {
+                    Some(path) => {
+                        self.current.replace(Some(Current {
+                            path,
+                            position: None,
+                            duration: None,
+                            saved: Instant::now(),
+                        }));
+                    }
+                    None => error!("could not read the path of the loaded file"),
+                }
                 self.events.send(PlayerEvent::FileLoaded(true));
                 self.output_checked.set(false);
                 info!("file loaded");
             }
             Event::EndFile { reason, error } => {
+                // The file is gone, and `eof-reached` with it.
+                self.save_progress_ended(reason == ffi::MPV_END_FILE_REASON_EOF);
+                self.current.replace(None);
                 self.file_loaded.set(false);
                 self.seeking.set(false);
                 self.events.send(PlayerEvent::FileLoaded(false));
@@ -653,10 +743,23 @@ impl<'a> Mpv<'a> {
             }
             Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
             Event::Property(event) => {
-                let pause_changed = matches!(event, PlayerEvent::Paused(_));
+                let paused = match event {
+                    PlayerEvent::Paused(paused) => Some(paused == Some(true)),
+                    PlayerEvent::Duration(duration) => {
+                        if let Some(current) = self.current.borrow_mut().as_mut() {
+                            current.duration = duration;
+                        }
+                        None
+                    }
+                    _ => None,
+                };
                 self.events.send(event);
-                if pause_changed {
+                if let Some(paused) = paused {
                     self.refresh_time_pos();
+                    // Pausing at the end, which `keep-open` does, saves the file as finished.
+                    if paused {
+                        self.save_progress();
+                    }
                 }
             }
             Event::QueueOverflow => warn!("mpv's event queue overflowed, events were lost"),

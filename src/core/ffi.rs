@@ -36,6 +36,7 @@ pub const MPV_EVENT_QUEUE_OVERFLOW: MpvEventId = 24;
 
 pub const MPV_ERROR_PROPERTY_UNAVAILABLE: c_int = -10;
 
+pub const MPV_END_FILE_REASON_EOF: c_int = 0;
 pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
 pub const MPV_LOG_LEVEL_ERROR: c_int = 20;
