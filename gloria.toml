@@ -1,6 +1,6 @@
 id = "Laterna"
 name = "Laterna"
-version = "0.9.2"
+version = "0.9.3"
 main_exe = "laterna.exe"
 icon = "Laterna.ico"
 accent = "#FF6B00"
