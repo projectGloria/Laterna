@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Laterna banner">
+  <defs>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="18" />
+    </clipPath>
+    <radialGradient id="accent-glow" cx="0%" cy="50%" r="55%" fx="0%" fy="50%">
+      <stop offset="0%" stop-color="#E70000" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#E70000" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="18" fill="#111216" stroke="#262830" stroke-width="1" />
+
+  <g clip-path="url(#card-clip)">
+    <rect x="0" y="0" width="660" height="320" fill="url(#accent-glow)" />
+
+    <line x1="920" y1="-20" x2="1080" y2="340" stroke="#E70000" stroke-opacity="0.22" stroke-width="1.5" />
+    <line x1="990" y1="-20" x2="1150" y2="340" stroke="#E70000" stroke-opacity="0.22" stroke-width="1.5" />
+    <line x1="1060" y1="-20" x2="1220" y2="340" stroke="#E70000" stroke-opacity="0.22" stroke-width="1.5" />
+
+    <rect x="24" y="40" width="8" height="240" rx="4" fill="#E70000" />
+
+    <text x="56" y="114" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="52" font-weight="800" fill="#E70000">Laterna</text>
+    <text x="56" y="158" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="400" fill="#D4D4D8">Frameless Windows media player powered by libmpv, Slint, and yt-dlp</text>
+
+    <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="500" fill="#E4E4E7">
+      <rect x="56" y="212" width="180" height="40" rx="10" fill="#181A20" stroke="#2C2F3A" stroke-width="1" />
+      <circle cx="76" cy="232" r="5" fill="#E70000" />
+      <text x="92" y="238">libmpv Playback</text>
+
+      <rect x="252" y="212" width="182" height="40" rx="10" fill="#181A20" stroke="#2C2F3A" stroke-width="1" />
+      <circle cx="272" cy="232" r="5" fill="#E70000" />
+      <text x="288" y="238">yt-dlp Streaming</text>
+
+      <rect x="450" y="212" width="160" height="40" rx="10" fill="#181A20" stroke="#2C2F3A" stroke-width="1" />
+      <circle cx="470" cy="232" r="5" fill="#E70000" />
+      <text x="486" y="238">Watch History</text>
+
+      <rect x="626" y="212" width="176" height="40" rx="10" fill="#181A20" stroke="#2C2F3A" stroke-width="1" />
+      <circle cx="646" cy="232" r="5" fill="#E70000" />
+      <text x="662" y="238">QuickJS Plugins</text>
+    </g>
+  </g>
+</svg>
