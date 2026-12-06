@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
-    HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -25,7 +26,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, ReleaseCapture, VIRTUAL_KEY,
-    VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_Q, VK_RBUTTON, VK_RIGHT, VK_SPACE,
+    VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_P, VK_Q, VK_RBUTTON, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
@@ -46,6 +47,10 @@ const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
 const INITIAL_WIDTH_DIP: i32 = 1280;
 const INITIAL_HEIGHT_DIP: i32 = 720;
 const RESIZE_BORDER_DIP: i32 = 8;
+/// The longer side of a new picture-in-picture window.
+const PIP_SIZE_DIP: i32 = 480;
+/// Between a new picture-in-picture window and the edges of the work area.
+const PIP_MARGIN_DIP: i32 = 16;
 const SEEK_STEP_SECONDS: i32 = 5;
 
 /// What the host window reports to the application.
@@ -101,6 +106,11 @@ struct HostState {
     overlay: Cell<Option<HWND>>,
     /// `Some` while in fullscreen: the style and placement to go back to.
     fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
+    /// `Some` while in picture-in-picture: the placement to go back to, and whether to go back to
+    /// fullscreen.
+    pip: Cell<Option<(WINDOWPLACEMENT, bool)>>,
+    /// Where picture-in-picture was last left, to open there again.
+    last_pip: Cell<Option<RECT>>,
     /// Width / height that resizing keeps. `None` without video, when resizing is free.
     video_aspect: Cell<Option<f64>>,
     handler: EventHandler,
@@ -136,6 +146,8 @@ impl HostWindow {
             video: Cell::new(HWND::default()),
             overlay: Cell::new(None),
             fullscreen: Cell::new(None),
+            pip: Cell::new(None),
+            last_pip: Cell::new(None),
             video_aspect: Cell::new(None),
             handler,
         });
@@ -288,6 +300,34 @@ pub fn set_overlay(host: HWND, overlay: Option<HWND>) -> Option<HWND> {
 }
 
 /// Moves the overlay to where the host is now.
+/// Puts the overlay right above the host. Changing the host's topmost state reorders its owned
+/// windows, and can leave the overlay underneath.
+fn raise_overlay(host: HWND, state: &HostState) {
+    let Some(overlay) = state.overlay.get() else {
+        return;
+    };
+    // SAFETY: both windows are valid; a stale handle is reported as an error.
+    unsafe {
+        let above = GetWindow(host, GW_HWNDPREV).ok();
+        if above == Some(overlay) {
+            return;
+        }
+        debug!("putting the overlay back above the host");
+        // Below the window that is above the host, or at the top of its band.
+        if let Err(err) = SetWindowPos(
+            overlay,
+            Some(above.unwrap_or(HWND_TOP)),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        ) {
+            warn!(%err, "could not raise the overlay");
+        }
+    }
+}
+
 pub fn sync_overlay(host: HWND) {
     let Some(overlay) = host_state(host).and_then(|state| state.overlay.get()) else {
         return;
@@ -681,7 +721,7 @@ fn pack_point(point: POINT) -> LPARAM {
 /// Returns whether the key is one of ours.
 fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bool {
     let event = match key {
-        VK_SPACE | VK_F if repeated => return true,
+        VK_SPACE | VK_F | VK_P if repeated => return true,
         VK_SPACE => HostEvent::TogglePause,
         VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
         VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
@@ -690,8 +730,16 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bo
             toggle_fullscreen(hwnd, state);
             return true;
         }
+        VK_P => {
+            toggle_pip(hwnd, state);
+            return true;
+        }
         VK_ESCAPE => {
-            leave_fullscreen(hwnd, state);
+            if state.fullscreen.get().is_some() {
+                leave_fullscreen(hwnd, state);
+            } else {
+                leave_pip(hwnd, state);
+            }
             return true;
         }
         _ => return false,
@@ -882,15 +930,15 @@ fn toggle_fullscreen(hwnd: HWND, state: &HostState) {
 }
 
 fn enter_fullscreen(hwnd: HWND, state: &HostState) {
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `hwnd` is valid and `placement.length` is set.
-    if let Err(err) = unsafe { GetWindowPlacement(hwnd, &mut placement) } {
-        error!(%err, "GetWindowPlacement failed, staying windowed");
+    // Fullscreen goes back to the window as it was before picture-in-picture.
+    leave_pip(hwnd, state);
+    // That may have gone back to fullscreen already.
+    if state.fullscreen.get().is_some() {
         return;
     }
+    let Some(placement) = window_placement(hwnd) else {
+        return;
+    };
     // SAFETY: `hwnd` is valid.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
     // Set first, because the calls below re-enter the window procedure.
@@ -932,6 +980,130 @@ fn leave_fullscreen(hwnd: HWND, state: &HostState) {
         }
     }
     set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+}
+
+fn toggle_pip(hwnd: HWND, state: &HostState) {
+    if state.pip.get().is_some() {
+        leave_pip(hwnd, state);
+    } else {
+        enter_pip(hwnd, state);
+    }
+}
+
+fn enter_pip(hwnd: HWND, state: &HostState) {
+    let was_fullscreen = state.fullscreen.get().is_some();
+    leave_fullscreen(hwnd, state);
+    let Some(mut placement) = window_placement(hwnd) else {
+        return;
+    };
+    let rect = match state.last_pip.get() {
+        // SAFETY: `rect` is a valid rect.
+        Some(rect) if !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_invalid() => {
+            rect
+        }
+        _ => {
+            let Some(info) = window_monitor(hwnd) else {
+                return;
+            };
+            let dpi = window_dpi(hwnd);
+            let aspect = state.video_aspect.get().unwrap_or(16.0 / 9.0);
+            pip_rect(
+                info.rcWork,
+                aspect,
+                scale(PIP_SIZE_DIP, dpi),
+                scale(PIP_MARGIN_DIP, dpi),
+            )
+        }
+    };
+    state.pip.set(Some((placement, was_fullscreen)));
+    info!("entering picture-in-picture");
+
+    // SAFETY: `hwnd` is valid, and `placement` was read from it.
+    unsafe {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            // Moving a maximized window would leave it marked as maximized.
+            placement.showCmd = SW_SHOWNORMAL.0 as u32;
+            if let Err(err) = SetWindowPlacement(hwnd, &placement) {
+                error!(%err, "SetWindowPlacement failed");
+            }
+        }
+        // Owned windows, like the overlay, become topmost along with their owner.
+        if let Err(err) = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE,
+        ) {
+            error!(%err, "could not move the window into picture-in-picture");
+        }
+    }
+    raise_overlay(hwnd, state);
+}
+
+fn leave_pip(hwnd: HWND, state: &HostState) {
+    let Some((placement, was_fullscreen)) = state.pip.take() else {
+        return;
+    };
+    info!("leaving picture-in-picture");
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is valid, `rect` is writable, and `placement` was read from the window.
+    unsafe {
+        if !IsZoomed(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+        {
+            state.last_pip.set(Some(rect));
+        }
+        if let Err(err) = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) {
+            error!(%err, "could not take the window out of topmost");
+        }
+        if let Err(err) = SetWindowPlacement(hwnd, &placement) {
+            error!(%err, "SetWindowPlacement failed");
+        }
+    }
+    raise_overlay(hwnd, state);
+    if was_fullscreen {
+        enter_fullscreen(hwnd, state);
+    }
+}
+
+/// A window for `aspect` (width / height) whose longer side is `size`, in the bottom-right corner
+/// of `work`, `margin` away from its edges.
+fn pip_rect(work: RECT, aspect: f64, size: i32, margin: i32) -> RECT {
+    let (width, height) = if aspect >= 1.0 {
+        (size, (f64::from(size) / aspect).round() as i32)
+    } else {
+        ((f64::from(size) * aspect).round() as i32, size)
+    };
+    RECT {
+        left: work.right - margin - width,
+        top: work.bottom - margin - height,
+        right: work.right - margin,
+        bottom: work.bottom - margin,
+    }
+}
+
+fn window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is valid and `placement.length` is set.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }
+        .inspect_err(|err| error!(%err, "GetWindowPlacement failed"))
+        .ok()?;
+    Some(placement)
 }
 
 fn cover_monitor(hwnd: HWND) {
@@ -1104,6 +1276,26 @@ mod tests {
         assert_eq!(lock(WMSZ_TOPLEFT, 2.0), (-300, 50, 900, 650));
         assert_eq!(lock(WMSZ_TOPRIGHT, 1.0), (-100, -350, 900, 650));
         assert_eq!(lock(WMSZ_BOTTOMLEFT, 1.0), (-100, 50, 900, 1050));
+    }
+
+    #[test]
+    fn pip_sits_in_the_corner_with_its_longer_side_fixed() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let wide = pip_rect(work, 16.0 / 9.0, 480, 16);
+        assert_eq!(
+            (wide.left, wide.top, wide.right, wide.bottom),
+            (1424, 754, 1904, 1024)
+        );
+        let tall = pip_rect(work, 0.5, 480, 16);
+        assert_eq!(
+            (tall.left, tall.top, tall.right, tall.bottom),
+            (1664, 544, 1904, 1024)
+        );
     }
 
     #[test]
