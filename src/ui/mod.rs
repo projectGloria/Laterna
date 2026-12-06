@@ -6,3 +6,5 @@ pub mod overlay;
 mod generated {
     slint::include_modules!();
 }
+
+pub use generated::MenuRow;

@@ -62,6 +62,50 @@ component PluginButton inherits TouchArea {
     }
 }
 
+// A row of the quality and track menu: a heading, or a choice that may be ticked.
+export struct MenuRow {
+    label: string,
+    heading: bool,
+    checked: bool,
+}
+
+component MenuItem inherits TouchArea {
+    in property <MenuRow> entry;
+    height: self.entry.heading ? 26px : 28px;
+    enabled: !self.entry.heading;
+
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        border-radius: 4px;
+        background: root.entry.heading ? transparent : root.has-hover ? #ffffff24 : transparent;
+    }
+
+    Path {
+        visible: root.entry.checked;
+        x: 12px;
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        fill: transparent;
+        stroke: white;
+        stroke-width: 1.5px;
+        commands: "M 1.5 6.5 L 4.5 9.5 L 10.5 2.5";
+    }
+
+    Text {
+        x: root.entry.heading ? 12px : 32px;
+        width: parent.width - self.x - 12px;
+        vertical-alignment: center;
+        text: root.entry.label;
+        overflow: elide;
+        color: root.entry.heading ? #ffffff90 : white;
+        font-size: root.entry.heading ? 11px : 13px;
+        font-weight: root.entry.heading ? 600 : 400;
+    }
+}
+
 // A caption button as Windows draws them: 46 by 32, with a 10px glyph.
 component CaptionButton inherits TouchArea {
     in property <string> glyph;
@@ -114,10 +158,17 @@ export component OverlayWindow inherits Window {
     in property <string> toast-text;
     // The labels of the plugins' buttons.
     in property <[string]> plugin-buttons;
+    // Qualities, audio and subtitle tracks. The menu button shows only when there are some.
+    in property <[MenuRow]> menu-rows;
+    in-out property <bool> menu-open;
+    // The seekbar's preview of where the pointer is, if it is ready.
+    in property <image> preview-image;
+    in property <bool> preview-ready;
 
     out property <bool> pressed: touch.pressed || play.pressed || seek.pressed || mute.pressed
         || volume-bar.pressed || open.pressed || pip-button.pressed || fullscreen-button.pressed
-        || minimize.pressed || maximize.pressed || close.pressed || resumed.pressed;
+        || minimize.pressed || maximize.pressed || close.pressed || resumed.pressed
+        || menu-button.pressed;
     out property <bool> pointer-inside: touch.has-hover;
     out property <length> pointer-x: touch.mouse-x;
     out property <length> pointer-y: touch.mouse-y;
@@ -138,6 +189,9 @@ export component OverlayWindow inherits Window {
     callback volume-scrolled(delta: length);
     callback start-over();
     callback plugin-button-clicked(index: int);
+    callback menu-picked(index: int);
+    // The pointer is over the seekbar, at this fraction of it.
+    callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
 
     // A single click on the video does nothing, so that a double click needs no delay.
@@ -153,6 +207,11 @@ export component OverlayWindow inherits Window {
             root.toggle-fullscreen();
         }
         pointer-event(event) => {
+            // A click anywhere else closes the menu, and does nothing else.
+            if (root.menu-open && event.kind == PointerEventKind.down) {
+                root.menu-open = false;
+                return;
+            }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up
                 && self.mouse-x >= 0 && self.mouse-x < self.width
                 && self.mouse-y >= 0 && self.mouse-y < self.height) {
@@ -302,7 +361,10 @@ export component OverlayWindow inherits Window {
             // The controls on the right, which leave the seekbar what remains. A small window
             // has room only for playing and seeking, a medium one has no volume slider.
             property <bool> wide: root.width >= 640px;
-            property <length> right-width: root.width < 360px ? 0px : self.wide ? 252px : 164px;
+            property <bool> has-menu: root.menu-rows.length > 0;
+            property <length> menu-width: self.has-menu ? 40px : 0px;
+            property <length> right-width: root.width < 360px ? 0px
+                : (self.wide ? 252px : 164px) + self.menu-width;
             // The plugins' buttons, between the seekbar and the controls on the right. They show
             // only when the seekbar keeps enough room, all of them or none.
             property <length> plugins-width: self.wide && root.plugin-buttons.length > 0
@@ -351,6 +413,16 @@ export component OverlayWindow inherits Window {
                     : root.duration > 0 ? clamp(root.position / root.duration, 0, 1) : 0;
 
                 enabled: root.duration > 0;
+                changed mouse-x => {
+                    if (self.has-hover && self.enabled) {
+                        root.seek-hovered(self.pointed);
+                    }
+                }
+                changed has-hover => {
+                    if (self.has-hover && self.enabled) {
+                        root.seek-hovered(self.pointed);
+                    }
+                }
                 // Unlike `clicked`, this also seeks when released beyond the ends of the bar. The
                 // press has to be remembered, because after the window was moved, a release can
                 // arrive here alone.
@@ -387,6 +459,42 @@ export component OverlayWindow inherits Window {
                     height: 12px;
                     border-radius: 6px;
                     background: white;
+                }
+            }
+
+            // Above the seekbar, where the pointer is: the frame there, if it is ready, and the time.
+            preview := Rectangle {
+                visible: seek.has-hover && seek.enabled && seek.visible && !root.menu-open;
+                property <length> image-width: 160px;
+                property <length> image-height: root.preview-ready
+                    ? self.image-width * root.preview-image.height / max(root.preview-image.width, 1)
+                    : 0px;
+                width: root.preview-ready ? self.image-width + 4px : 64px;
+                height: self.image-height + (root.preview-ready ? 4px : 0px) + 24px;
+                x: clamp(seek.x + seek.mouse-x - self.width / 2, 4px, parent.width - self.width - 4px);
+                y: -self.height - 6px;
+                border-radius: 4px;
+                background: #000000d0;
+
+                Image {
+                    visible: root.preview-ready;
+                    x: 2px;
+                    y: 2px;
+                    width: preview.image-width;
+                    height: preview.image-height;
+                    source: root.preview-image;
+                    image-fit: fill;
+                }
+
+                Text {
+                    y: parent.height - 24px;
+                    height: 24px;
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: root.format-time(seek.pointed * root.duration);
+                    color: white;
+                    font-size: 12px;
                 }
             }
 
@@ -473,8 +581,19 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                open := BarButton {
+                menu-button := BarButton {
+                    visible: bar.has-menu;
                     x: bar.wide ? 132px : 44px;
+                    // Sliders: tracks and quality.
+                    stroke-commands: "M 1 4 H 15 M 1 12 H 15";
+                    fill-commands: "M 9 2 H 12 V 6 H 9 Z M 4 10 H 7 V 14 H 4 Z";
+                    clicked => {
+                        root.menu-open = !root.menu-open;
+                    }
+                }
+
+                open := BarButton {
+                    x: (bar.wide ? 132px : 44px) + bar.menu-width;
                     fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
                     clicked => {
                         root.open-file();
@@ -482,7 +601,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 pip-button := BarButton {
-                    x: bar.wide ? 172px : 84px;
+                    x: (bar.wide ? 172px : 84px) + bar.menu-width;
                     fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
                     stroke-commands: "M 1.5 2.5 H 14.5 V 13.5 H 1.5 Z";
                     clicked => {
@@ -491,12 +610,43 @@ export component OverlayWindow inherits Window {
                 }
 
                 fullscreen-button := BarButton {
-                    x: bar.wide ? 212px : 124px;
+                    x: (bar.wide ? 212px : 124px) + bar.menu-width;
                     stroke-commands: root.fullscreen
                         ? "M 5.5 1 V 5.5 H 1 M 10.5 1 V 5.5 H 15 M 15 10.5 H 10.5 V 15 M 5.5 15 V 10.5 H 1"
                         : "M 1.5 5.5 V 1.5 H 5.5 M 10.5 1.5 H 14.5 V 5.5 M 14.5 10.5 V 14.5 H 10.5 M 5.5 14.5 H 1.5 V 10.5";
                     clicked => {
                         root.toggle-fullscreen();
+                    }
+                }
+            }
+        }
+
+        // Above the menu button, right-aligned with it.
+        menu := Rectangle {
+            visible: root.menu-open && root.hud-visible && bar.has-menu && bar.right-width > 0;
+            width: 240px;
+            height: min(menu-list.preferred-height + 8px, parent.height - 48px - 56px);
+            x: clamp(bar.width - bar.right-width + menu-button.x + menu-button.width - self.width,
+                4px, parent.width - self.width - 4px);
+            y: parent.height - 48px - 6px - self.height;
+            border-radius: 6px;
+            background: #141414f0;
+
+            // Keeps clicks between the rows from reaching the video.
+            TouchArea { }
+
+            Flickable {
+                y: 4px;
+                height: parent.height - 8px;
+                content-height: menu-list.preferred-height;
+
+                menu-list := VerticalLayout {
+                    for row[index] in root.menu-rows: MenuItem {
+                        entry: row;
+                        clicked => {
+                            root.menu-open = false;
+                            root.menu-picked(index);
+                        }
                     }
                 }
             }

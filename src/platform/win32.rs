@@ -10,6 +10,7 @@ use std::rc::Rc;
 use tracing::{debug, error, info, warn};
 
 use super::keys::KeyChord;
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -23,7 +24,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -54,6 +60,10 @@ const WM_APP_DRAG_MOVE: u32 = WM_APP + 3;
 const WM_APP_WINDOW_ACTION: u32 = WM_APP + 4;
 /// Plugins have requests waiting.
 const WM_APP_PLUGIN_REQUEST: u32 = WM_APP + 5;
+/// A link was resolved, or couldn't be.
+const WM_APP_STREAM: u32 = WM_APP + 6;
+/// Seekbar previews are ready.
+const WM_APP_THUMBNAIL: u32 = WM_APP + 7;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -85,6 +95,12 @@ pub enum HostEvent {
     MpvDestroyed,
     /// Plugins have requests waiting.
     PluginRequest,
+    /// Links have been resolved, or have failed to.
+    StreamOutcome,
+    /// Seekbar previews are waiting.
+    Thumbnail,
+    /// Ctrl+V.
+    Paste,
     /// A key that a plugin has bound.
     PluginKey {
         key: KeyChord,
@@ -134,6 +150,13 @@ impl WindowAction {
 #[derive(Clone, Copy)]
 pub struct HostNotifier(isize);
 
+/// What worker threads tell the host about, through [`HostNotifier::notify`].
+#[derive(Clone, Copy, Debug)]
+pub enum Notice {
+    Stream,
+    Thumbnail,
+}
+
 impl HostNotifier {
     pub fn post_player_event(self) -> Result<()> {
         self.post(WM_APP_PLAYER_EVENT)
@@ -145,6 +168,13 @@ impl HostNotifier {
 
     pub fn post_plugin_request(self) -> Result<()> {
         self.post(WM_APP_PLUGIN_REQUEST)
+    }
+
+    pub fn notify(self, notice: Notice) -> Result<()> {
+        self.post(match notice {
+            Notice::Stream => WM_APP_STREAM,
+            Notice::Thumbnail => WM_APP_THUMBNAIL,
+        })
     }
 
     fn post(self, message: u32) -> Result<()> {
@@ -856,6 +886,14 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             (state.handler)(hwnd, HostEvent::PluginRequest);
             Some(LRESULT(0))
         }
+        WM_APP_STREAM => {
+            (state.handler)(hwnd, HostEvent::StreamOutcome);
+            Some(LRESULT(0))
+        }
+        WM_APP_THUMBNAIL => {
+            (state.handler)(hwnd, HostEvent::Thumbnail);
+            Some(LRESULT(0))
+        }
         WM_APP_DRAG_MOVE => {
             if state.fullscreen.get().is_none() && is_primary_button_down() {
                 move_with_mouse(hwnd);
@@ -931,6 +969,12 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         shift: is_key_down(VK_SHIFT),
         key: key.0,
     };
+    if chord == KeyChord::PASTE {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::Paste);
+        }
+        return true;
+    }
     if chord.has_modifiers() {
         let bound = state.plugin_keys.borrow().contains(&chord);
         if bound {
@@ -1089,30 +1133,99 @@ fn pick_file(hwnd: HWND, state: &HostState) -> Option<String> {
 
 /// The first dropped file. Always releases the drop handle.
 fn dropped_file(drop: HDROP) -> Option<String> {
+    let path = first_file(drop, "dropped");
     // SAFETY: `drop` comes from WM_DROPFILES and is released exactly once, after its last use.
+    unsafe { DragFinish(drop) };
+    path
+}
+
+/// The first file of a list of files, as dragged or copied.
+fn first_file(files: HDROP, what: &str) -> Option<String> {
+    // SAFETY: `files` is a valid HDROP, and the buffer is as long as the call is told.
     let path = unsafe {
-        let count = DragQueryFileW(drop, u32::MAX, None);
-        if count > 1 {
-            warn!("{count} files dropped: opening the first, ignoring the others");
+        let count = DragQueryFileW(files, u32::MAX, None);
+        if count == 0 {
+            return None;
         }
-        let mut buffer = vec![0u16; DragQueryFileW(drop, 0, None) as usize + 1];
-        let length = DragQueryFileW(drop, 0, Some(&mut buffer)) as usize;
-        DragFinish(drop);
+        if count > 1 {
+            warn!("{count} files {what}: opening the first, ignoring the others");
+        }
+        let mut buffer = vec![0u16; DragQueryFileW(files, 0, None) as usize + 1];
+        let length = DragQueryFileW(files, 0, Some(&mut buffer)) as usize;
         buffer.truncate(length);
         buffer
     };
     if path.is_empty() {
-        error!("could not read the dropped file's path");
+        error!("could not read the path of the file {what}");
         return None;
     }
     String::from_utf16(&path)
         .inspect_err(|_| {
             error!(
-                "skipping a dropped file whose path isn't valid Unicode: {}",
+                "skipping a file {what} whose path isn't valid Unicode: {}",
                 String::from_utf16_lossy(&path)
             );
         })
         .ok()
+}
+
+/// What the clipboard holds that could be opened.
+#[derive(Debug)]
+pub enum Clipboard {
+    /// The first of the files copied, for example in Explorer.
+    File(String),
+    Text(String),
+}
+
+/// Reads the clipboard. `None` if it holds neither files nor text, or can't be opened.
+pub fn clipboard(host: HWND) -> Option<Clipboard> {
+    // SAFETY: the clipboard is opened for `host`, which is ours, and closed before returning.
+    // Handles from GetClipboardData belong to the clipboard and are only read while it is open.
+    unsafe {
+        if let Err(err) = OpenClipboard(Some(host)) {
+            warn!(%err, "could not open the clipboard");
+            return None;
+        }
+        let contents = if IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok() {
+            GetClipboardData(u32::from(CF_HDROP.0))
+                .ok()
+                .and_then(|data| first_file(HDROP(data.0), "copied"))
+                .map(Clipboard::File)
+        } else if IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).is_ok() {
+            GetClipboardData(u32::from(CF_UNICODETEXT.0))
+                .ok()
+                .and_then(|data| global_text(HGLOBAL(data.0)))
+                .map(Clipboard::Text)
+        } else {
+            None
+        };
+        if let Err(err) = CloseClipboard() {
+            warn!(%err, "could not close the clipboard");
+        }
+        contents
+    }
+}
+
+/// The text in a global memory block, up to its first NUL.
+///
+/// # Safety
+/// `memory` must hold UTF-16 text, and stay valid during the call.
+unsafe fn global_text(memory: HGLOBAL) -> Option<String> {
+    // SAFETY: the caller guarantees `memory`; the slice stays within its size, and the block is
+    // unlocked after its last use.
+    unsafe {
+        let size = GlobalSize(memory) / 2;
+        let data = GlobalLock(memory).cast::<u16>();
+        if data.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(data, size);
+        let length = units.iter().position(|&unit| unit == 0).unwrap_or(size);
+        let text = String::from_utf16_lossy(&units[..length]);
+        // Returns false once the lock count is zero, which isn't an error.
+        let _ = GlobalUnlock(memory);
+        Some(text)
+    }
 }
 
 /// The client area for a proposed window rect: all of it, except where a maximized window reaches

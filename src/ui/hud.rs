@@ -7,10 +7,12 @@ use std::time::Duration;
 use slint::platform::WindowEvent;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    ComponentHandle, Image, LogicalPosition, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 use tracing::{debug, warn};
 
-use super::generated::OverlayWindow;
+use super::generated::{MenuRow, OverlayWindow};
 use crate::core::mpv::PlayerCommand;
 use crate::platform::win32::{self, WindowMode};
 
@@ -192,6 +194,34 @@ impl Hud {
         }
     }
 
+    /// Hides the toast at once, if it is showing.
+    pub fn hide_toast(&self) {
+        self.toast.stop();
+        if let Some(component) = self.component.upgrade() {
+            component.set_toast_visible(false);
+        }
+    }
+
+    /// The menu's rows. An empty menu closes, and its button goes away.
+    pub fn set_menu(&self, rows: Vec<MenuRow>) {
+        if let Some(component) = self.component.upgrade() {
+            if rows.is_empty() {
+                component.set_menu_open(false);
+            }
+            component.set_menu_rows(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    /// The seekbar's preview, or none while it is being made.
+    pub fn set_preview(&self, image: Option<Image>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_preview_ready(image.is_some());
+            if let Some(image) = image {
+                component.set_preview_image(image);
+            }
+        }
+    }
+
     pub fn hide_resumed(&self) {
         self.resumed.stop();
         if let Some(component) = self.component.upgrade() {
@@ -241,8 +271,8 @@ impl Hud {
         let Some(component) = self.component.upgrade() else {
             return;
         };
-        // Not in the middle of dragging the seekbar or the window.
-        if component.get_pressed() {
+        // Not in the middle of dragging the seekbar or the window, nor while the menu is open.
+        if component.get_pressed() || component.get_menu_open() {
             return;
         }
         self.idle.stop();

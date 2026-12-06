@@ -26,6 +26,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 pub enum PlayerCommand {
     LoadFile(String),
+    /// A resolved link. Its page stands in for it in the watch history.
+    LoadStream(StreamLoad),
+    /// Picks an audio or subtitle track by mpv's ID; `None` turns it off.
+    SetTrack(TrackKind, Option<i64>),
+    /// Adds a subtitle file or URL, and shows it.
+    AddSubtitle {
+        url: String,
+        title: String,
+        language: String,
+    },
     TogglePause,
     SetPaused(bool),
     SeekRelative(i32),
@@ -40,6 +50,36 @@ pub enum PlayerCommand {
     ToggleMute,
     SetMute(bool),
     Quit,
+}
+
+pub struct StreamLoad {
+    pub page_url: String,
+    pub video_url: String,
+    /// Played next to a video-only `video_url`.
+    pub audio_url: Option<String>,
+    pub title: String,
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    /// Where to start. `None` resumes from the history, unless the stream is live.
+    pub start: Option<f64>,
+    pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Audio,
+    Subtitle,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    pub kind: TrackKind,
+    /// A title and language as mpv knows them, for the menu.
+    pub label: String,
+    pub selected: bool,
+    /// For a subtitle that was added from a URL.
+    pub external: Option<String>,
 }
 
 pub enum PlayerEvent {
@@ -62,6 +102,8 @@ pub enum PlayerEvent {
     Muted(Option<bool>),
     /// The file's title, or its name if it has none.
     Title(Option<String>),
+    /// The audio and subtitle tracks, after any change to them.
+    Tracks(Vec<Track>),
     /// The loaded file starts where it was left, at this many seconds.
     Resumed(f64),
     /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
@@ -83,7 +125,18 @@ pub struct WakeHandle {
 unsafe impl Send for WakeHandle {}
 
 impl WakeHandle {
-    fn wake(&self) {
+    /// The receiver disconnects once the handle is dropped; `ctx` must outlive that.
+    pub(crate) fn new(api: MpvApi, ctx: *mut ffi::MpvHandle) -> (Self, Receiver<Infallible>) {
+        let (release, released) = unbounded();
+        let wake = Self {
+            ctx,
+            wakeup: api.wakeup,
+            _release: release,
+        };
+        (wake, released)
+    }
+
+    pub(crate) fn wake(&self) {
         // SAFETY: the mpv thread waits for `self` to be dropped before destroying `ctx`.
         unsafe { (self.wakeup)(self.ctx) }
     }
@@ -276,6 +329,7 @@ const ID_PAUSE: u64 = 3;
 const ID_VOLUME: u64 = 4;
 const ID_MUTE: u64 = 5;
 const ID_MEDIA_TITLE: u64 = 6;
+const ID_TRACK_LIST: u64 = 7;
 
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
@@ -296,6 +350,7 @@ enum Event {
     },
     VideoReconfig,
     PlaybackRestart,
+    TracksChanged,
     Property(PlayerEvent),
     QueueOverflow,
     Other,
@@ -317,6 +372,8 @@ struct Mpv<'a> {
     current: RefCell<Option<Current>>,
     /// Where the file being loaded resumes, reported once it has loaded.
     resuming: Cell<Option<f64>>,
+    /// The stream being loaded or played, as the URL mpv plays and the page it came from.
+    stream: RefCell<Option<(String, String)>>,
 }
 
 struct Current {
@@ -354,7 +411,7 @@ impl<'a> Mpv<'a> {
         if ctx.is_null() {
             return Err("mpv_create returned NULL".into());
         }
-        let (release, released) = unbounded();
+        let (wake, released) = WakeHandle::new(api, ctx);
         let mpv = Self {
             api,
             ctx,
@@ -367,11 +424,7 @@ impl<'a> Mpv<'a> {
             storage,
             current: RefCell::new(None),
             resuming: Cell::new(None),
-        };
-        let wake = WakeHandle {
-            ctx,
-            wakeup: api.wakeup,
-            _release: release,
+            stream: RefCell::new(None),
         };
         Ok((mpv, wake))
     }
@@ -433,6 +486,8 @@ impl<'a> Mpv<'a> {
             (c"keep-open", c"yes"),
             // The volume slider ends at 100.
             (c"volume-max", c"100"),
+            // Laterna asks yt-dlp itself, and only for links.
+            (c"ytdl", c"no"),
         ] {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
@@ -490,6 +545,8 @@ impl<'a> Mpv<'a> {
             (ID_VOLUME, c"volume", ffi::MPV_FORMAT_DOUBLE),
             (ID_MUTE, c"mute", ffi::MPV_FORMAT_FLAG),
             (ID_MEDIA_TITLE, c"media-title", ffi::MPV_FORMAT_STRING),
+            // Read with `track-list/…` when it changes.
+            (ID_TRACK_LIST, c"track-list", ffi::MPV_FORMAT_NONE),
         ] {
             // SAFETY: `ctx` is valid and `name` is a C string.
             let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
@@ -591,25 +648,56 @@ impl<'a> Mpv<'a> {
                 // Reopening the same file picks up where it is now.
                 self.save_progress();
                 let resume = self.storage.resume_point(&path);
-                let options = match resume {
-                    Some(position) => {
-                        info!("loading {path}, resuming at {position:.1} s");
-                        format!("start={position:.3}")
-                    }
-                    None => {
-                        info!("loading {path}");
-                        String::new()
-                    }
+                let options = start_option(resume);
+                self.stream.replace(None);
+                info!("loading {path}{}", resume_text(resume));
+                self.load(&path, &options, resume);
+            }
+            PlayerCommand::LoadStream(stream) => {
+                self.save_progress();
+                let resume = match stream.start {
+                    _ if stream.live => None,
+                    Some(start) => Some(start),
+                    None => self.storage.resume_point(&stream.page_url),
                 };
-                // The index is only used by other flags; the options apply to this file only.
-                if self
-                    .command(&["loadfile", &path, "replace", "-1", &options])
-                    .is_ok()
-                {
-                    self.resuming.set(resume);
-                    // `keep-open` leaves the player paused at the end of the previous file.
-                    self.set_paused(false);
+                let mut options = vec![start_option(resume)];
+                if let Some(audio) = &stream.audio_url {
+                    options.push(option("audio-files-append", audio));
                 }
+                options.push(option("force-media-title", &stream.title));
+                if let Some(agent) = &stream.user_agent {
+                    options.push(option("user-agent", agent));
+                }
+                if let Some(referer) = &stream.referer {
+                    options.push(option("referrer", referer));
+                }
+                options.retain(|option| !option.is_empty());
+                info!(
+                    "loading the stream of {}{}",
+                    stream.page_url,
+                    resume_text(resume)
+                );
+                self.stream
+                    .replace(Some((stream.video_url.clone(), stream.page_url)));
+                // Only a resume from the history is announced, not a change of quality.
+                let announce = if stream.start.is_some() { None } else { resume };
+                self.load(&stream.video_url, &options.join(","), announce);
+            }
+            PlayerCommand::SetTrack(kind, id) => {
+                let property = match kind {
+                    TrackKind::Audio => "aid",
+                    TrackKind::Subtitle => "sid",
+                };
+                let value = id.map_or_else(|| "no".to_owned(), |id| id.to_string());
+                let _ = self.command(&["set", property, &value]);
+            }
+            PlayerCommand::AddSubtitle {
+                url,
+                title,
+                language,
+            } => {
+                info!("adding subtitles {title:?} from {url}");
+                let _ = self.command(&["sub-add", &url, "select", &title, &language]);
             }
             PlayerCommand::TogglePause
             | PlayerCommand::SetPaused(_)
@@ -663,6 +751,56 @@ impl<'a> Mpv<'a> {
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
         }
+    }
+
+    /// Replaces the file. `resume` is reported once it has loaded.
+    fn load(&self, url: &str, options: &str, resume: Option<f64>) {
+        // The index is only used by other flags; the options apply to this file only.
+        if self
+            .command(&["loadfile", url, "replace", "-1", options])
+            .is_ok()
+        {
+            self.resuming.set(resume);
+            // `keep-open` leaves the player paused at the end of the previous file.
+            self.set_paused(false);
+        }
+    }
+
+    /// The audio and subtitle tracks.
+    fn tracks(&self) -> Vec<Track> {
+        let count = self.get_int(c"track-list/count").unwrap_or(0);
+        (0..count)
+            .filter_map(|index| {
+                let read = |field: &str| {
+                    CString::new(format!("track-list/{index}/{field}"))
+                        .ok()
+                        .and_then(|name| self.get_string(&name))
+                };
+                let kind = match read("type")?.as_str() {
+                    "audio" => TrackKind::Audio,
+                    "sub" => TrackKind::Subtitle,
+                    _ => return None,
+                };
+                let id = read("id")?.parse().ok()?;
+                let title = read("title");
+                let language = read("lang");
+                let label = match (title, language) {
+                    (Some(title), Some(language)) if !title.contains(&language) => {
+                        format!("{title} ({language})")
+                    }
+                    (Some(title), _) => title,
+                    (None, Some(language)) => language,
+                    (None, None) => format!("Track {id}"),
+                };
+                Some(Track {
+                    id,
+                    kind,
+                    label,
+                    selected: read("selected").as_deref() == Some("yes"),
+                    external: read("external-filename"),
+                })
+            })
+            .collect()
     }
 
     fn seek(&self, target: &str, mode: &str) -> Result<(), String> {
@@ -790,7 +928,14 @@ impl<'a> Mpv<'a> {
             }
             Event::FileLoaded => {
                 self.file_loaded.set(true);
-                match self.get_string(c"path") {
+                let path = self.get_string(c"path").map(|path| {
+                    // A stream is known by its page.
+                    match &*self.stream.borrow() {
+                        Some((url, page)) if *url == path => page.clone(),
+                        _ => path,
+                    }
+                });
+                match path {
                     Some(path) => {
                         self.events.send(PlayerEvent::Path(path.clone()));
                         self.current.replace(Some(Current {
@@ -829,6 +974,7 @@ impl<'a> Mpv<'a> {
                     .send(PlayerEvent::VideoAspect(self.video_aspect()));
                 self.log_pipeline();
             }
+            Event::TracksChanged => self.events.send(PlayerEvent::Tracks(self.tracks())),
             Event::PlaybackRestart => {
                 self.seeking.set(false);
                 self.refresh_time_pos();
@@ -925,6 +1071,21 @@ impl<'a> Mpv<'a> {
     }
 }
 
+/// A per-file option for `loadfile`, quoted so that the value may hold commas and the like.
+fn option(name: &str, value: &str) -> String {
+    format!("{name}=%{}%{value}", value.len())
+}
+
+fn start_option(start: Option<f64>) -> String {
+    start.map_or_else(String::new, |start| format!("start={start:.3}"))
+}
+
+fn resume_text(resume: Option<f64>) -> String {
+    resume.map_or_else(String::new, |position| {
+        format!(", resuming at {position:.1} s")
+    })
+}
+
 /// # Safety
 /// `property` must come from an `MPV_EVENT_PROPERTY_CHANGE` that is still current.
 unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
@@ -946,6 +1107,7 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
         ID_PAUSE => Event::Property(PlayerEvent::Paused(flag())),
         ID_VOLUME => Event::Property(PlayerEvent::Volume(double())),
         ID_MUTE => Event::Property(PlayerEvent::Muted(flag())),
+        ID_TRACK_LIST => Event::TracksChanged,
         ID_MEDIA_TITLE => {
             let title = (available && property.format == ffi::MPV_FORMAT_STRING)
                 // SAFETY: with this format `data` points to a C string pointer.
@@ -958,7 +1120,7 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
 
 /// # Safety
 /// `text` must be null or a valid C string.
-unsafe fn copy_str(text: *const c_char) -> String {
+pub(crate) unsafe fn copy_str(text: *const c_char) -> String {
     if text.is_null() {
         return String::new();
     }
@@ -966,4 +1128,20 @@ unsafe fn copy_str(text: *const c_char) -> String {
     unsafe { CStr::from_ptr(text) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_are_quoted_by_length() {
+        assert_eq!(option("referrer", "a,b"), "referrer=%3%a,b");
+        assert_eq!(
+            option("force-media-title", "Ünï"),
+            "force-media-title=%5%Ünï"
+        );
+        assert_eq!(start_option(Some(1.5)), "start=1.500");
+        assert_eq!(start_option(None), "");
+    }
 }

@@ -22,6 +22,8 @@ pub const MPV_FORMAT_STRING: MpvFormat = 1;
 pub const MPV_FORMAT_FLAG: MpvFormat = 3;
 pub const MPV_FORMAT_INT64: MpvFormat = 4;
 pub const MPV_FORMAT_DOUBLE: MpvFormat = 5;
+pub const MPV_FORMAT_NODE_MAP: MpvFormat = 8;
+pub const MPV_FORMAT_BYTE_ARRAY: MpvFormat = 9;
 
 pub type MpvEventId = c_int;
 pub const MPV_EVENT_NONE: MpvEventId = 0;
@@ -80,6 +82,47 @@ pub struct MpvEventEndFile {
     pub playlist_insert_num_entries: c_int,
 }
 
+/// `mpv_node`: a value of the type `format` names.
+#[repr(C)]
+pub struct MpvNode {
+    pub u: MpvNodeValue,
+    pub format: MpvFormat,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union MpvNodeValue {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub double: f64,
+    pub list: *mut MpvNodeList,
+    pub ba: *mut MpvByteArray,
+}
+
+impl MpvNode {
+    pub fn empty() -> Self {
+        Self {
+            u: MpvNodeValue { int64: 0 },
+            format: MPV_FORMAT_NONE,
+        }
+    }
+}
+
+/// `mpv_node_list`. For a map, `keys` has `num` entries too.
+#[repr(C)]
+pub struct MpvNodeList {
+    pub num: c_int,
+    pub values: *mut MpvNode,
+    pub keys: *mut *mut c_char,
+}
+
+#[repr(C)]
+pub struct MpvByteArray {
+    pub data: *mut c_void,
+    pub size: usize,
+}
+
 macro_rules! mpv_api {
     ($($field:ident = $symbol:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         /// libmpv entry points. The pointers are valid only while the [`Library`] they came from
@@ -119,6 +162,9 @@ mpv_api! {
     set_option_string = c"mpv_set_option_string":
         fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
     command = c"mpv_command": fn(*mut MpvHandle, *mut *const c_char) -> c_int;
+    command_ret = c"mpv_command_ret":
+        fn(*mut MpvHandle, *mut *const c_char, *mut MpvNode) -> c_int;
+    free_node_contents = c"mpv_free_node_contents": fn(*mut MpvNode);
     set_property = c"mpv_set_property":
         fn(*mut MpvHandle, *const c_char, MpvFormat, *mut c_void) -> c_int;
     get_property = c"mpv_get_property":

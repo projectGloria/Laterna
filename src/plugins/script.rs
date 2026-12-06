@@ -545,9 +545,9 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
         "seek" => PlayerCommand::SeekRelative(number.round() as i32),
         "seekTo" => PlayerCommand::SeekAbsolute(number.max(0.0)),
         "open" => {
-            // Not a URL nor one of mpv's protocols: plugins only get to play local files.
-            if !Path::new(&text).is_absolute() {
-                return Err(format!("not an absolute path: {text}"));
+            // A local file or a web link, but none of mpv's other protocols.
+            if !Path::new(&text).is_absolute() && !crate::stream::is_link(&text) {
+                return Err(format!("not an absolute path nor a link: {text}"));
             }
             PlayerCommand::LoadFile(text)
         }

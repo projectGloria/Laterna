@@ -1,15 +1,18 @@
 mod core;
 mod platform;
 mod plugins;
+mod stream;
 mod ui;
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use libloading::os::windows::Library;
 use tracing::level_filters::LevelFilter;
@@ -17,11 +20,15 @@ use tracing::{debug, error, info, trace, warn};
 use windows::Win32::Foundation::{HWND, RECT};
 
 use crate::core::ffi::{self, MpvApi};
-use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
+use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent, StreamLoad, Track, TrackKind};
 use crate::core::storage::{self, Storage};
-use crate::platform::win32::{self, Awake, HostEvent, HostWindow, Layout};
+use crate::core::thumbs::{Source, Thumbnailer};
+use crate::platform::win32::{self, Awake, Clipboard, HostEvent, HostWindow, Layout};
 use crate::plugins::{PluginButton, PluginEvent, PluginHost, Request};
-use crate::ui::overlay::Overlay;
+use crate::stream::info::{QualityKind, StreamInfo};
+use crate::stream::{ResolveError, Resolver};
+use crate::ui::MenuRow;
+use crate::ui::overlay::{Callbacks, Overlay};
 
 fn main() -> ExitCode {
     let level = std::env::var("LATERNA_LOG")
@@ -111,24 +118,40 @@ fn run(api: MpvApi) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let send = {
-        // Weak, because the app owns the overlay.
-        let app = Rc::downgrade(&app);
-        Box::new(move |command| {
-            if let Some(app) = app.upgrade() {
-                app.send(command);
+    // Weak, because the app owns the overlay.
+    let weak = Rc::downgrade(&app);
+    let callbacks = Callbacks {
+        send: {
+            let app = weak.clone();
+            Box::new(move |command| {
+                if let Some(app) = app.upgrade() {
+                    app.send(command);
+                }
+            })
+        },
+        plugin_click: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.click_plugin_button(index);
+                }
+            })
+        },
+        menu_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_menu_row(index);
+                }
+            })
+        },
+        preview: Box::new(move |fraction| {
+            if let Some(app) = weak.upgrade() {
+                app.preview(fraction);
             }
-        })
+        }),
     };
-    let click = {
-        let app = Rc::downgrade(&app);
-        Box::new(move |index| {
-            if let Some(app) = app.upgrade() {
-                app.click_plugin_button(index);
-            }
-        })
-    };
-    let overlay = match Overlay::create(window.hwnd(), send, click) {
+    let overlay = match Overlay::create(window.hwnd(), callbacks) {
         Ok(overlay) => overlay,
         Err(err) => {
             error!(%err, "could not set up the overlay");
@@ -151,8 +174,21 @@ fn run(api: MpvApi) -> ExitCode {
         }
         Err(err) => error!(%err, "could not start the plugin thread"),
     }
-    if let Some(path) = file_argument() {
-        player.send(PlayerCommand::LoadFile(path));
+    // Without these, Laterna still plays files.
+    match Resolver::spawn(window.notifier()) {
+        Ok(resolver) => {
+            app.resolver.replace(Some(resolver));
+        }
+        Err(err) => error!(%err, "could not start the net thread"),
+    }
+    match Thumbnailer::spawn(api, window.notifier()) {
+        Ok(thumbs) => {
+            app.thumbs.replace(Some(thumbs));
+        }
+        Err(err) => error!(%err, "could not start the thumbnail thread"),
+    }
+    if let Some(target) = file_argument() {
+        app.open(target);
     }
     window.show(layout);
 
@@ -170,6 +206,13 @@ fn run(api: MpvApi) -> ExitCode {
     if let Some(plugins) = app.plugins.get() {
         plugins.stop();
     }
+    if let Some(mut resolver) = app.resolver.take() {
+        resolver.stop();
+    }
+    // Before mpv's library is unloaded, which happens after `run`.
+    if let Some(mut thumbs) = app.thumbs.take() {
+        thumbs.stop();
+    }
     // Normally mpv is gone too. This keeps `join` from waiting forever if a message got lost.
     player.send(PlayerCommand::Quit);
     player.release_wake();
@@ -186,13 +229,16 @@ fn run(api: MpvApi) -> ExitCode {
     }
 }
 
-/// The file given on the command line, as an absolute UTF-8 path.
+/// The file or link given on the command line. A file's path is made absolute.
 fn file_argument() -> Option<String> {
     let mut args = std::env::args_os().skip(1);
     let file = args.next()?;
     let ignored = args.count();
     if ignored > 0 {
         warn!("opening the first file, ignoring {ignored} more argument(s)");
+    }
+    if let Some(link) = file.to_str().filter(|text| stream::is_link(text)) {
+        return Some(link.to_owned());
     }
     let path = std::path::absolute(Path::new(&file)).unwrap_or(PathBuf::from(file));
     OsString::from(path)
@@ -208,6 +254,11 @@ fn file_argument() -> Option<String> {
 
 const WINDOW_KEY: &str = "window";
 const PIP_KEY: &str = "pip";
+/// The height of the stream quality picked last.
+const STREAM_HEIGHT_KEY: &str = "stream_height";
+/// How long the toasts about opening links stay.
+const LINK_TOAST: Duration = Duration::from_secs(10);
+const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
     let window = storage
@@ -266,6 +317,55 @@ struct App {
     video_windows_logged: Cell<bool>,
     playback: Cell<Playback>,
     awake: Cell<Option<Awake>>,
+    resolver: RefCell<Option<Resolver>>,
+    thumbs: RefCell<Option<Thumbnailer>>,
+    /// The stream that is playing or being loaded.
+    stream: RefCell<Option<Stream>>,
+    tracks: RefCell<Vec<Track>>,
+    /// What each row of the menu does.
+    menu: RefCell<Vec<MenuAction>>,
+    position: Cell<Option<f64>>,
+    duration: Cell<Option<f64>>,
+    preview: RefCell<Preview>,
+}
+
+struct Stream {
+    info: StreamInfo,
+    /// Index into `info.qualities`.
+    quality: usize,
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Heading,
+    Quality(usize),
+    Track(TrackKind, Option<i64>),
+    /// Index into the stream's subtitles.
+    StreamSubtitle(usize),
+}
+
+/// The seekbar previews of the loaded file.
+#[derive(Default)]
+struct Preview {
+    /// Counts the files, so that previews of an earlier one are recognised.
+    generation: u64,
+    /// Seconds between storyboard tiles; `None` for a file's frames.
+    tile_seconds: Option<f64>,
+    available: bool,
+    images: HashMap<u32, slint::Image>,
+    /// The preview under the pointer.
+    hovered: Option<u32>,
+    /// The preview asked for last.
+    requested: Option<u32>,
+}
+
+impl Preview {
+    fn spacing(&self, duration: f64) -> f64 {
+        match self.tile_seconds {
+            Some(seconds) => seconds,
+            None => Source::File(String::new()).spacing(duration),
+        }
+    }
 }
 
 /// What decides whether the computer has to stay awake.
@@ -315,6 +415,9 @@ impl App {
             HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
             HostEvent::OpenFile(path) => self.send(PlayerCommand::LoadFile(path)),
+            HostEvent::Paste => self.paste(host),
+            HostEvent::StreamOutcome => self.drain_resolved(),
+            HostEvent::Thumbnail => self.drain_thumbnails(),
             HostEvent::AdjustVolume(change) => {
                 self.send(PlayerCommand::AdjustVolume(change));
                 self.wake_hud();
@@ -383,6 +486,7 @@ impl App {
         plugins.clear_wakeup_flag();
         while let Some(request) = plugins.next_request() {
             match request {
+                Request::Player(PlayerCommand::LoadFile(target)) => self.open(target),
                 Request::Player(command) => self.send(command),
                 Request::Keys(keys) => win32::set_plugin_keys(host, keys),
                 Request::Toast(toast) => {
@@ -466,7 +570,15 @@ impl App {
                         self.forward(PluginEvent::End);
                     }
                 }
-                PlayerEvent::Path(path) => self.forward(PluginEvent::Load(path)),
+                PlayerEvent::Path(path) => {
+                    self.loaded(&path);
+                    self.forward(PluginEvent::Load(path));
+                }
+                PlayerEvent::Tracks(tracks) => {
+                    debug!(count = tracks.len(), "tracks");
+                    self.tracks.replace(tracks);
+                    self.update_menu();
+                }
                 PlayerEvent::VideoAspect(aspect) => {
                     debug!(?aspect);
                     playback.video = aspect.is_some();
@@ -490,6 +602,7 @@ impl App {
                 }
                 PlayerEvent::Duration(duration) => {
                     debug!(?duration);
+                    self.duration.set(duration);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_duration(duration);
                     }
@@ -497,6 +610,7 @@ impl App {
                 }
                 PlayerEvent::TimePos(position) => {
                     trace!(?position);
+                    self.position.set(position);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_position(position);
                     }
@@ -537,6 +651,368 @@ impl App {
         }
         if !self.closing.get() {
             self.update_awake(playback);
+        }
+    }
+
+    fn toast(&self, text: &str, duration: Duration) {
+        info!("toast: {text}");
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().show_toast(text, duration);
+        }
+    }
+
+    /// Opens a file or a link, as pasted, given on the command line or by a plugin.
+    fn open(&self, target: String) {
+        let target = target.trim().trim_matches('"').trim();
+        if target.is_empty() {
+            return;
+        }
+        if stream::is_link(target) {
+            self.open_link(target.to_owned());
+            return;
+        }
+        let path = Path::new(target);
+        if path.is_absolute() && path.exists() {
+            self.send(PlayerCommand::LoadFile(target.to_owned()));
+        } else {
+            warn!("not a file nor a link: {target}");
+            self.toast("Not a file or a link", ERROR_TOAST);
+        }
+    }
+
+    fn open_link(&self, url: String) {
+        let request = self
+            .resolver
+            .borrow()
+            .as_ref()
+            .and_then(|resolver| resolver.resolve(url.clone()));
+        if request.is_some() {
+            self.toast(&format!("Opening {url}"), LINK_TOAST);
+        } else {
+            // Without the net thread, mpv may still manage a direct link.
+            self.send(PlayerCommand::LoadFile(url));
+        }
+    }
+
+    fn paste(&self, host: HWND) {
+        match win32::clipboard(host) {
+            Some(Clipboard::File(path)) => self.open(path),
+            Some(Clipboard::Text(text)) => {
+                debug!(length = text.len(), "pasted text");
+                self.open(text);
+            }
+            None => self.toast("Nothing to paste", ERROR_TOAST),
+        }
+    }
+
+    fn drain_resolved(&self) {
+        let (outcomes, latest) = match self.resolver.borrow().as_ref() {
+            Some(resolver) => (resolver.drain(), resolver.latest()),
+            None => return,
+        };
+        for resolved in outcomes {
+            if resolved.request != latest {
+                debug!(
+                    request = resolved.request,
+                    "a link resolved too late, ignoring it"
+                );
+                continue;
+            }
+            match resolved.result {
+                Ok(info) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().hide_toast();
+                    }
+                    let height = self
+                        .storage
+                        .get()
+                        .and_then(|storage| storage.preference(STREAM_HEIGHT_KEY))
+                        .and_then(|text| text.parse().ok());
+                    let quality = info.pick_quality(height);
+                    self.stream.replace(Some(Stream { info, quality }));
+                    self.load_stream(None);
+                }
+                Err(ResolveError::Missing) => {
+                    self.toast("yt-dlp not found: opening the link as it is", ERROR_TOAST);
+                    self.send(PlayerCommand::LoadFile(resolved.url));
+                }
+                Err(ResolveError::Failed(text)) => {
+                    self.toast(&format!("Can't play this link: {text}"), ERROR_TOAST);
+                }
+            }
+        }
+    }
+
+    /// Loads the stream in its current quality.
+    fn load_stream(&self, start: Option<f64>) {
+        let load = {
+            let stream = self.stream.borrow();
+            let Some(Stream { info, quality }) = stream.as_ref() else {
+                return;
+            };
+            let Some(chosen) = info.qualities.get(*quality) else {
+                return;
+            };
+            info!("stream quality: {}", chosen.label);
+            StreamLoad {
+                page_url: info.page_url.clone(),
+                video_url: chosen.url.clone(),
+                audio_url: (chosen.kind == QualityKind::VideoOnly)
+                    .then(|| info.audio.clone())
+                    .flatten(),
+                title: info.title.clone(),
+                user_agent: info.user_agent.clone(),
+                referer: info.referer.clone(),
+                start,
+                live: info.is_live,
+            }
+        };
+        self.send(PlayerCommand::LoadStream(load));
+        self.update_menu();
+    }
+
+    /// A file or stream has loaded, known by its path or page.
+    fn loaded(&self, path: &str) {
+        let board = {
+            let mut stream = self.stream.borrow_mut();
+            if stream
+                .as_ref()
+                .is_some_and(|stream| stream.info.page_url != path)
+            {
+                stream.take();
+            }
+            stream
+                .as_ref()
+                .and_then(|stream| stream.info.storyboard.clone())
+        };
+        self.update_menu();
+        let source = match board {
+            Some(board) => Some(Source::Storyboard(board)),
+            None if !stream::is_link(path) && Path::new(path).is_absolute() => {
+                Some(Source::File(path.to_owned()))
+            }
+            None => None,
+        };
+        let generation = {
+            let mut preview = self.preview.borrow_mut();
+            let generation = preview.generation + 1;
+            *preview = Preview {
+                generation,
+                tile_seconds: match &source {
+                    Some(Source::Storyboard(board)) => Some(board.tile_seconds),
+                    _ => None,
+                },
+                available: source.is_some(),
+                ..Preview::default()
+            };
+            generation
+        };
+        debug!(available = source.is_some(), "seekbar previews");
+        if let Some(thumbs) = self.thumbs.borrow().as_ref() {
+            thumbs.open(generation, source);
+        }
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_preview(None);
+        }
+    }
+
+    /// The pointer is over the seekbar, at `fraction` of it.
+    fn preview(&self, fraction: f64) {
+        let Some(duration) = self.duration.get().filter(|duration| *duration > 0.0) else {
+            return;
+        };
+        let (image, request) = {
+            let mut preview = self.preview.borrow_mut();
+            if !preview.available {
+                return;
+            }
+            let spacing = preview.spacing(duration);
+            let key = (fraction.clamp(0.0, 1.0) * duration / spacing) as u32;
+            if preview.hovered == Some(key) {
+                return;
+            }
+            preview.hovered = Some(key);
+            let image = preview.images.get(&key).cloned();
+            let request = (image.is_none() && preview.requested != Some(key)).then(|| {
+                preview.requested = Some(key);
+                (preview.generation, key, f64::from(key) * spacing)
+            });
+            (image, request)
+        };
+        trace!(cached = image.is_some(), "seekbar hovered");
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_preview(image);
+        }
+        if let Some((generation, key, seconds)) = request
+            && let Some(thumbs) = self.thumbs.borrow().as_ref()
+        {
+            thumbs.request(generation, key, seconds);
+        }
+    }
+
+    fn drain_thumbnails(&self) {
+        let thumbnails = match self.thumbs.borrow().as_ref() {
+            Some(thumbs) => thumbs.drain(),
+            None => return,
+        };
+        let shown = {
+            let mut preview = self.preview.borrow_mut();
+            let mut shown = None;
+            for thumbnail in thumbnails {
+                if thumbnail.generation != preview.generation {
+                    continue;
+                }
+                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &thumbnail.rgba,
+                    thumbnail.width,
+                    thumbnail.height,
+                );
+                let image = slint::Image::from_rgba8(pixels);
+                if preview.hovered == Some(thumbnail.key) {
+                    debug!(key = thumbnail.key, "showing a seekbar preview");
+                    shown = Some(image.clone());
+                }
+                preview.images.insert(thumbnail.key, image);
+            }
+            // The next request for the same preview has to be sent again.
+            preview.requested = None;
+            shown
+        };
+        if let Some(image) = shown
+            && let Some(overlay) = self.overlay.get()
+        {
+            overlay.hud().set_preview(Some(image));
+        }
+    }
+
+    /// Rebuilds the menu from the stream's qualities and the tracks.
+    fn update_menu(&self) {
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+        let mut push = |label: String, checked: bool, action: MenuAction| {
+            rows.push(MenuRow {
+                label: label.into(),
+                heading: matches!(action, MenuAction::Heading),
+                checked,
+            });
+            actions.push(action);
+        };
+        let tracks = self.tracks.borrow();
+        let stream = self.stream.borrow();
+        if let Some(stream) = stream.as_ref()
+            && stream.info.qualities.len() > 1
+        {
+            push("QUALITY".into(), false, MenuAction::Heading);
+            for (index, quality) in stream.info.qualities.iter().enumerate() {
+                push(
+                    quality.label.clone(),
+                    index == stream.quality,
+                    MenuAction::Quality(index),
+                );
+            }
+        }
+        let audio: Vec<&Track> = tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Audio)
+            .collect();
+        if audio.len() > 1 {
+            push("AUDIO".into(), false, MenuAction::Heading);
+            for track in audio {
+                push(
+                    track.label.clone(),
+                    track.selected,
+                    MenuAction::Track(TrackKind::Audio, Some(track.id)),
+                );
+            }
+        }
+        let subtitles: Vec<&Track> = tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Subtitle)
+            .collect();
+        // The stream's subtitles that haven't been added yet.
+        let offered: Vec<(usize, String)> = stream
+            .as_ref()
+            .map(|stream| {
+                stream
+                    .info
+                    .subtitles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, subtitle)| {
+                        !subtitles
+                            .iter()
+                            .any(|track| track.external.as_deref() == Some(&subtitle.url))
+                    })
+                    .map(|(index, subtitle)| (index, subtitle.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !subtitles.is_empty() || !offered.is_empty() {
+            push("SUBTITLES".into(), false, MenuAction::Heading);
+            let off = !subtitles.iter().any(|track| track.selected);
+            push(
+                "Off".into(),
+                off,
+                MenuAction::Track(TrackKind::Subtitle, None),
+            );
+            for track in subtitles {
+                push(
+                    track.label.clone(),
+                    track.selected,
+                    MenuAction::Track(TrackKind::Subtitle, Some(track.id)),
+                );
+            }
+            for (index, name) in offered {
+                push(name, false, MenuAction::StreamSubtitle(index));
+            }
+        }
+        drop((tracks, stream));
+        self.menu.replace(actions);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_menu(rows);
+        }
+    }
+
+    fn pick_menu_row(&self, index: usize) {
+        let Some(action) = self.menu.borrow().get(index).copied() else {
+            return;
+        };
+        debug!(index, "menu row picked");
+        match action {
+            MenuAction::Heading => {}
+            MenuAction::Quality(quality) => {
+                let height = {
+                    let mut stream = self.stream.borrow_mut();
+                    let Some(stream) = stream.as_mut() else {
+                        return;
+                    };
+                    if stream.quality == quality {
+                        return;
+                    }
+                    stream.quality = quality;
+                    stream.info.qualities.get(quality).and_then(|q| q.height)
+                };
+                if let (Some(height), Some(storage)) = (height, self.storage.get()) {
+                    storage.set_preference(STREAM_HEIGHT_KEY, height.to_string());
+                }
+                // Where it is now, unless nothing has played yet.
+                self.load_stream(self.position.get());
+            }
+            MenuAction::Track(kind, id) => self.send(PlayerCommand::SetTrack(kind, id)),
+            MenuAction::StreamSubtitle(index) => {
+                let subtitle = self
+                    .stream
+                    .borrow()
+                    .as_ref()
+                    .and_then(|stream| stream.info.subtitles.get(index).cloned());
+                if let Some(subtitle) = subtitle {
+                    self.send(PlayerCommand::AddSubtitle {
+                        url: subtitle.url,
+                        title: subtitle.name,
+                        language: subtitle.language,
+                    });
+                }
+            }
         }
     }
 

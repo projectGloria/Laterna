@@ -50,6 +50,14 @@ const VK_F1: u16 = 0x70;
 const VK_NUMPAD0: u16 = 0x60;
 
 impl KeyChord {
+    /// Opens the link or file in the clipboard.
+    pub const PASTE: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'V' as u16,
+    };
+
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut chord = Self {
@@ -99,6 +107,7 @@ impl KeyChord {
     pub fn is_reserved(&self) -> bool {
         let alt_only = self.alt && !self.ctrl && !self.shift;
         (!self.has_modifiers() && BUILT_IN.contains(&self.key))
+            || *self == Self::PASTE
             // Alt+F4 closes the window, Alt+Space opens its menu.
             || (alt_only && (self.key == VK_F1 + 3 || self.key == 0x20))
     }
@@ -204,7 +213,16 @@ mod tests {
     #[test]
     fn built_in_keys_are_reserved() {
         let reserved = |text| KeyChord::parse(text).is_ok_and(|chord| chord.is_reserved());
-        for text in ["Space", "Left", "m", "Q", "Escape", "Alt+F4", "Alt+Space"] {
+        for text in [
+            "Space",
+            "Left",
+            "m",
+            "Q",
+            "Escape",
+            "Alt+F4",
+            "Alt+Space",
+            "Ctrl+V",
+        ] {
             assert!(reserved(text), "{text}");
         }
         for text in [
@@ -214,6 +232,8 @@ mod tests {
             "F5",
             "Ctrl+Alt+F4",
             "Ctrl+Q",
+            "Ctrl+Shift+V",
+            "V",
         ] {
             assert!(!reserved(text), "{text}");
         }
