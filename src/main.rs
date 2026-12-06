@@ -20,7 +20,7 @@ use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
 use crate::core::storage::{self, Storage};
 use crate::platform::win32::{self, Awake, HostEvent, HostWindow, Layout};
-use crate::plugins::{PluginEvent, PluginHost};
+use crate::plugins::{PluginEvent, PluginHost, Request};
 use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
@@ -137,7 +137,7 @@ fn run(api: MpvApi) -> ExitCode {
             }
         };
     // Without plugins, Laterna still plays.
-    match PluginHost::spawn(window.notifier()) {
+    match PluginHost::spawn(window.notifier(), storage.clone()) {
         Ok(plugins) => {
             app.plugins.get_or_init(|| plugins);
         }
@@ -289,7 +289,12 @@ impl App {
             }
             HostEvent::CloseRequested => self.close(host),
             HostEvent::PlayerEvent => self.drain_player_events(host),
-            HostEvent::PluginRequest => self.drain_plugin_requests(),
+            HostEvent::PluginRequest => self.drain_plugin_requests(host),
+            HostEvent::PluginKey { key, repeat } => {
+                if let Some(plugins) = self.plugins.get() {
+                    plugins.key(key, repeat);
+                }
+            }
             HostEvent::MpvDestroyed => {
                 if !self.closing.replace(true) {
                     error!("the player stopped unexpectedly, closing");
@@ -361,13 +366,16 @@ impl App {
         }
     }
 
-    fn drain_plugin_requests(&self) {
+    fn drain_plugin_requests(&self, host: HWND) {
         let Some(plugins) = self.plugins.get() else {
             return;
         };
         plugins.clear_wakeup_flag();
-        while let Some(command) = plugins.next_command() {
-            self.send(command);
+        while let Some(request) = plugins.next_request() {
+            match request {
+                Request::Player(command) => self.send(command),
+                Request::Keys(keys) => win32::set_plugin_keys(host, keys),
+            }
         }
     }
 

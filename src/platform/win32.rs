@@ -1,12 +1,15 @@
 //! The frameless host window and its video child.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use tracing::{debug, error, info, warn};
+
+use super::keys::KeyChord;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -32,9 +35,9 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, ReleaseCapture, VIRTUAL_KEY,
-    VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P, VK_Q, VK_RBUTTON, VK_RIGHT,
-    VK_SPACE, VK_UP,
+    EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P, VK_Q,
+    VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
@@ -82,6 +85,11 @@ pub enum HostEvent {
     MpvDestroyed,
     /// Plugins have requests waiting.
     PluginRequest,
+    /// A key that a plugin has bound.
+    PluginKey {
+        key: KeyChord,
+        repeat: bool,
+    },
     /// Added to the volume.
     AdjustVolume(f64),
     ToggleMute,
@@ -178,6 +186,10 @@ struct HostState {
     mode: Cell<WindowMode>,
     /// While the file dialog is open, the overlay's buttons do nothing.
     dialog_open: Cell<bool>,
+    /// The keys plugins have bound.
+    plugin_keys: RefCell<BTreeSet<KeyChord>>,
+    /// A plugin handled an Alt key, so the character it makes isn't a menu shortcut.
+    swallow_sys_char: Cell<bool>,
     handler: EventHandler,
 }
 
@@ -216,6 +228,8 @@ impl HostWindow {
             video_aspect: Cell::new(None),
             mode: Cell::new(WindowMode::default()),
             dialog_open: Cell::new(false),
+            plugin_keys: RefCell::new(BTreeSet::new()),
+            swallow_sys_char: Cell::new(false),
             handler,
         });
         // SAFETY: the class is registered. `state` outlives the window's use of the pointer, since
@@ -535,6 +549,14 @@ pub fn request(host: HWND, action: WindowAction) {
     }
 }
 
+/// Replaces the keys that go to plugins.
+pub fn set_plugin_keys(host: HWND, keys: BTreeSet<KeyChord>) {
+    if let Some(state) = host_state(host) {
+        debug!(count = keys.len(), "plugin keys");
+        state.plugin_keys.replace(keys);
+    }
+}
+
 pub fn window_mode(host: HWND) -> WindowMode {
     host_state(host).map_or_else(WindowMode::default, |state| current_mode(host, state))
 }
@@ -786,10 +808,21 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             extend_frame(hwnd);
             Some(LRESULT(0))
         }
-        WM_KEYDOWN => {
+        // Alt and F10 come as system keys. Those no plugin wants go on to DefWindowProcW, for
+        // Alt+F4 and the window menu.
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let repeated = lparam.0 & (1 << 30) != 0;
-            on_key(hwnd, state, VIRTUAL_KEY(wparam.0 as u16), repeated).then_some(LRESULT(0))
+            // The context code: Alt is down. Read from the message, as it is for every key.
+            let alt = message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0;
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let handled = on_key(hwnd, state, key, alt, repeated);
+            if message == WM_SYSKEYDOWN {
+                state.swallow_sys_char.set(handled);
+            }
+            handled.then_some(LRESULT(0))
         }
+        // Otherwise DefWindowProcW looks for a menu shortcut, and beeps.
+        WM_SYSCHAR => state.swallow_sys_char.replace(false).then_some(LRESULT(0)),
         // Only the resize borders get here, because the overlay covers the rest.
         WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
             // SAFETY: no preconditions.
@@ -890,8 +923,28 @@ fn pack_point(point: POINT) -> LPARAM {
     LPARAM(((point.y as u16 as u32) << 16 | point.x as u16 as u32) as i32 as isize)
 }
 
-/// Returns whether the key is one of ours.
-fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bool {
+/// Returns whether the key is one of ours or a plugin's.
+fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: bool) -> bool {
+    let chord = KeyChord {
+        ctrl: is_key_down(VK_CONTROL),
+        alt,
+        shift: is_key_down(VK_SHIFT),
+        key: key.0,
+    };
+    if chord.has_modifiers() {
+        let bound = state.plugin_keys.borrow().contains(&chord);
+        if bound {
+            (state.handler)(
+                hwnd,
+                HostEvent::PluginKey {
+                    key: chord,
+                    repeat: repeated,
+                },
+            );
+        }
+        return bound;
+    }
+    // Keep in step with `keys::BUILT_IN`.
     let event = match key {
         VK_SPACE | VK_F | VK_P | VK_M if repeated => return true,
         VK_UP => HostEvent::AdjustVolume(VOLUME_STEP),
@@ -917,10 +970,25 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bo
             }
             return true;
         }
-        _ => return false,
+        _ => {
+            let bound = state.plugin_keys.borrow().contains(&chord);
+            if !bound {
+                return false;
+            }
+            HostEvent::PluginKey {
+                key: chord,
+                repeat: repeated,
+            }
+        }
     };
     (state.handler)(hwnd, event);
     true
+}
+
+/// As of the message being handled.
+fn is_key_down(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: no preconditions.
+    unsafe { GetKeyState(i32::from(key.0)) < 0 }
 }
 
 fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {

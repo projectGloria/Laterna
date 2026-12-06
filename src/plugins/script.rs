@@ -1,7 +1,8 @@
 //! One plugin: a script with its own QuickJS runtime, so that its memory limit, its time limit
 //! and its unloading concern it alone.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,8 +13,10 @@ use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
 use tracing::{debug, error, info, warn};
 
-use super::{PlayerState, PluginEvent, Requests};
+use super::{PlayerState, PluginEvent, Request, Services};
 use crate::core::mpv::PlayerCommand;
+use crate::core::storage::Storage;
+use crate::platform::keys::KeyChord;
 
 const PRELUDE: &str = include_str!("prelude.js");
 /// How long one call into a plugin may run before it is stopped.
@@ -25,6 +28,14 @@ const STACK_LIMIT: usize = 1 << 20;
 const COMMAND_LIMIT: u32 = 100;
 /// Longer log lines are cut.
 const LOG_LIMIT: usize = 2000;
+/// How many keys one plugin may bind.
+const BINDING_LIMIT: usize = 64;
+/// In bytes, for one key of a plugin's storage, one value, and all its keys and values.
+const STORAGE_KEY_LIMIT: usize = 256;
+const STORAGE_VALUE_LIMIT: usize = 64 << 10;
+const STORAGE_LIMIT: usize = 1 << 20;
+/// How many storage changes one call into a plugin may make.
+const WRITE_LIMIT: u32 = 1000;
 
 /// Why a plugin can't go on.
 pub enum Failure {
@@ -38,7 +49,18 @@ struct Limits {
     deadline: Cell<Option<Instant>>,
     timed_out: Cell<bool>,
     commands: Cell<u32>,
+    writes: Cell<u32>,
     stop: Arc<AtomicBool>,
+}
+
+/// A plugin's storage: all of it in memory, with changes written through to the database.
+struct Store {
+    plugin: Rc<str>,
+    storage: Storage,
+    /// `None` if what the plugin stored couldn't be read: writing then could lose it.
+    data: RefCell<Option<BTreeMap<String, String>>>,
+    /// Of all keys and values.
+    bytes: Cell<usize>,
 }
 
 pub struct Plugin {
@@ -47,16 +69,17 @@ pub struct Plugin {
     context: Context,
     _runtime: Runtime,
     limits: Rc<Limits>,
+    keys: Rc<RefCell<BTreeSet<KeyChord>>>,
 }
 
 impl Plugin {
-    /// Runs the plugin's script. `name` is its file name.
+    /// Runs the plugin's script. `name` is its file name, `data` what it stored.
     pub fn load(
         name: &str,
         source: String,
         state: &PlayerState,
-        requests: &Requests,
-        stop: &Arc<AtomicBool>,
+        services: &Services,
+        data: Option<Vec<(String, String)>>,
     ) -> Result<Self, Failure> {
         let error = |err: rquickjs::Error| Failure::Error(err.to_string());
         let runtime = Runtime::new().map_err(error)?;
@@ -66,7 +89,8 @@ impl Plugin {
             deadline: Cell::new(None),
             timed_out: Cell::new(false),
             commands: Cell::new(0),
-            stop: Arc::clone(stop),
+            writes: Cell::new(0),
+            stop: Arc::clone(&services.stop),
         });
         {
             let limits = Rc::clone(&limits);
@@ -83,9 +107,21 @@ impl Plugin {
         }
         let context = Context::full(&runtime).map_err(error)?;
         let plugin_name: Rc<str> = name.into();
+        let keys = Rc::new(RefCell::new(BTreeSet::new()));
+        let data: Option<BTreeMap<String, String>> = data.map(|data| data.into_iter().collect());
+        let store = Rc::new(Store {
+            plugin: Rc::clone(&plugin_name),
+            storage: services.storage.clone(),
+            bytes: Cell::new(data.as_ref().map_or(0, |data| {
+                data.iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum()
+            })),
+            data: RefCell::new(data),
+        });
         let dispatch = limits.guard(|| {
             context.with(|ctx| {
-                let native = native(&ctx, &plugin_name, requests, &limits)
+                let native = native(&ctx, &plugin_name, services, &limits, &keys, &store)
                     .map_err(|err| describe(&ctx, err))?;
                 let initial = snapshot(&ctx, state).map_err(|err| describe(&ctx, err))?;
                 let mut options = EvalOptions::default();
@@ -111,15 +147,42 @@ impl Plugin {
             context,
             _runtime: runtime,
             limits,
+            keys,
         })
     }
 
     /// Updates the plugin's view of the player and calls its handlers.
     pub fn dispatch(&self, event: &PluginEvent) -> Result<(), Failure> {
+        self.call(|ctx| event_value(ctx, event))
+    }
+
+    pub fn binds(&self, key: KeyChord) -> bool {
+        self.keys.borrow().contains(&key)
+    }
+
+    pub fn keys(&self) -> Vec<KeyChord> {
+        self.keys.borrow().iter().copied().collect()
+    }
+
+    /// Calls the handler bound to the key.
+    pub fn key(&self, key: KeyChord, repeat: bool) -> Result<(), Failure> {
+        self.call(|ctx| {
+            let value = Object::new(ctx.clone())?;
+            value.set("key", key.name())?;
+            value.set("repeat", repeat)?;
+            Ok(("key", value.into_value()))
+        })
+    }
+
+    /// Calls the prelude's dispatch function with an event and its value.
+    fn call(
+        &self,
+        event: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<(&'static str, Value<'js>)>,
+    ) -> Result<(), Failure> {
         let result = self.limits.guard(|| {
             self.context.with(|ctx| {
                 let call = || {
-                    let (name, value) = event_value(&ctx, event)?;
+                    let (name, value) = event(&ctx)?;
                     let dispatch = self.dispatch.clone().restore(&ctx)?;
                     dispatch.call::<_, ()>((name, value))
                 };
@@ -131,11 +194,80 @@ impl Plugin {
     }
 }
 
+impl Store {
+    fn data<R>(
+        &self,
+        read: impl FnOnce(&mut BTreeMap<String, String>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        match self.data.borrow_mut().as_mut() {
+            Some(data) => read(data),
+            None => Err("storage is unavailable: what this plugin stored couldn't be read".into()),
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.data(|data| Ok(data.get(key).cloned()))
+    }
+
+    fn keys(&self) -> Result<Vec<String>, String> {
+        self.data(|data| Ok(data.keys().cloned().collect()))
+    }
+
+    /// `None` removes the key.
+    fn set(&self, key: String, value: Option<String>) -> Result<(), String> {
+        if key.is_empty() || key.len() > STORAGE_KEY_LIMIT {
+            return Err(format!("keys must have 1 to {STORAGE_KEY_LIMIT} bytes"));
+        }
+        if value
+            .as_ref()
+            .is_some_and(|value| value.len() > STORAGE_VALUE_LIMIT)
+        {
+            return Err(format!(
+                "values may have at most {} KiB as JSON",
+                STORAGE_VALUE_LIMIT >> 10
+            ));
+        }
+        self.data(|data| {
+            let old = data.get(&key);
+            if old == value.as_ref() {
+                return Ok(());
+            }
+            let size = |value: Option<&String>| value.map_or(0, |value| key.len() + value.len());
+            let bytes = self.bytes.get() - size(old) + size(value.as_ref());
+            if bytes > STORAGE_LIMIT && bytes > self.bytes.get() {
+                return Err(format!(
+                    "storage is full: a plugin may store {} MiB",
+                    STORAGE_LIMIT >> 20
+                ));
+            }
+            self.bytes.set(bytes);
+            match &value {
+                Some(value) => data.insert(key.clone(), value.clone()),
+                None => data.remove(&key),
+            };
+            self.storage.set_plugin_value(&self.plugin, key, value);
+            Ok(())
+        })
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.data(|data| {
+            if !data.is_empty() {
+                data.clear();
+                self.bytes.set(0);
+                self.storage.clear_plugin_data(&self.plugin);
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Limits {
     /// Runs a call into the plugin under the time and command limits.
     fn guard<R>(&self, call: impl FnOnce() -> R) -> R {
         self.deadline.set(Some(Instant::now() + TIME_LIMIT));
         self.commands.set(0);
+        self.writes.set(0);
         let result = call();
         self.deadline.set(None);
         result
@@ -161,12 +293,14 @@ fn drain_jobs(ctx: &Ctx<'_>) -> Result<(), String> {
 fn native<'js>(
     ctx: &Ctx<'js>,
     plugin: &Rc<str>,
-    requests: &Requests,
+    services: &Services,
     limits: &Rc<Limits>,
+    keys: &Rc<RefCell<BTreeSet<KeyChord>>>,
+    store: &Rc<Store>,
 ) -> rquickjs::Result<Object<'js>> {
     let native = Object::new(ctx.clone())?;
     let command = {
-        let requests = requests.clone();
+        let requests = services.requests.clone();
         let limits = Rc::clone(limits);
         move |ctx: Ctx<'js>, name: String, number: f64, text: String| -> rquickjs::Result<()> {
             let count = limits.commands.get() + 1;
@@ -179,11 +313,71 @@ fn native<'js>(
             limits.commands.set(count);
             let command = player_command(&name, number, text)
                 .map_err(|message| Exception::throw_type(&ctx, &message))?;
-            requests.send(command);
+            requests.send(Request::Player(command));
             Ok(())
         }
     };
     native.set("command", Function::new(ctx.clone(), command)?)?;
+    let bind_key = {
+        let keys = Rc::clone(keys);
+        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<String> {
+            let key = KeyChord::parse(&name).map_err(|err| Exception::throw_type(&ctx, &err))?;
+            if key.is_reserved() {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    &format!("{} is one of Laterna's own keys", key.name()),
+                ));
+            }
+            let mut keys = keys.borrow_mut();
+            if keys.len() >= BINDING_LIMIT && !keys.contains(&key) {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    &format!("a plugin may bind {BINDING_LIMIT} keys"),
+                ));
+            }
+            keys.insert(key);
+            Ok(key.name())
+        }
+    };
+    native.set("bindKey", Function::new(ctx.clone(), bind_key)?)?;
+    let unbind_key = {
+        let keys = Rc::clone(keys);
+        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<String> {
+            let key = KeyChord::parse(&name).map_err(|err| Exception::throw_type(&ctx, &err))?;
+            keys.borrow_mut().remove(&key);
+            Ok(key.name())
+        }
+    };
+    native.set("unbindKey", Function::new(ctx.clone(), unbind_key)?)?;
+    let thrown = |ctx: &Ctx<'js>, message: String| Exception::throw_message(ctx, &message);
+    let storage_get = {
+        let store = Rc::clone(store);
+        move |ctx: Ctx<'js>, key: String| store.get(&key).map_err(|err| thrown(&ctx, err))
+    };
+    native.set("storageGet", Function::new(ctx.clone(), storage_get)?)?;
+    let storage_keys = {
+        let store = Rc::clone(store);
+        move |ctx: Ctx<'js>| store.keys().map_err(|err| thrown(&ctx, err))
+    };
+    native.set("storageKeys", Function::new(ctx.clone(), storage_keys)?)?;
+    let storage_set = {
+        let store = Rc::clone(store);
+        let limits = Rc::clone(limits);
+        move |ctx: Ctx<'js>, key: String, value: Option<String>| -> rquickjs::Result<()> {
+            let count = limits.writes.get() + 1;
+            if count > WRITE_LIMIT {
+                return Err(thrown(&ctx, "too many storage changes in one call".into()));
+            }
+            limits.writes.set(count);
+            store.set(key, value).map_err(|err| thrown(&ctx, err))
+        }
+    };
+    native.set("storageSet", Function::new(ctx.clone(), storage_set)?)?;
+    let storage_clear = {
+        let store = Rc::clone(store);
+        move |ctx: Ctx<'js>| store.clear().map_err(|err| thrown(&ctx, err))
+    };
+    native.set("storageClear", Function::new(ctx.clone(), storage_clear)?)?;
     let log = {
         let plugin = Rc::clone(plugin);
         move |level: i32, text: String| {

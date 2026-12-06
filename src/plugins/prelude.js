@@ -1,6 +1,7 @@
 // Runs first in every plugin's context, before the plugin itself. It gets the native functions,
 // which stay private to this closure, and the player's current state. It defines the globals
-// `player` and `console`, and returns the function that events are dispatched to.
+// `player`, `keys`, `storage` and `console`, and returns the function that events are dispatched
+// to.
 (function (native, initial) {
     "use strict";
 
@@ -58,6 +59,12 @@
         } catch {
             return String(value);
         }
+    };
+    const string = (value, what) => {
+        if (typeof value !== "string") {
+            throw new TypeError(`${what} must be a string`);
+        }
+        return value;
     };
     const handlersOf = (event) => {
         const list = handlers.get(event);
@@ -135,6 +142,50 @@
         },
     });
 
+    // By the key's canonical name, as `native.bindKey` gives it.
+    const bindings = new Map();
+    const keys = Object.freeze({
+        /** Calls `handler({ key, repeat })` when the key is pressed, e.g. "Ctrl+Shift+K". */
+        bind(key, handler) {
+            if (typeof handler !== "function") {
+                throw new TypeError("handler must be a function");
+            }
+            const name = native.bindKey(string(key, "key"));
+            bindings.set(name, handler);
+            return name;
+        },
+        unbind(key) {
+            bindings.delete(native.unbindKey(string(key, "key")));
+        },
+    });
+
+    // Values are kept as JSON, so that what a plugin gets back is always a copy.
+    const storage = Object.freeze({
+        get(key, fallback) {
+            const json = native.storageGet(string(key, "key"));
+            return json === undefined ? fallback : JSON.parse(json);
+        },
+        has(key) {
+            return native.storageGet(string(key, "key")) !== undefined;
+        },
+        set(key, value) {
+            const json = JSON.stringify(value);
+            if (json === undefined) {
+                throw new TypeError("value can't be stored as JSON");
+            }
+            native.storageSet(string(key, "key"), json);
+        },
+        remove(key) {
+            native.storageSet(string(key, "key"), undefined);
+        },
+        keys() {
+            return native.storageKeys();
+        },
+        clear() {
+            native.storageClear();
+        },
+    });
+
     const print =
         (level) =>
         (...values) =>
@@ -148,9 +199,22 @@
     });
 
     Object.defineProperty(globalThis, "player", { value: player, enumerable: true });
+    Object.defineProperty(globalThis, "keys", { value: keys, enumerable: true });
+    Object.defineProperty(globalThis, "storage", { value: storage, enumerable: true });
     Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
 
     return function dispatch(event, value) {
+        if (event === "key") {
+            const handler = bindings.get(value.key);
+            if (handler !== undefined) {
+                try {
+                    handler(Object.freeze(value));
+                } catch (error) {
+                    native.log(3, `the handler for ${value.key} failed: ${text(error)}`);
+                }
+            }
+            return;
+        }
         apply[event](value);
         // A copy, so that handlers may add or remove handlers.
         for (const handler of handlersOf(event).slice()) {

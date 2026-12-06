@@ -2,13 +2,14 @@
 //! changes. Plugins only get the API the prelude defines: no files, network or processes.
 //!
 //! QuickJS runtimes aren't `Send`, so they all live on this thread. The main thread forwards
-//! player events here; plugins send player commands back, which the main thread passes on to mpv
-//! as it does the HUD's.
+//! player events and bound keys here; plugins send player commands back, which the main thread
+//! passes on to mpv as it does the HUD's, and the keys they bind. What they store goes straight to
+//! the storage thread.
 
 mod script;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ use tracing::{debug, error, info, warn};
 
 use self::script::{Failure, Plugin};
 use crate::core::mpv::PlayerCommand;
+use crate::core::storage::Storage;
+use crate::platform::keys::KeyChord;
 use crate::platform::win32::HostNotifier;
 
 /// Files are reloaded once they haven't changed for this long, since saving can take several
@@ -90,20 +93,28 @@ impl PlayerState {
 
 enum Message {
     Event(PluginEvent),
+    Key { key: KeyChord, repeat: bool },
     Quit,
 }
 
-/// Sends commands to the main thread, with at most one window message pending at a time.
+/// What plugins ask of the main thread.
+pub enum Request {
+    Player(PlayerCommand),
+    /// All the keys bound now.
+    Keys(BTreeSet<KeyChord>),
+}
+
+/// Sends requests to the main thread, with at most one window message pending at a time.
 #[derive(Clone)]
 struct Requests {
-    commands: Sender<PlayerCommand>,
+    requests: Sender<Request>,
     pending: Arc<AtomicBool>,
     notifier: HostNotifier,
 }
 
 impl Requests {
-    fn send(&self, command: PlayerCommand) {
-        if self.commands.send(command).is_err() {
+    fn send(&self, request: Request) {
+        if self.requests.send(request).is_err() {
             return;
         }
         if !self.pending.swap(true, Ordering::AcqRel)
@@ -115,36 +126,44 @@ impl Requests {
     }
 }
 
+/// What every plugin is given.
+struct Services {
+    requests: Requests,
+    storage: Storage,
+    stop: Arc<AtomicBool>,
+}
+
 /// The main thread's side of the plugins.
 pub struct PluginHost {
     messages: Sender<Message>,
-    commands: Receiver<PlayerCommand>,
+    requests: Receiver<Request>,
     pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: RefCell<Option<JoinHandle<()>>>,
 }
 
 impl PluginHost {
-    pub fn spawn(notifier: HostNotifier) -> std::io::Result<Self> {
+    pub fn spawn(notifier: HostNotifier, storage: Storage) -> std::io::Result<Self> {
         let (message_tx, message_rx) = unbounded();
-        let (command_tx, command_rx) = unbounded();
+        let (request_tx, request_rx) = unbounded();
         let pending = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let requests = Requests {
-            commands: command_tx,
-            pending: Arc::clone(&pending),
-            notifier,
+        let services = Services {
+            requests: Requests {
+                requests: request_tx,
+                pending: Arc::clone(&pending),
+                notifier,
+            },
+            storage,
+            stop: Arc::clone(&stop),
         };
-        let thread = {
-            let stop = Arc::clone(&stop);
-            thread::Builder::new()
-                .name("plugins".into())
-                .stack_size(STACK_SIZE)
-                .spawn(move || plugin_thread(message_rx, requests, stop))?
-        };
+        let thread = thread::Builder::new()
+            .name("plugins".into())
+            .stack_size(STACK_SIZE)
+            .spawn(move || plugin_thread(message_rx, services))?;
         Ok(Self {
             messages: message_tx,
-            commands: command_rx,
+            requests: request_rx,
             pending,
             stop,
             thread: RefCell::new(Some(thread)),
@@ -156,13 +175,18 @@ impl PluginHost {
         let _ = self.messages.send(Message::Event(event));
     }
 
-    /// Call before reading the commands, so that a command sent meanwhile posts a new message.
+    /// A key that a plugin has bound was pressed.
+    pub fn key(&self, key: KeyChord, repeat: bool) {
+        let _ = self.messages.send(Message::Key { key, repeat });
+    }
+
+    /// Call before reading the requests, so that a request sent meanwhile posts a new message.
     pub fn clear_wakeup_flag(&self) {
         self.pending.store(false, Ordering::Release);
     }
 
-    pub fn next_command(&self) -> Option<PlayerCommand> {
-        self.commands.try_recv().ok()
+    pub fn next_request(&self) -> Option<Request> {
+        self.requests.try_recv().ok()
     }
 
     /// Stops a plugin that is running, unloads them all and waits for the thread.
@@ -189,7 +213,7 @@ fn plugins_folder() -> Option<PathBuf> {
     Some(PathBuf::from(roaming).join("Laterna").join("plugins"))
 }
 
-fn plugin_thread(messages: Receiver<Message>, requests: Requests, stop: Arc<AtomicBool>) {
+fn plugin_thread(messages: Receiver<Message>, services: Services) {
     let Some(folder) = plugins_folder() else {
         return;
     };
@@ -221,8 +245,8 @@ fn plugin_thread(messages: Receiver<Message>, requests: Requests, stop: Arc<Atom
         folder,
         loaded: BTreeMap::new(),
         state: PlayerState::default(),
-        requests,
-        stop,
+        services,
+        keys: BTreeSet::new(),
     };
     plugins.rescan();
     let mut reload_at = None;
@@ -231,6 +255,7 @@ fn plugin_thread(messages: Receiver<Message>, requests: Requests, stop: Arc<Atom
         select! {
             recv(messages) -> message => match message {
                 Ok(Message::Event(event)) => plugins.dispatch(&event),
+                Ok(Message::Key { key, repeat }) => plugins.key(key, repeat),
                 Ok(Message::Quit) | Err(_) => break,
             },
             recv(changes) -> change => match change {
@@ -278,8 +303,9 @@ struct Plugins {
     /// By file name, so they load and run in that order.
     loaded: BTreeMap<String, Entry>,
     state: PlayerState,
-    requests: Requests,
-    stop: Arc<AtomicBool>,
+    services: Services,
+    /// The keys the main thread was last told about.
+    keys: BTreeSet<KeyChord>,
 }
 
 impl Plugins {
@@ -325,6 +351,7 @@ impl Plugins {
             }
             self.loaded.insert(name, Entry { stamp, plugin });
         }
+        self.sync_keys();
     }
 
     /// The `*.js` files in the folder.
@@ -379,8 +406,13 @@ impl Plugins {
                 return None;
             }
         };
+        // Read before every start, as the plugin may have been storing until it was unloaded.
+        let data = self.services.storage.plugin_data(name);
+        if data.is_none() {
+            warn!("could not read what plugin {name} stored; its storage is off");
+        }
         let started = Instant::now();
-        match Plugin::load(name, source, &self.state, &self.requests, &self.stop) {
+        match Plugin::load(name, source, &self.state, &self.services, data) {
             Ok(plugin) => {
                 debug!("plugin {name} started in {:?}", started.elapsed());
                 Some(plugin)
@@ -404,6 +436,40 @@ impl Plugins {
                     entry.plugin = None;
                 }
             }
+        }
+        self.sync_keys();
+    }
+
+    /// Calls the handlers bound to the key, in every plugin that bound it.
+    fn key(&mut self, key: KeyChord, repeat: bool) {
+        for (name, entry) in &mut self.loaded {
+            let Some(plugin) = &entry.plugin else {
+                continue;
+            };
+            if !plugin.binds(key) {
+                continue;
+            }
+            if let Err(failure) = plugin.key(key, repeat) {
+                report(name, &failure, "handling a key");
+                if matches!(failure, Failure::TimedOut) {
+                    entry.plugin = None;
+                }
+            }
+        }
+        self.sync_keys();
+    }
+
+    /// Tells the main thread which keys to send here, if that changed.
+    fn sync_keys(&mut self) {
+        let keys: BTreeSet<KeyChord> = self
+            .loaded
+            .values()
+            .filter_map(|entry| entry.plugin.as_ref())
+            .flat_map(Plugin::keys)
+            .collect();
+        if keys != self.keys {
+            self.keys.clone_from(&keys);
+            self.services.requests.send(Request::Keys(keys));
         }
     }
 

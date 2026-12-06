@@ -1,4 +1,4 @@
-//! Watch history and preferences, in SQLite.
+//! Watch history, preferences and what plugins store, in SQLite.
 //!
 //! One thread owns the only connection, so that disk writes never hold up the window or the
 //! player. Other threads talk to it through a [`Storage`] handle. Without a usable database,
@@ -19,7 +19,7 @@ const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
 const FINISHED_MARGIN_MAX_SECONDS: f64 = 120.0;
 /// The schema version this build writes, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Where playback of a file stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +44,19 @@ enum Command {
     SetPreference {
         key: &'static str,
         value: String,
+    },
+    PluginData {
+        plugin: String,
+        reply: Sender<Option<Vec<(String, String)>>>,
+    },
+    /// `None` removes the key.
+    SetPluginValue {
+        plugin: String,
+        key: String,
+        value: Option<String>,
+    },
+    ClearPluginData {
+        plugin: String,
     },
     Close,
 }
@@ -84,6 +97,28 @@ impl Storage {
 
     pub fn set_preference(&self, key: &'static str, value: String) {
         self.send(Command::SetPreference { key, value });
+    }
+
+    /// Everything a plugin has stored, as keys and values.
+    pub fn plugin_data(&self, plugin: &str) -> Option<Vec<(String, String)>> {
+        self.ask(|reply| Command::PluginData {
+            plugin: plugin.to_owned(),
+            reply,
+        })
+    }
+
+    pub fn set_plugin_value(&self, plugin: &str, key: String, value: Option<String>) {
+        self.send(Command::SetPluginValue {
+            plugin: plugin.to_owned(),
+            key,
+            value,
+        });
+    }
+
+    pub fn clear_plugin_data(&self, plugin: &str) {
+        self.send(Command::ClearPluginData {
+            plugin: plugin.to_owned(),
+        });
     }
 
     /// Has the storage thread finish what was sent before, then close the database.
@@ -219,6 +254,21 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         )?;
         info!("created the database schema");
     }
+    if version < 2 {
+        db.execute_batch(
+            "BEGIN;
+             -- Keyed by the plugin's file name. Values are JSON.
+             CREATE TABLE plugin_data (
+                 plugin TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (plugin, key)
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+        info!("added plugin storage to the database");
+    }
     Ok(())
 }
 
@@ -258,6 +308,36 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             )?
             .execute([key, &value])?;
+        }
+        Command::PluginData { plugin, reply } => {
+            let data = db
+                .prepare_cached("SELECT key, value FROM plugin_data WHERE plugin = ?1")?
+                .query_map([&plugin], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let _ = reply.send(Some(data));
+        }
+        Command::SetPluginValue {
+            plugin,
+            key,
+            value: Some(value),
+        } => {
+            db.prepare_cached(
+                "INSERT INTO plugin_data (plugin, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (plugin, key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute([&plugin, &key, &value])?;
+        }
+        Command::SetPluginValue {
+            plugin,
+            key,
+            value: None,
+        } => {
+            db.prepare_cached("DELETE FROM plugin_data WHERE plugin = ?1 AND key = ?2")?
+                .execute([&plugin, &key])?;
+        }
+        Command::ClearPluginData { plugin } => {
+            db.prepare_cached("DELETE FROM plugin_data WHERE plugin = ?1")?
+                .execute([&plugin])?;
         }
         Command::Close => {}
     }
@@ -389,6 +469,73 @@ mod tests {
         )?;
         execute(&db, Command::Preference { key: "k", reply })?;
         assert_eq!(answer.try_recv(), Ok(Some(String::from("2"))));
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_a_version_1_database() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        migrate(&db)?;
+        db.execute_batch("DROP TABLE plugin_data; PRAGMA user_version = 1;")?;
+        execute(
+            &db,
+            Command::SetPreference {
+                key: "k",
+                value: "kept".into(),
+            },
+        )?;
+        migrate(&db)?;
+        let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        let (reply, answer) = bounded(1);
+        execute(&db, Command::Preference { key: "k", reply })?;
+        assert_eq!(answer.try_recv(), Ok(Some(String::from("kept"))));
+        execute(
+            &db,
+            Command::SetPluginValue {
+                plugin: "a.js".into(),
+                key: "x".into(),
+                value: Some("1".into()),
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn plugins_keep_their_own_data() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        migrate(&db)?;
+        let set = |plugin: &str, key: &str, value: Option<&str>| Command::SetPluginValue {
+            plugin: plugin.into(),
+            key: key.into(),
+            value: value.map(String::from),
+        };
+        execute(&db, set("a.js", "x", Some("1")))?;
+        execute(&db, set("a.js", "x", Some("2")))?;
+        execute(&db, set("a.js", "y", Some("\"y\"")))?;
+        execute(&db, set("a.js", "y", None))?;
+        execute(&db, set("b.js", "x", Some("3")))?;
+        let data = |plugin: &str| -> rusqlite::Result<Option<Vec<(String, String)>>> {
+            let (reply, answer) = bounded(1);
+            execute(
+                &db,
+                Command::PluginData {
+                    plugin: plugin.into(),
+                    reply,
+                },
+            )?;
+            Ok(answer.try_recv().ok().flatten())
+        };
+        assert_eq!(data("a.js")?, Some(vec![("x".into(), "2".into())]));
+        assert_eq!(data("b.js")?, Some(vec![("x".into(), "3".into())]));
+        execute(
+            &db,
+            Command::ClearPluginData {
+                plugin: "a.js".into(),
+            },
+        )?;
+        assert_eq!(data("a.js")?, Some(vec![]));
+        assert_eq!(data("b.js")?, Some(vec![("x".into(), "3".into())]));
         Ok(())
     }
 }
