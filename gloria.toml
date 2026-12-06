@@ -1,0 +1,8 @@
+id = "Laterna"
+name = "Laterna"
+version = "0.9.0"
+main_exe = "laterna.exe"
+icon = "Laterna.ico"
+accent = "#FF6B00"
+description = "Laterna desktop application"
+data_folders = ['%APPDATA%\Laterna']
