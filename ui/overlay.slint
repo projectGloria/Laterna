@@ -1,5 +1,67 @@
 // Floats over the video and receives all pointer input there. It has no size of its own: the host
 // window keeps its bounds in sync.
+
+// A 16px icon on a button of the bottom bar. An icon is a filled path, a stroked one, or both.
+component BarButton inherits TouchArea {
+    in property <string> fill-commands;
+    in property <string> stroke-commands;
+    width: 40px;
+    height: 48px;
+
+    Rectangle {
+        width: 34px;
+        height: 34px;
+        border-radius: 4px;
+        background: root.has-hover ? #ffffff24 : transparent;
+    }
+
+    Path {
+        visible: root.fill-commands != "";
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: root.has-hover ? #ffffff : #ffffffd0;
+        commands: root.fill-commands;
+    }
+
+    Path {
+        visible: root.stroke-commands != "";
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: root.has-hover ? #ffffff : #ffffffd0;
+        stroke-width: 1.5px;
+        commands: root.stroke-commands;
+    }
+}
+
+// A caption button as Windows draws them: 46 by 32, with a 10px glyph.
+component CaptionButton inherits TouchArea {
+    in property <string> glyph;
+    in property <brush> hover-background: #ffffff24;
+    width: 46px;
+    height: 32px;
+
+    Rectangle {
+        background: root.pressed ? root.hover-background.darker(20%)
+            : root.has-hover ? root.hover-background : transparent;
+    }
+
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        fill: transparent;
+        stroke: white;
+        stroke-width: 1px;
+        commands: root.glyph;
+    }
+}
+
 export component OverlayWindow inherits Window {
     title: "Laterna";
     no-frame: true;
@@ -13,8 +75,20 @@ export component OverlayWindow inherits Window {
     // In seconds. The duration is 0 while it is unknown.
     in property <float> position;
     in property <float> duration;
+    // From 0 to 100.
+    in property <float> volume: 100;
+    in property <bool> muted;
+    in property <string> file-title;
+    in property <bool> fullscreen;
+    in property <bool> pip;
+    in property <bool> window-maximized;
+    // "Resumed at …", shown for a while after a file picks up where it was left.
+    in property <bool> resumed-visible;
+    in property <string> resumed-text;
 
-    out property <bool> pressed: touch.pressed || play.pressed || seek.pressed;
+    out property <bool> pressed: touch.pressed || play.pressed || seek.pressed || mute.pressed
+        || volume-bar.pressed || open.pressed || pip-button.pressed || fullscreen-button.pressed
+        || minimize.pressed || maximize.pressed || close.pressed || resumed.pressed;
     out property <bool> pointer-inside: touch.has-hover;
     out property <length> pointer-x: touch.mouse-x;
     out property <length> pointer-y: touch.mouse-y;
@@ -22,8 +96,18 @@ export component OverlayWindow inherits Window {
     // Called while the primary button is held, with the distance from where it was pressed.
     callback pointer-dragged(dx: length, dy: length);
     callback toggle-fullscreen();
+    callback toggle-pip();
+    callback minimize-window();
+    callback toggle-maximize();
+    callback close-window();
+    callback open-file();
     callback toggle-pause();
     callback seek-to(seconds: float);
+    callback toggle-mute();
+    callback set-volume(volume: float);
+    // The wheel's distance, 60px a notch, positive away from the user.
+    callback volume-scrolled(delta: length);
+    callback start-over();
     pure callback format-time(seconds: float) -> string;
 
     // A single click on the video does nothing, so that a double click needs no delay.
@@ -45,14 +129,128 @@ export component OverlayWindow inherits Window {
                 root.toggle-pause();
             }
         }
+        scroll-event(event) => {
+            if (event.delta-y != 0) {
+                root.volume-scrolled(event.delta-y);
+                return accept;
+            }
+            reject
+        }
 
-        // Inside the touch area, which this way notices the pointer over the HUD too.
-        Rectangle {
+        // Everything below is inside the touch area, which this way notices the pointer over it
+        // too, and drags the window from any place that isn't a control.
+
+        top := Rectangle {
+            visible: root.hud-visible;
+            y: 0;
+            width: 100%;
+            height: 48px;
+            background: @linear-gradient(180deg, #000000a0 0%, #00000000 100%);
+            // Only close in picture-in-picture, and none in fullscreen.
+            property <length> buttons-width: root.fullscreen ? 0px : root.pip ? 46px : 138px;
+
+            Text {
+                x: 12px;
+                y: 0;
+                width: max(parent.width - parent.buttons-width - 24px, 0px);
+                height: 32px;
+                vertical-alignment: center;
+                text: root.file-title;
+                overflow: elide;
+                color: white;
+                font-size: 13px;
+            }
+
+            minimize := CaptionButton {
+                visible: !root.fullscreen && !root.pip;
+                x: parent.width - 138px;
+                y: 0;
+                glyph: "M 0 5.5 H 10";
+                clicked => {
+                    root.minimize-window();
+                }
+            }
+
+            maximize := CaptionButton {
+                visible: !root.fullscreen && !root.pip;
+                x: parent.width - 92px;
+                y: 0;
+                glyph: root.window-maximized
+                    ? "M 0.5 2.5 H 7.5 V 9.5 H 0.5 Z M 2.5 2.5 V 0.5 H 9.5 V 7.5 H 7.5"
+                    : "M 0.5 0.5 H 9.5 V 9.5 H 0.5 Z";
+                clicked => {
+                    root.toggle-maximize();
+                }
+            }
+
+            close := CaptionButton {
+                visible: !root.fullscreen;
+                x: parent.width - 46px;
+                y: 0;
+                glyph: "M 0 0 L 10 10 M 10 0 L 0 10";
+                hover-background: #c42b1c;
+                clicked => {
+                    root.close-window();
+                }
+            }
+        }
+
+        resumed := TouchArea {
+            visible: root.resumed-visible;
+            x: 12px;
+            y: parent.height - 48px - 12px - self.height;
+            width: pill.preferred-width;
+            height: 32px;
+            mouse-cursor: pointer;
+            clicked => {
+                root.start-over();
+            }
+
+            Rectangle {
+                border-radius: 16px;
+                background: resumed.has-hover ? #202020e0 : #000000c0;
+            }
+
+            pill := HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 6px;
+
+                Text {
+                    vertical-alignment: center;
+                    text: root.resumed-text;
+                    color: #ffffffd0;
+                    font-size: 13px;
+                }
+
+                Text {
+                    vertical-alignment: center;
+                    text: "·";
+                    color: #ffffff80;
+                    font-size: 13px;
+                }
+
+                Text {
+                    vertical-alignment: center;
+                    text: "Start over";
+                    color: white;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+            }
+        }
+
+        bar := Rectangle {
             visible: root.hud-visible;
             y: parent.height - self.height;
             width: 100%;
             height: 48px;
             background: #000000b0;
+
+            // The controls on the right, which leave the seekbar what remains. A small window
+            // has room only for playing and seeking, a medium one has no volume slider.
+            property <bool> wide: root.width >= 640px;
+            property <length> right-width: root.width < 360px ? 0px : self.wide ? 252px : 164px;
 
             // Placed by hand: in a layout, the bar's width would depend on the text next to it, which
             // depends on where on the bar the pointer is.
@@ -87,7 +285,7 @@ export component OverlayWindow inherits Window {
 
             seek := TouchArea {
                 x: 120px;
-                width: max(parent.width - 204px, 0px);
+                width: max(parent.width - 204px - parent.right-width, 0px);
                 // In a tiny window, there is only room for the button.
                 visible: root.width >= 300px;
                 // What the bar shows, from 0 to 1. While it is dragged, it follows the pointer.
@@ -136,12 +334,98 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
-                x: parent.width - 72px;
+                x: parent.width - parent.right-width - 72px;
                 width: 56px;
                 text: root.format-time(root.duration);
                 visible: root.duration > 0 && seek.visible;
                 color: white;
                 font-size: 13px;
+            }
+
+            Rectangle {
+                visible: parent.right-width > 0;
+                x: parent.width - parent.right-width;
+                width: parent.right-width;
+
+                mute := BarButton {
+                    x: 0;
+                    fill-commands: "M 1 5.5 H 4 L 8 2 V 14 L 4 10.5 H 1 Z";
+                    stroke-commands: root.muted || root.volume <= 0
+                        ? "M 10.5 5.5 L 15 10 M 15 5.5 L 10.5 10"
+                        : root.volume < 50 ? "M 10.5 5.5 Q 12.5 8 10.5 10.5"
+                        : "M 10.5 5.5 Q 12.5 8 10.5 10.5 M 12.5 3 Q 16 8 12.5 13";
+                    clicked => {
+                        root.toggle-mute();
+                    }
+                }
+
+                volume-bar := TouchArea {
+                    visible: bar.wide;
+                    x: 40px;
+                    width: 84px;
+                    property <float> pointed: clamp((self.mouse-x - 4px) / (self.width - 8px), 0, 1);
+                    property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100, 0, 1);
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.set-volume(self.pointed * 100);
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.set-volume(self.pointed * 100);
+                        }
+                    }
+
+                    Rectangle {
+                        x: 4px;
+                        width: parent.width - 8px;
+                        height: 4px;
+                        border-radius: 2px;
+                        background: #ffffff50;
+
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * volume-bar.shown;
+                            border-radius: 2px;
+                            background: root.muted ? #ffffff80 : white;
+                        }
+                    }
+
+                    Rectangle {
+                        x: 4px + (parent.width - 8px - self.width) * volume-bar.shown;
+                        width: 12px;
+                        height: 12px;
+                        border-radius: 6px;
+                        background: root.muted ? #c0c0c0 : white;
+                    }
+                }
+
+                open := BarButton {
+                    x: bar.wide ? 132px : 44px;
+                    fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
+                    clicked => {
+                        root.open-file();
+                    }
+                }
+
+                pip-button := BarButton {
+                    x: bar.wide ? 172px : 84px;
+                    fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
+                    stroke-commands: "M 1.5 2.5 H 14.5 V 13.5 H 1.5 Z";
+                    clicked => {
+                        root.toggle-pip();
+                    }
+                }
+
+                fullscreen-button := BarButton {
+                    x: bar.wide ? 212px : 124px;
+                    stroke-commands: root.fullscreen
+                        ? "M 5.5 1 V 5.5 H 1 M 10.5 1 V 5.5 H 15 M 15 10.5 H 10.5 V 15 M 5.5 15 V 10.5 H 1"
+                        : "M 1.5 5.5 V 1.5 H 5.5 M 10.5 1.5 H 14.5 V 5.5 M 14.5 10.5 V 14.5 H 10.5 M 5.5 14.5 H 1.5 V 10.5";
+                    clicked => {
+                        root.toggle-fullscreen();
+                    }
+                }
             }
         }
     }

@@ -32,6 +32,11 @@ pub enum PlayerCommand {
     SeekAbsolute(f64),
     /// Asks for a [`PlayerEvent::TimePos`] right away.
     RefreshTimePos,
+    /// From 0 to 100.
+    SetVolume(f64),
+    /// Added to the volume, which stays between 0 and 100.
+    AdjustVolume(f64),
+    ToggleMute,
     Quit,
 }
 
@@ -48,6 +53,13 @@ pub enum PlayerEvent {
     TimePos(Option<f64>),
     Duration(Option<f64>),
     Paused(Option<bool>),
+    /// From 0 to 100.
+    Volume(Option<f64>),
+    Muted(Option<bool>),
+    /// The file's title, or its name if it has none.
+    Title(Option<String>),
+    /// The loaded file starts where it was left, at this many seconds.
+    Resumed(f64),
     /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
     Exiting,
 }
@@ -235,6 +247,7 @@ fn run(
             match commands.try_recv() {
                 Ok(PlayerCommand::Quit) | Err(TryRecvError::Disconnected) => {
                     mpv.save_progress();
+                    mpv.save_volume();
                     return Ok(());
                 }
                 Ok(command) => mpv.execute(command),
@@ -256,6 +269,12 @@ fn run(
 const ID_TIME_POS: u64 = 1;
 const ID_DURATION: u64 = 2;
 const ID_PAUSE: u64 = 3;
+const ID_VOLUME: u64 = 4;
+const ID_MUTE: u64 = 5;
+const ID_MEDIA_TITLE: u64 = 6;
+
+const VOLUME_KEY: &str = "volume";
+const MUTE_KEY: &str = "mute";
 
 /// An `mpv_event` with everything we use copied out of mpv's memory.
 enum Event {
@@ -292,6 +311,8 @@ struct Mpv<'a> {
     storage: Storage,
     /// The file that is loaded, for the watch history.
     current: RefCell<Option<Current>>,
+    /// Where the file being loaded resumes, reported once it has loaded.
+    resuming: Cell<Option<f64>>,
 }
 
 struct Current {
@@ -341,6 +362,7 @@ impl<'a> Mpv<'a> {
             time_pos_sent: Cell::new(None),
             storage,
             current: RefCell::new(None),
+            resuming: Cell::new(None),
         };
         let wake = WakeHandle {
             ctx,
@@ -405,11 +427,42 @@ impl<'a> Mpv<'a> {
             (c"input-cursor", c"no"),
             (c"cursor-autohide", c"no"),
             (c"keep-open", c"yes"),
+            // The volume slider ends at 100.
+            (c"volume-max", c"100"),
         ] {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
         }
+        self.restore_volume();
         Ok(())
+    }
+
+    /// Applies the volume and mute saved by [`Self::save_volume`].
+    fn restore_volume(&self) {
+        let volume = self
+            .storage
+            .preference(VOLUME_KEY)
+            .and_then(|text| text.parse::<f64>().ok())
+            .filter(|volume| (0.0..=100.0).contains(volume));
+        if let Some(volume) = volume
+            && let Ok(value) = CString::new(format!("{volume:.1}"))
+        {
+            let _ = self.set_option(c"volume", &value);
+        }
+        if self.storage.preference(MUTE_KEY).as_deref() == Some("yes") {
+            let _ = self.set_option(c"mute", c"yes");
+        }
+    }
+
+    fn save_volume(&self) {
+        if let Some(volume) = self.get_double(c"volume") {
+            self.storage
+                .set_preference(VOLUME_KEY, format!("{volume:.1}"));
+        }
+        if let Some(muted) = self.get_flag(c"mute") {
+            let muted = if muted { "yes" } else { "no" };
+            self.storage.set_preference(MUTE_KEY, muted.to_owned());
+        }
     }
 
     fn set_option(&self, name: &CStr, value: &CStr) -> Result<(), String> {
@@ -430,6 +483,9 @@ impl<'a> Mpv<'a> {
             (ID_TIME_POS, c"time-pos", ffi::MPV_FORMAT_DOUBLE),
             (ID_DURATION, c"duration", ffi::MPV_FORMAT_DOUBLE),
             (ID_PAUSE, c"pause", ffi::MPV_FORMAT_FLAG),
+            (ID_VOLUME, c"volume", ffi::MPV_FORMAT_DOUBLE),
+            (ID_MUTE, c"mute", ffi::MPV_FORMAT_FLAG),
+            (ID_MEDIA_TITLE, c"media-title", ffi::MPV_FORMAT_STRING),
         ] {
             // SAFETY: `ctx` is valid and `name` is a C string.
             let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
@@ -530,7 +586,8 @@ impl<'a> Mpv<'a> {
             PlayerCommand::LoadFile(path) => {
                 // Reopening the same file picks up where it is now.
                 self.save_progress();
-                let options = match self.storage.resume_point(&path) {
+                let resume = self.storage.resume_point(&path);
+                let options = match resume {
                     Some(position) => {
                         info!("loading {path}, resuming at {position:.1} s");
                         format!("start={position:.3}")
@@ -545,6 +602,7 @@ impl<'a> Mpv<'a> {
                     .command(&["loadfile", &path, "replace", "-1", &options])
                     .is_ok()
                 {
+                    self.resuming.set(resume);
                     // `keep-open` leaves the player paused at the end of the previous file.
                     self.set_paused(false);
                 }
@@ -573,6 +631,16 @@ impl<'a> Mpv<'a> {
                 let _ = self.seek(&format!("{seconds:.3}"), "absolute");
             }
             PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
+            PlayerCommand::SetVolume(volume) => {
+                let _ =
+                    self.command(&["set", "volume", &format!("{:.1}", volume.clamp(0.0, 100.0))]);
+            }
+            PlayerCommand::AdjustVolume(change) => {
+                let _ = self.command(&["add", "volume", &format!("{change:.2}")]);
+            }
+            PlayerCommand::ToggleMute => {
+                let _ = self.command(&["cycle", "mute"]);
+            }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
         }
@@ -715,10 +783,15 @@ impl<'a> Mpv<'a> {
                     None => error!("could not read the path of the loaded file"),
                 }
                 self.events.send(PlayerEvent::FileLoaded(true));
+                if let Some(position) = self.resuming.take() {
+                    self.events.send(PlayerEvent::Resumed(position));
+                }
                 self.output_checked.set(false);
                 info!("file loaded");
             }
             Event::EndFile { reason, error } => {
+                // A file that failed to load doesn't resume.
+                self.resuming.set(None);
                 // The file is gone, and `eof-reached` with it.
                 self.save_progress_ended(reason == ffi::MPV_END_FILE_REASON_EOF);
                 self.current.replace(None);
@@ -851,6 +924,14 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
         ID_TIME_POS => Event::Property(PlayerEvent::TimePos(double())),
         ID_DURATION => Event::Property(PlayerEvent::Duration(double())),
         ID_PAUSE => Event::Property(PlayerEvent::Paused(flag())),
+        ID_VOLUME => Event::Property(PlayerEvent::Volume(double())),
+        ID_MUTE => Event::Property(PlayerEvent::Muted(flag())),
+        ID_MEDIA_TITLE => {
+            let title = (available && property.format == ffi::MPV_FORMAT_STRING)
+                // SAFETY: with this format `data` points to a C string pointer.
+                .then(|| unsafe { copy_str(*property.data.cast::<*const c_char>()) });
+            Event::Property(PlayerEvent::Title(title))
+        }
         _ => Event::Other,
     }
 }

@@ -19,6 +19,7 @@ use windows::Win32::Foundation::HWND;
 use super::generated::OverlayWindow;
 use super::hud::Hud;
 use crate::core::mpv::PlayerCommand;
+use crate::platform::win32::WindowAction;
 use crate::platform::{overlay as platform, win32};
 
 pub struct Overlay {
@@ -64,9 +65,17 @@ impl Overlay {
             CloseRequestResponse::KeepWindowShown
         });
         request_moves(&component, host);
-        // Posted, as the overlay must not be resized while Slint is handling one of its events.
-        component.on_toggle_fullscreen(move || win32::request_fullscreen_toggle(host));
+        // Posted, as the overlay must not be resized, and no modal loop run, while Slint is
+        // handling one of its events.
+        component
+            .on_toggle_fullscreen(move || win32::request(host, WindowAction::ToggleFullscreen));
+        component.on_toggle_pip(move || win32::request(host, WindowAction::TogglePip));
+        component.on_minimize_window(move || win32::request(host, WindowAction::Minimize));
+        component.on_toggle_maximize(move || win32::request(host, WindowAction::ToggleMaximize));
+        component.on_open_file(move || win32::request(host, WindowAction::OpenFile));
+        component.on_close_window(move || win32::request_close(host));
         let hud = Hud::create(&component, send);
+        hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;
         component.show()?;
         Ok(Self { component, hud })

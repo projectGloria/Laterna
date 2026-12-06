@@ -17,29 +17,38 @@ use windows::Win32::Graphics::Gdi::{
     HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
     MonitorFromWindow, PAINTSTRUCT,
 };
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, ReleaseCapture, VIRTUAL_KEY,
-    VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_P, VK_Q, VK_RBUTTON, VK_RIGHT, VK_SPACE,
+    VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P, VK_Q, VK_RBUTTON, VK_RIGHT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
     DragFinish, DragQueryFileW, HDROP, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, Result, w};
 
 pub const WM_APP_PLAYER_EVENT: u32 = WM_APP + 1;
 pub const WM_APP_MPV_DESTROYED: u32 = WM_APP + 2;
 /// The overlay asks for the window to follow the mouse.
 const WM_APP_DRAG_MOVE: u32 = WM_APP + 3;
-const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 4;
+/// `wparam` is a [`WindowAction`].
+const WM_APP_WINDOW_ACTION: u32 = WM_APP + 4;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -52,6 +61,12 @@ const PIP_SIZE_DIP: i32 = 480;
 /// Between a new picture-in-picture window and the edges of the work area.
 const PIP_MARGIN_DIP: i32 = 16;
 const SEEK_STEP_SECONDS: i32 = 5;
+const VOLUME_STEP: f64 = 5.0;
+
+/// What the file dialog offers first. Anything else can be picked under "All files".
+const MEDIA_FILTER: PCWSTR = w!(
+    "Media files\0*.mkv;*.mp4;*.m4v;*.webm;*.avi;*.mov;*.wmv;*.flv;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.ogv;*.3gp;*.mp3;*.m4a;*.flac;*.wav;*.ogg;*.opus;*.aac;*.wma\0All files\0*.*\0"
+);
 
 /// What the host window reports to the application.
 pub enum HostEvent {
@@ -63,6 +78,44 @@ pub enum HostEvent {
     CloseRequested,
     PlayerEvent,
     MpvDestroyed,
+    /// Added to the volume.
+    AdjustVolume(f64),
+    ToggleMute,
+    /// Fullscreen, picture-in-picture or maximized changed.
+    WindowMode(WindowMode),
+}
+
+/// How the host window is shown, which decides the controls the overlay offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowMode {
+    pub fullscreen: bool,
+    pub pip: bool,
+    pub maximized: bool,
+}
+
+/// What the overlay's buttons ask the host to do. The host does it later, from its own message,
+/// because these may resize the window or run a modal loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    ToggleFullscreen = 1,
+    TogglePip,
+    Minimize,
+    ToggleMaximize,
+    OpenFile,
+}
+
+impl WindowAction {
+    fn from_wparam(wparam: WPARAM) -> Option<Self> {
+        [
+            Self::ToggleFullscreen,
+            Self::TogglePip,
+            Self::Minimize,
+            Self::ToggleMaximize,
+            Self::OpenFile,
+        ]
+        .into_iter()
+        .find(|action| *action as usize == wparam.0)
+    }
 }
 
 /// Posts the player's messages to the host window from any thread.
@@ -113,6 +166,10 @@ struct HostState {
     last_pip: Cell<Option<RECT>>,
     /// Width / height that resizing keeps. `None` without video, when resizing is free.
     video_aspect: Cell<Option<f64>>,
+    /// The mode last reported through [`HostEvent::WindowMode`].
+    mode: Cell<WindowMode>,
+    /// While the file dialog is open, the overlay's buttons do nothing.
+    dialog_open: Cell<bool>,
     handler: EventHandler,
 }
 
@@ -149,6 +206,8 @@ impl HostWindow {
             pip: Cell::new(None),
             last_pip: Cell::new(None),
             video_aspect: Cell::new(None),
+            mode: Cell::new(WindowMode::default()),
+            dialog_open: Cell::new(false),
             handler,
         });
         // SAFETY: the class is registered. `state` outlives the window's use of the pointer, since
@@ -453,8 +512,43 @@ pub fn request_move(host: HWND) {
     post(host, WM_APP_DRAG_MOVE);
 }
 
-pub fn request_fullscreen_toggle(host: HWND) {
-    post(host, WM_APP_TOGGLE_FULLSCREEN);
+pub fn request(host: HWND, action: WindowAction) {
+    // SAFETY: a stale handle is reported as an error.
+    let posted = unsafe {
+        PostMessageW(
+            Some(host),
+            WM_APP_WINDOW_ACTION,
+            WPARAM(action as usize),
+            LPARAM(0),
+        )
+    };
+    if let Err(err) = posted {
+        error!(%err, ?action, "PostMessageW failed");
+    }
+}
+
+pub fn window_mode(host: HWND) -> WindowMode {
+    host_state(host).map_or_else(WindowMode::default, |state| current_mode(host, state))
+}
+
+fn current_mode(hwnd: HWND, state: &HostState) -> WindowMode {
+    // SAFETY: no preconditions; a stale handle reads as not maximized.
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let fullscreen = state.fullscreen.get().is_some();
+    WindowMode {
+        fullscreen,
+        pip: state.pip.get().is_some() && !fullscreen,
+        maximized: zoomed && !fullscreen,
+    }
+}
+
+/// Tells the handler when the mode differs from what it last heard.
+fn notify_mode(hwnd: HWND, state: &HostState) {
+    let mode = current_mode(hwnd, state);
+    if state.mode.replace(mode) != mode {
+        debug!(?mode, "window mode");
+        (state.handler)(hwnd, HostEvent::WindowMode(mode));
+    }
 }
 
 /// Delivers the button release that the move loop swallowed. Without it, winit and Slint's adapter
@@ -651,6 +745,7 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         }
         WM_WINDOWPOSCHANGED => {
             sync_overlay(hwnd);
+            notify_mode(hwnd, state);
             // DefWindowProcW sends WM_SIZE and WM_MOVE from here.
             None
         }
@@ -724,8 +819,12 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             }
             Some(LRESULT(0))
         }
-        WM_APP_TOGGLE_FULLSCREEN => {
-            toggle_fullscreen(hwnd, state);
+        WM_APP_WINDOW_ACTION => {
+            if let Some(action) = WindowAction::from_wparam(wparam)
+                && !state.dialog_open.get()
+            {
+                run_action(hwnd, state, action);
+            }
             Some(LRESULT(0))
         }
         WM_NCDESTROY => {
@@ -782,7 +881,10 @@ fn pack_point(point: POINT) -> LPARAM {
 /// Returns whether the key is one of ours.
 fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bool {
     let event = match key {
-        VK_SPACE | VK_F | VK_P if repeated => return true,
+        VK_SPACE | VK_F | VK_P | VK_M if repeated => return true,
+        VK_UP => HostEvent::AdjustVolume(VOLUME_STEP),
+        VK_DOWN => HostEvent::AdjustVolume(-VOLUME_STEP),
+        VK_M => HostEvent::ToggleMute,
         VK_SPACE => HostEvent::TogglePause,
         VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
         VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
@@ -807,6 +909,102 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, repeated: bool) -> bo
     };
     (state.handler)(hwnd, event);
     true
+}
+
+fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
+    debug!(?action);
+    match action {
+        WindowAction::ToggleFullscreen => toggle_fullscreen(hwnd, state),
+        WindowAction::TogglePip => toggle_pip(hwnd, state),
+        WindowAction::Minimize => {
+            // SAFETY: `hwnd` is valid.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        WindowAction::ToggleMaximize => {
+            if state.fullscreen.get().is_some() || state.pip.get().is_some() {
+                return;
+            }
+            // SAFETY: `hwnd` is valid.
+            unsafe {
+                let command = if IsZoomed(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = ShowWindow(hwnd, command);
+            }
+        }
+        WindowAction::OpenFile => {
+            if let Some(path) = pick_file(hwnd, state) {
+                (state.handler)(hwnd, HostEvent::OpenFile(path));
+            }
+        }
+    }
+}
+
+/// Runs the system's file dialog, owned by the host. `None` if it was cancelled.
+fn pick_file(hwnd: HWND, state: &HostState) -> Option<String> {
+    // The dialog disables its owner, but the overlay is a window of its own.
+    let overlay = state.overlay.get();
+    state.dialog_open.set(true);
+    if let Some(overlay) = overlay {
+        // SAFETY: `overlay` is our window; a stale handle is ignored.
+        unsafe {
+            let _ = EnableWindow(overlay, false);
+        }
+    }
+    // The dialog uses the shell, which wants COM on this thread. S_FALSE means that it already
+    // was, which still has to be balanced; another apartment type is left alone.
+    // SAFETY: balanced by CoUninitialize below when it succeeded.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: MEDIA_FILTER,
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: w!("Open"),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    // SAFETY: `dialog` and the buffer it points to live through the call, which runs a modal
+    // loop; no state is borrowed mutably meanwhile.
+    let picked = unsafe { GetOpenFileNameW(&mut dialog) }.as_bool();
+    let failure = if picked {
+        None
+    } else {
+        // SAFETY: no preconditions.
+        Some(unsafe { CommDlgExtendedError() })
+    };
+
+    if com.is_ok() {
+        // SAFETY: balances the CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+    if let Some(overlay) = overlay {
+        // SAFETY: as above.
+        unsafe {
+            let _ = EnableWindow(overlay, true);
+        }
+    }
+    state.dialog_open.set(false);
+
+    match failure {
+        None => {
+            let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            Some(String::from_utf16_lossy(&buffer[..length]))
+        }
+        Some(code) if code.0 == 0 => None,
+        Some(code) => {
+            error!("the file dialog failed: 0x{:x}", code.0);
+            None
+        }
+    }
 }
 
 /// The first dropped file. Always releases the drop handle.

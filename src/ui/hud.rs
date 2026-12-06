@@ -12,15 +12,23 @@ use tracing::{debug, warn};
 
 use super::generated::OverlayWindow;
 use crate::core::mpv::PlayerCommand;
-use crate::platform::win32;
+use crate::platform::win32::{self, WindowMode};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long "Resumed at …" stays.
+const RESUMED_TIMEOUT: Duration = Duration::from_secs(5);
+/// What one notch of the mouse wheel changes the volume by.
+const VOLUME_PER_NOTCH: f64 = 5.0;
+/// Slint's distance for one notch.
+const NOTCH: f32 = 60.0;
 
 /// Holds the playback state while the HUD is hidden, so that nothing has to be repainted then.
 pub struct Hud {
     component: slint::Weak<OverlayWindow>,
     send: Box<dyn Fn(PlayerCommand)>,
     idle: Timer,
+    /// Hides "Resumed at …".
+    resumed: Timer,
     /// The last known cursor position on the screen.
     cursor: Cell<Option<(i32, i32)>>,
     position: Cell<Option<f64>>,
@@ -34,6 +42,7 @@ impl Hud {
             component: component.as_weak(),
             send,
             idle: Timer::default(),
+            resumed: Timer::default(),
             cursor: Cell::new(None),
             position: Cell::new(None),
             duration: Cell::new(None),
@@ -53,6 +62,8 @@ impl Hud {
             if let Some(hud) = weak.upgrade() {
                 match event {
                     WinitEvent::CursorMoved { .. } => hud.on_cursor_moved(),
+                    // Shows the volume that the wheel changes.
+                    WinitEvent::MouseWheel { .. } => hud.wake(),
                     // Only keeps the HUD from hiding. Showing it here would put it under a click
                     // that was meant for the video.
                     WinitEvent::MouseInput { .. } if hud.idle.running() => hud.idle.restart(),
@@ -76,8 +87,86 @@ impl Hud {
                 (hud.send)(PlayerCommand::SeekAbsolute(f64::from(seconds)));
             }
         });
+        let weak = Rc::downgrade(&hud);
+        component.on_toggle_mute(move || {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::ToggleMute);
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_set_volume(move |volume| {
+            if let Some(hud) = weak.upgrade() {
+                (hud.send)(PlayerCommand::SetVolume(f64::from(volume)));
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_volume_scrolled(move |delta| {
+            if let Some(hud) = weak.upgrade() {
+                let change = f64::from(delta / NOTCH) * VOLUME_PER_NOTCH;
+                (hud.send)(PlayerCommand::AdjustVolume(change));
+            }
+        });
+        let weak = Rc::downgrade(&hud);
+        component.on_start_over(move || {
+            if let Some(hud) = weak.upgrade() {
+                hud.hide_resumed();
+                hud.set_position(Some(0.0));
+                (hud.send)(PlayerCommand::SeekAbsolute(0.0));
+            }
+        });
         component.on_format_time(|seconds| format_time(seconds).into());
         hud
+    }
+
+    // Unlike the position, these rarely change, so they are set even while the HUD is hidden.
+
+    pub fn set_volume(&self, volume: f64) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_volume(volume as f32);
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_muted(muted);
+        }
+    }
+
+    pub fn set_title(&self, title: String) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_file_title(title.into());
+        }
+    }
+
+    pub fn set_window_mode(&self, mode: WindowMode) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_fullscreen(mode.fullscreen);
+            component.set_pip(mode.pip);
+            component.set_window_maximized(mode.maximized);
+        }
+    }
+
+    /// Offers to start over for a while, whether or not the rest of the HUD is showing.
+    pub fn show_resumed(&self, position: f64) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        component.set_resumed_text(format!("Resumed at {}", format_time(position as f32)).into());
+        component.set_resumed_visible(true);
+        let weak = self.component.clone();
+        self.resumed
+            .start(TimerMode::SingleShot, RESUMED_TIMEOUT, move || {
+                if let Some(component) = weak.upgrade() {
+                    component.set_resumed_visible(false);
+                }
+            });
+    }
+
+    pub fn hide_resumed(&self) {
+        self.resumed.stop();
+        if let Some(component) = self.component.upgrade() {
+            component.set_resumed_visible(false);
+        }
     }
 
     pub fn set_position(&self, position: Option<f64>) {

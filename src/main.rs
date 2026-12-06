@@ -286,6 +286,19 @@ impl App {
             HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
             HostEvent::OpenFile(path) => self.send(PlayerCommand::LoadFile(path)),
+            HostEvent::AdjustVolume(change) => {
+                self.send(PlayerCommand::AdjustVolume(change));
+                self.wake_hud();
+            }
+            HostEvent::ToggleMute => {
+                self.send(PlayerCommand::ToggleMute);
+                self.wake_hud();
+            }
+            HostEvent::WindowMode(mode) => {
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_window_mode(mode);
+                }
+            }
         }
     }
 
@@ -334,6 +347,13 @@ impl App {
         }
     }
 
+    /// Shows the controls, so that a change made with the keyboard can be seen.
+    fn wake_hud(&self) {
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().wake();
+        }
+    }
+
     fn drain_player_events(&self, host: HWND) {
         let Some(player) = self.player.get() else {
             return;
@@ -360,7 +380,12 @@ impl App {
                         win32::log_child_windows(host, "after the first video reconfig");
                     }
                 }
-                PlayerEvent::FileLoaded(loaded) => playback.loaded = loaded,
+                PlayerEvent::FileLoaded(loaded) => {
+                    playback.loaded = loaded;
+                    if !loaded && let Some(overlay) = self.overlay.get() {
+                        overlay.hud().hide_resumed();
+                    }
+                }
                 PlayerEvent::VideoAspect(aspect) => {
                     debug!(?aspect);
                     playback.video = aspect.is_some();
@@ -389,6 +414,29 @@ impl App {
                     trace!(?position);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_position(position);
+                    }
+                }
+                PlayerEvent::Volume(volume) => {
+                    debug!(?volume);
+                    if let (Some(overlay), Some(volume)) = (self.overlay.get(), volume) {
+                        overlay.hud().set_volume(volume);
+                    }
+                }
+                PlayerEvent::Muted(muted) => {
+                    debug!(?muted);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_muted(muted.unwrap_or(false));
+                    }
+                }
+                PlayerEvent::Title(title) => {
+                    debug!(?title);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_title(title.unwrap_or_default());
+                    }
+                }
+                PlayerEvent::Resumed(position) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().show_resumed(position);
                     }
                 }
             }
