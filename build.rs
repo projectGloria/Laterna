@@ -1,4 +1,8 @@
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
 
 fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=build.rs");
@@ -7,7 +11,8 @@ fn main() -> ExitCode {
         eprintln!("CARGO_MANIFEST_DIR is not set");
         return ExitCode::FAILURE;
     };
-    let manifest = PathBuf::from(root).join("app.manifest");
+    let root = PathBuf::from(root);
+    let manifest = root.join("app.manifest");
     println!("cargo:rerun-if-changed={}", manifest.display());
 
     // No extra quotes around the path: Cargo passes each value as one argument and quotes it
@@ -18,9 +23,61 @@ fn main() -> ExitCode {
         manifest.display()
     );
 
+    let icon = root.join("Laterna.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    if icon.is_file()
+        && let Err(err) = embed_icon(&icon)
+    {
+        eprintln!("warning: could not embed Laterna.ico: {err}");
+    }
+
     if let Err(err) = slint_build::compile("ui/overlay.slint") {
         eprintln!("{err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn embed_icon(icon: &Path) -> Result<(), String> {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    let rc_path = out_dir.join("laterna_icon.rc");
+    let res_path = out_dir.join("laterna_icon.res");
+    let escaped = icon.to_string_lossy().replace('\\', "\\\\");
+    fs::write(&rc_path, format!("1 ICON \"{escaped}\"\n"))
+        .map_err(|err| format!("writing {}: {err}", rc_path.display()))?;
+
+    let rc = find_rc().ok_or("rc.exe not found in PATH or Windows Kits")?;
+    let status = Command::new(&rc)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .map_err(|err| format!("running {}: {err}", rc.display()))?;
+    if !status.success() {
+        return Err(format!("rc.exe exited with {status}"));
+    }
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    Ok(())
+}
+
+fn find_rc() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(kits)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    versions.sort();
+    versions
+        .into_iter()
+        .rev()
+        .map(|ver| ver.join("x64").join("rc.exe"))
+        .find(|candidate| candidate.is_file())
 }

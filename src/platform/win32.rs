@@ -727,11 +727,41 @@ unsafe extern "system" fn collect_window(hwnd: HWND, list: LPARAM) -> BOOL {
 type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WindowProc) -> Result<()> {
+    // Load the embedded app icon (resource ID 1) for the taskbar and Alt+Tab.
+    // SAFETY: `instance` is our module handle; resource ID 1 is optional if absent (e.g. tests).
+    let (hicon, hicon_sm) = unsafe {
+        let id = PCWSTR(1usize as *const u16);
+        let big = LoadImageW(
+            Some(instance),
+            id,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let small = LoadImageW(
+            Some(instance),
+            id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or(big);
+        (big, small)
+    };
     // No CS_HREDRAW/CS_VREDRAW and no background brush: both make resizing flicker.
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(proc),
         hInstance: instance,
+        hIcon: hicon,
+        hIconSm: hicon_sm,
         // SAFETY: loads a system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: HBRUSH::default(),
