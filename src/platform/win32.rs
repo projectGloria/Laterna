@@ -17,6 +17,9 @@ use windows::Win32::Graphics::Gdi::{
     HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -367,6 +370,31 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     // SAFETY: `cursor` is writable.
     unsafe { GetCursorPos(&mut cursor) }.ok()?;
     Some((cursor.x, cursor.y))
+}
+
+/// What playback needs to stay on while nobody touches the computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awake {
+    Nothing,
+    /// Audio keeps playing, but the screen may turn off.
+    System,
+    Display,
+}
+
+/// Lasts until the next call, or until the calling thread ends.
+pub fn keep_awake(awake: Awake) {
+    let flags = match awake {
+        Awake::Nothing => ES_CONTINUOUS,
+        Awake::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+        Awake::Display => ES_CONTINUOUS | ES_DISPLAY_REQUIRED,
+    };
+    // SAFETY: takes only flags.
+    let previous = unsafe { SetThreadExecutionState(flags) };
+    if previous.0 == 0 {
+        warn!(?awake, "could not change the execution state");
+    } else {
+        debug!("execution state 0x{:08x} -> 0x{:08x}", previous.0, flags.0);
+    }
 }
 
 pub fn request_close(host: HWND) {

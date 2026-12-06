@@ -35,6 +35,8 @@ pub enum PlayerCommand {
 pub enum PlayerEvent {
     /// `mpv_initialize` succeeded. Carries the main thread's only access to the handle.
     Ready(WakeHandle),
+    /// A file was loaded (`true`) or has ended (`false`).
+    FileLoaded(bool),
     /// Video output is (re)configured, so mpv's inner window exists.
     VideoConfigured,
     /// Width divided by height as displayed. `None` without video.
@@ -625,12 +627,14 @@ impl<'a> Mpv<'a> {
             }
             Event::FileLoaded => {
                 self.file_loaded.set(true);
+                self.events.send(PlayerEvent::FileLoaded(true));
                 self.output_checked.set(false);
                 info!("file loaded");
             }
             Event::EndFile { reason, error } => {
                 self.file_loaded.set(false);
                 self.seeking.set(false);
+                self.events.send(PlayerEvent::FileLoaded(false));
                 if reason == ffi::MPV_END_FILE_REASON_ERROR {
                     error!("playback failed: {} ({error})", self.error_text(error));
                 } else {

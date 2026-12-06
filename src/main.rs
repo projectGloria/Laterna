@@ -17,7 +17,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent};
-use crate::platform::win32::{self, HostEvent, HostWindow};
+use crate::platform::win32::{self, Awake, HostEvent, HostWindow};
 use crate::ui::overlay::Overlay;
 
 fn main() -> ExitCode {
@@ -180,6 +180,29 @@ struct App {
     closing: Cell<bool>,
     failed: Cell<bool>,
     video_windows_logged: Cell<bool>,
+    playback: Cell<Playback>,
+    awake: Cell<Option<Awake>>,
+}
+
+/// What decides whether the computer has to stay awake.
+#[derive(Clone, Copy, Default)]
+struct Playback {
+    loaded: bool,
+    paused: bool,
+    video: bool,
+}
+
+impl Playback {
+    fn awake(self) -> Awake {
+        // At the end of a file, mpv pauses (`keep-open`).
+        if !self.loaded || self.paused {
+            Awake::Nothing
+        } else if self.video {
+            Awake::Display
+        } else {
+            Awake::System
+        }
+    }
 }
 
 impl App {
@@ -237,6 +260,7 @@ impl App {
 
     /// The end of the shutdown, with mpv gone.
     fn finish(&self, host: HWND) {
+        self.update_awake(Playback::default());
         if let Some(overlay) = self.overlay.get() {
             overlay.close(host);
         }
@@ -251,6 +275,7 @@ impl App {
             return;
         };
         player.clear_wakeup_flag();
+        let mut playback = self.playback.get();
         while let Some(event) = player.next_event() {
             if self.closing.get() {
                 // Even now a late `Ready` has to wake the mpv thread, so that it sees `Quit`.
@@ -271,8 +296,10 @@ impl App {
                         win32::log_child_windows(host, "after the first video reconfig");
                     }
                 }
+                PlayerEvent::FileLoaded(loaded) => playback.loaded = loaded,
                 PlayerEvent::VideoAspect(aspect) => {
                     debug!(?aspect);
+                    playback.video = aspect.is_some();
                     win32::set_video_aspect(host, aspect);
                 }
                 PlayerEvent::Exiting => {
@@ -283,6 +310,7 @@ impl App {
                 }
                 PlayerEvent::Paused(paused) => {
                     debug!(?paused);
+                    playback.paused = paused.unwrap_or(false);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_paused(paused.unwrap_or(false));
                     }
@@ -300,6 +328,18 @@ impl App {
                     }
                 }
             }
+        }
+        if !self.closing.get() {
+            self.update_awake(playback);
+        }
+    }
+
+    fn update_awake(&self, playback: Playback) {
+        self.playback.set(playback);
+        let awake = playback.awake();
+        if self.awake.replace(Some(awake)) != Some(awake) {
+            info!("staying awake for playback: {awake:?}");
+            win32::keep_awake(awake);
         }
     }
 }
