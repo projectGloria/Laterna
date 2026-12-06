@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod core;
 mod platform;
 mod plugins;
@@ -142,6 +144,7 @@ fn run(api: MpvApi) -> ExitCode {
         Ok(storage) => storage,
         Err(err) => {
             error!(%err, "could not start the storage thread");
+            show_startup_error(&format!("Could not start the storage thread:\n{err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -156,6 +159,7 @@ fn run(api: MpvApi) -> ExitCode {
         Ok(window) => window,
         Err(err) => {
             error!(%err, "could not create the window");
+            show_startup_error(&format!("Could not create the window:\n{err}"));
             return ExitCode::FAILURE;
         }
     };

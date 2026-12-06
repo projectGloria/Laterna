@@ -7,7 +7,7 @@
 Frameless Windows media player built with Rust, libmpv, and Slint.
 
 <img src="https://img.shields.io/badge/Rust-2024-E70000?style=flat-square" alt="Rust 2024" />
-<img src="https://img.shields.io/badge/version-0.9.1-2b2d34?style=flat-square" alt="Version 0.9.1" />
+<img src="https://img.shields.io/badge/version-0.9.2-2b2d34?style=flat-square" alt="Version 0.9.2" />
 <img src="https://img.shields.io/badge/platform-Windows-2b2d34?style=flat-square" alt="Platform Windows" />
 <img src="https://img.shields.io/github/last-commit/projectGloria/Laterna?style=flat-square&color=E70000" alt="Last commit" />
 
@@ -55,7 +55,7 @@ flowchart LR
 
 ### Installer (Windows)
 
-Download `Laterna_0.9.1_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
+Download `Laterna_0.9.2_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
 
 ### Build from source
 
