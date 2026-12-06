@@ -86,6 +86,188 @@ export struct MenuRow {
     checked: bool,
 }
 
+// One entry in the Watch History overlay.
+export struct HistoryItem {
+    title: string,
+    subtitle: string,
+    time-text: string,
+    progress: float,
+    site-id: int,
+    thumbnail: image,
+    has-thumbnail: bool,
+}
+
+component HistoryRow inherits TouchArea {
+    in property <HistoryItem> entry;
+    in property <float> ui-scale: 1.0;
+    callback removed();
+
+    property <color> accent: entry.site-id == 1 ? #ff0033
+        : entry.site-id == 2 ? #9146ff
+        : entry.site-id == 3 ? #53fc18
+        : entry.site-id == 5 ? #1ab7ea
+        : entry.site-id == 6 ? #ff4500
+        : entry.site-id == 7 ? #fe2c55
+        : entry.site-id == 8 ? #00a1d6
+        : entry.site-id == 9 ? #0066dc
+        : #ffffff80;
+
+    height: 68px * self.ui-scale;
+    mouse-cursor: pointer;
+
+    Rectangle {
+        background: root.has-hover || remove-btn.has-hover ? #1b1e26 : #12141a;
+        border-width: 1px;
+        border-color: root.has-hover || remove-btn.has-hover ? #ffffff26 : #ffffff0e;
+        clip: true;
+
+        // Left brand accent stripe
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: 3px;
+            height: parent.height;
+            background: root.accent;
+            opacity: root.has-hover ? 1.0 : 0.65;
+        }
+
+        // 16:9 thumbnail box with fallback site/file icon and progress bar
+        thumb-box := Rectangle {
+            x: 10px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 96px * root.ui-scale;
+            height: 54px * root.ui-scale;
+            background: #0a0b0e;
+            border-width: 1px;
+            border-color: #ffffff18;
+            clip: true;
+
+            Image {
+                visible: root.entry.has-thumbnail;
+                width: 100%;
+                height: 100%;
+                source: root.entry.thumbnail;
+                image-fit: cover;
+            }
+
+            // Fallback centered icon when no thumbnail is cached yet
+            SiteIcon {
+                visible: !root.entry.has-thumbnail && root.entry.site-id > 0;
+                site-id: root.entry.site-id;
+                width: 24px * root.ui-scale;
+                height: 24px * root.ui-scale;
+            }
+
+            Path {
+                visible: !root.entry.has-thumbnail && root.entry.site-id == 0;
+                width: 20px * root.ui-scale;
+                height: 20px * root.ui-scale;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                fill: transparent;
+                stroke: #ffffff60;
+                stroke-width: 1.4px;
+                commands: "M 1.5 3 H 14.5 V 13 H 1.5 Z M 6.5 5.8 L 10.5 8 L 6.5 10.2 Z";
+            }
+
+            // Compact site badge in the top-left corner over the thumbnail
+            Rectangle {
+                visible: root.entry.has-thumbnail && root.entry.site-id > 0;
+                x: 3px;
+                y: 3px;
+                width: 18px * root.ui-scale;
+                height: 18px * root.ui-scale;
+                background: #0d0e11d8;
+
+                SiteIcon {
+                    site-id: root.entry.site-id;
+                    width: 12px * root.ui-scale;
+                    height: 12px * root.ui-scale;
+                }
+            }
+
+            // Playback progress bar along the bottom edge of the thumbnail
+            Rectangle {
+                visible: root.entry.progress > 0;
+                x: 0;
+                y: parent.height - 2.5px;
+                width: parent.width;
+                height: 2.5px;
+                background: #00000090;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width * clamp(root.entry.progress, 0, 1);
+                    height: parent.height;
+                    background: root.accent;
+                }
+            }
+        }
+
+        Text {
+            x: 118px * root.ui-scale;
+            y: 13px * root.ui-scale;
+            width: max(parent.width - self.x - 122px * root.ui-scale, 0px);
+            text: root.entry.title;
+            overflow: elide;
+            color: #ffffff;
+            font-size: max(13px * root.ui-scale, 11px);
+        }
+
+        Text {
+            x: 118px * root.ui-scale;
+            y: 35px * root.ui-scale;
+            width: max(parent.width - self.x - 122px * root.ui-scale, 0px);
+            text: root.entry.subtitle;
+            overflow: elide;
+            color: #ffffff78;
+            font-size: max(10.5px * root.ui-scale, 9.5px);
+        }
+
+        Text {
+            visible: root.entry.time-text != "";
+            x: parent.width - 116px * root.ui-scale;
+            y: 0;
+            width: 80px * root.ui-scale;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: root.entry.time-text;
+            color: #ffffffa8;
+            font-size: max(11px * root.ui-scale, 9.5px);
+        }
+
+        remove-btn := TouchArea {
+            x: parent.width - 32px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.removed();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: remove-btn.has-hover ? #e06c6c30 : transparent;
+            }
+
+            Path {
+                width: 9px * root.ui-scale;
+                height: 9px * root.ui-scale;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                fill: transparent;
+                stroke: remove-btn.has-hover ? #e06c6c
+                    : root.has-hover ? #ffffff88 : #ffffff30;
+                stroke-width: 1.5px;
+                commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+            }
+        }
+    }
+}
+
 component MenuItem inherits TouchArea {
     in property <MenuRow> entry;
     height: self.entry.heading ? 26px : 28px;
@@ -186,6 +368,9 @@ export component OverlayWindow inherits Window {
     // Qualities, audio and subtitle tracks. The menu button shows only when there are some.
     in property <[MenuRow]> menu-rows;
     in-out property <bool> menu-open;
+    // Watch history overlay entries and visibility.
+    in property <[HistoryItem]> history-items;
+    in-out property <bool> history-open;
     // Active video resolution badge (e.g. "1080p", "4K"), empty when there is no video.
     in property <string> quality-label;
     // Active playback speed label (e.g. "1×", "1.5×") and whether it differs from 1×.
@@ -218,7 +403,7 @@ export component OverlayWindow inherits Window {
         || seek.pressed || duration-toggle.pressed || mute.pressed || volume-bar.pressed
         || speed-button.pressed || repeat-button.pressed || open.pressed || pip-button.pressed
         || fullscreen-button.pressed || minimize.pressed || maximize.pressed || close.pressed
-        || resumed.pressed || menu-button.pressed;
+        || resumed.pressed || menu-button.pressed || history-button.pressed;
     out property <bool> pointer-inside: touch.has-hover;
     out property <length> pointer-x: touch.mouse-x;
     out property <length> pointer-y: touch.mouse-y;
@@ -245,6 +430,9 @@ export component OverlayWindow inherits Window {
     callback start-over();
     callback plugin-button-clicked(index: int);
     callback menu-picked(index: int);
+    callback toggle-history();
+    callback history-picked(index: int);
+    callback history-removed(index: int);
     // The pointer is over the seekbar, at this fraction of it.
     callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
@@ -592,7 +780,7 @@ export component OverlayWindow inherits Window {
                     : 40px * self.s)
                 : 0px;
             property <length> right-width: root.width < 340px ? 0px
-                : self.after-vol + self.speed-width + 4 * self.btn-w + self.menu-width + 4px * self.s;
+                : self.after-vol + self.speed-width + 5 * self.btn-w + self.menu-width + 4px * self.s;
             property <length> cache-width: self.wide && root.cache-text != ""
                 ? cache-label.preferred-width + 14px * self.s : 0px;
             // The plugins' buttons, between the seekbar and the controls on the right. They show
@@ -1042,8 +1230,18 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                open := BarButton {
+                history-button := BarButton {
                     x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width;
+                    width: bar.btn-w;
+                    ui-scale: bar.s;
+                    stroke-commands: "M 8 2 A 6 6 0 1 1 2.8 5 M 2.5 2 V 5.5 H 6 M 8 4.8 V 8.2 L 10.5 9.8";
+                    clicked => {
+                        root.toggle-history();
+                    }
+                }
+
+                open := BarButton {
+                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
@@ -1053,7 +1251,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 pip-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
@@ -1064,7 +1262,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 fullscreen-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 4 * bar.btn-w + bar.menu-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     stroke-commands: root.fullscreen
@@ -1102,6 +1300,153 @@ export component OverlayWindow inherits Window {
                         clicked => {
                             root.menu-open = false;
                             root.menu-picked(index);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Watch History overlay (Ctrl+H or History button), styled with sharp corner brackets.
+        history-backdrop := TouchArea {
+            visible: root.history-open;
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.history-open = false;
+            }
+
+            Rectangle {
+                background: #00000088;
+            }
+
+            history-card := Rectangle {
+                property <float> s: root.ui-scale;
+                property <length> arm: 16px * self.s;
+                property <length> stroke: max(2px * self.s, 1.5px);
+                property <length> header-h: 46px * self.s;
+                property <length> pad: 14px * self.s;
+
+                width: clamp(parent.width * 0.62, min(320px, parent.width - 24px), 760px);
+                height: clamp(parent.height * 0.72, min(220px, parent.height - 48px), 580px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0d0e11f5;
+
+                // Keeps clicks inside the card from dismissing the backdrop.
+                TouchArea { }
+
+                // 4 sharp L-shaped corner brackets matching the status card.
+                Rectangle { x: 0; y: 0; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: 0; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - history-card.arm; y: 0; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - history-card.stroke; y: 0; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - history-card.arm; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - history-card.stroke; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
+
+                // Header
+                Text {
+                    x: history-card.pad + 4px;
+                    y: 0;
+                    height: history-card.header-h;
+                    vertical-alignment: center;
+                    text: "WATCH HISTORY";
+                    color: #ffffff;
+                    font-size: max(13px * history-card.s, 11px);
+                    letter-spacing: 1px;
+                }
+
+                Rectangle {
+                    x: parent.width - 96px * history-card.s;
+                    y: (history-card.header-h - self.height) / 2;
+                    width: 48px * history-card.s;
+                    height: 20px * history-card.s;
+                    border-width: 1px;
+                    border-color: #ffffff24;
+                    background: #ffffff0c;
+
+                    Text {
+                        text: "Ctrl+H";
+                        color: #ffffff80;
+                        font-size: max(9.5px * history-card.s, 8.5px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                history-close := TouchArea {
+                    x: parent.width - 38px * history-card.s;
+                    y: (history-card.header-h - self.height) / 2;
+                    width: 28px * history-card.s;
+                    height: 28px * history-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.history-open = false;
+                    }
+
+                    Rectangle {
+                        border-radius: 3px;
+                        background: history-close.has-hover ? #ffffff20 : transparent;
+                    }
+
+                    Path {
+                        width: 10px * history-card.s;
+                        height: 10px * history-card.s;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        fill: transparent;
+                        stroke: history-close.has-hover ? #ffffff : #ffffffa0;
+                        stroke-width: 1.5px;
+                        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                    }
+                }
+
+                // Header divider
+                Rectangle {
+                    x: history-card.pad;
+                    y: history-card.header-h;
+                    width: parent.width - 2 * history-card.pad;
+                    height: 1px;
+                    background: #ffffff18;
+                }
+
+                // Empty state
+                Text {
+                    visible: root.history-items.length == 0;
+                    y: history-card.header-h;
+                    width: parent.width;
+                    height: parent.height - history-card.header-h;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: "No watch history yet";
+                    color: #ffffff60;
+                    font-size: max(13px * history-card.s, 11px);
+                }
+
+                // Scrollable history list
+                Flickable {
+                    visible: root.history-items.length > 0;
+                    x: history-card.pad;
+                    y: history-card.header-h + 10px * history-card.s;
+                    width: parent.width - 2 * history-card.pad;
+                    height: max(parent.height - history-card.header-h - 20px * history-card.s, 0px);
+                    content-width: self.width;
+                    content-height: history-list.preferred-height;
+
+                    history-list := VerticalLayout {
+                        width: parent.width;
+                        spacing: 6px * history-card.s;
+
+                        for item[index] in root.history-items: HistoryRow {
+                            entry: item;
+                            ui-scale: history-card.s;
+                            clicked => {
+                                root.history-picked(index);
+                            }
+                            removed => {
+                                root.history-removed(index);
+                            }
                         }
                     }
                 }

@@ -21,13 +21,13 @@ use windows::Win32::Foundation::{HWND, RECT};
 
 use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent, StreamLoad, Track, TrackKind};
-use crate::core::storage::{self, Storage};
+use crate::core::storage::{self, HistoryEntry, Storage};
 use crate::core::thumbs::{Source, Thumbnailer};
 use crate::platform::win32::{self, Awake, Clipboard, HostEvent, HostWindow, Layout};
 use crate::plugins::{PluginButton, PluginEvent, PluginHost, Request};
 use crate::stream::info::{QualityKind, StreamInfo};
 use crate::stream::{ResolveError, Resolver};
-use crate::ui::MenuRow;
+use crate::ui::{HistoryItem, MenuRow};
 use crate::ui::overlay::{Callbacks, Overlay};
 
 fn main() -> ExitCode {
@@ -145,9 +145,33 @@ fn run(api: MpvApi) -> ExitCode {
                 }
             })
         },
-        preview: Box::new(move |fraction| {
+        preview: {
+            let app = weak.clone();
+            Box::new(move |fraction| {
+                if let Some(app) = app.upgrade() {
+                    app.preview(fraction);
+                }
+            })
+        },
+        history_toggle: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_history();
+                }
+            })
+        },
+        history_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_history(index);
+                }
+            })
+        },
+        history_remove: Box::new(move |index| {
             if let Some(app) = weak.upgrade() {
-                app.preview(fraction);
+                app.remove_history(index);
             }
         }),
     };
@@ -324,6 +348,12 @@ struct App {
     tracks: RefCell<Vec<Track>>,
     /// What each row of the menu does.
     menu: RefCell<Vec<MenuAction>>,
+    /// The watch history entries currently shown in the History overlay.
+    history: RefCell<Vec<HistoryEntry>>,
+    /// Cached Slint images for history entries, keyed by history `path`.
+    history_thumbs: RefCell<HashMap<String, slint::Image>>,
+    /// Loads uncached history thumbnails one per tick after the panel opens so Ctrl+H is instant.
+    history_thumb_timer: slint::Timer,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     preview: RefCell<Preview>,
@@ -390,7 +420,7 @@ impl Playback {
 }
 
 impl App {
-    fn handle(&self, host: HWND, event: HostEvent) {
+    fn handle(self: &Rc<Self>, host: HWND, event: HostEvent) {
         match event {
             HostEvent::MoveFinished => {
                 if let Some(overlay) = self.overlay.get() {
@@ -416,6 +446,12 @@ impl App {
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
             HostEvent::OpenFile(path) => self.send(PlayerCommand::LoadFile(path)),
             HostEvent::Paste => self.paste(host),
+            HostEvent::ToggleHistory => self.toggle_history(),
+            HostEvent::ClosePopups => {
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().close_popups();
+                }
+            }
             HostEvent::StreamOutcome => self.drain_resolved(),
             HostEvent::Thumbnail => self.drain_thumbnails(),
             HostEvent::AdjustVolume(change) => {
@@ -773,6 +809,9 @@ impl App {
                         overlay.hud().hide_toast();
                         overlay.hud().set_site(stream::Site::from_url(&info.page_url));
                     }
+                    if let Some(thumb_url) = info.thumbnail.clone() {
+                        download_history_thumbnail(info.page_url.clone(), thumb_url);
+                    }
                     let height = self
                         .storage
                         .get()
@@ -1095,6 +1134,124 @@ impl App {
         }
     }
 
+    fn toggle_history(self: &Rc<Self>) {
+        let Some(overlay) = self.overlay.get() else {
+            return;
+        };
+        if overlay.hud().is_history_open() {
+            self.history_thumb_timer.stop();
+            overlay.hud().set_history_open(false);
+        } else {
+            self.refresh_history();
+            overlay.hud().set_history_open(true);
+            overlay.hud().wake();
+        }
+    }
+
+    fn refresh_history(self: &Rc<Self>) {
+        self.history_thumb_timer.stop();
+        let entries = self
+            .storage
+            .get()
+            .map(|storage| storage.recent_history(50))
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let thumb_cache = self.history_thumbs.borrow();
+        let mut pending: Vec<(usize, String)> = Vec::new();
+        let items: Vec<HistoryItem> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let thumb = thumb_cache.get(&entry.path).cloned();
+                if thumb.is_none()
+                    && storage::history_thumb_path(&entry.path).is_some_and(|p| p.is_file())
+                {
+                    pending.push((idx, entry.path.clone()));
+                }
+                format_history_item(entry, now, thumb)
+            })
+            .collect();
+        drop(thumb_cache);
+        self.history.replace(entries);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_history(items);
+        }
+        if !pending.is_empty() {
+            let weak = Rc::downgrade(self);
+            let queue = RefCell::new(pending);
+            self.history_thumb_timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(16),
+                move || {
+                    let Some(app) = weak.upgrade() else {
+                        return;
+                    };
+                    let next = {
+                        let mut q = queue.borrow_mut();
+                        if q.is_empty() { None } else { Some(q.remove(0)) }
+                    };
+                    let Some((idx, path)) = next else {
+                        app.history_thumb_timer.stop();
+                        return;
+                    };
+                    if let Some(file) = storage::history_thumb_path(&path)
+                        && file.is_file()
+                    {
+                        match slint::Image::load_from_path(&file) {
+                            Ok(image) => {
+                                app.history_thumbs.borrow_mut().insert(path, image.clone());
+                                if let (Some(entry), Some(overlay)) =
+                                    (app.history.borrow().get(idx), app.overlay.get())
+                                {
+                                    overlay.hud().update_history_item(
+                                        idx,
+                                        format_history_item(entry, now, Some(image)),
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                let _ = std::fs::remove_file(&file);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    fn pick_history(&self, index: usize) {
+        let path = self
+            .history
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone());
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_history_open(false);
+        }
+        if let Some(path) = path {
+            self.open(path);
+        }
+    }
+
+    fn remove_history(self: &Rc<Self>, index: usize) {
+        let path = self
+            .history
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone());
+        if let (Some(path), Some(storage)) = (path, self.storage.get()) {
+            storage.remove_history(&path);
+            self.history_thumbs.borrow_mut().remove(&path);
+            if let Some(thumb) = storage::history_thumb_path(&path) {
+                let _ = std::fs::remove_file(thumb);
+            }
+            self.refresh_history();
+        }
+    }
+
     fn update_awake(&self, playback: Playback) {
         self.playback.set(playback);
         let awake = playback.awake();
@@ -1102,5 +1259,123 @@ impl App {
             info!("staying awake for playback: {awake:?}");
             win32::keep_awake(awake);
         }
+    }
+}
+
+fn format_history_item(
+    entry: &HistoryEntry,
+    now_unix: i64,
+    thumbnail: Option<slint::Image>,
+) -> HistoryItem {
+    let site = stream::Site::from_url(&entry.path);
+    let title = entry
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if site == stream::Site::None {
+                Path::new(&entry.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&entry.path)
+                    .to_owned()
+            } else {
+                entry.path.clone()
+            }
+        });
+    let source = if site == stream::Site::None {
+        "Local".to_owned()
+    } else {
+        site.name(&entry.path)
+    };
+    let ago = format_relative_time(now_unix.saturating_sub(entry.last_played));
+    let subtitle = format!("{source} · {ago}");
+    let (time_text, progress) = match (entry.position, entry.duration.filter(|d| *d > 0.0)) {
+        (Some(pos), Some(dur)) => (
+            format!(
+                "{} / {}",
+                ui::hud::format_time(pos as f32),
+                ui::hud::format_time(dur as f32)
+            ),
+            (pos / dur).clamp(0.0, 1.0) as f32,
+        ),
+        (Some(pos), None) => (ui::hud::format_time(pos as f32), 0.0),
+        (None, Some(dur)) => (ui::hud::format_time(dur as f32), 0.0),
+        (None, None) => (String::new(), 0.0),
+    };
+    let has_thumbnail = thumbnail.is_some();
+    HistoryItem {
+        title: title.into(),
+        subtitle: subtitle.into(),
+        time_text: time_text.into(),
+        progress,
+        site_id: site.id(),
+        thumbnail: thumbnail.unwrap_or_default(),
+        has_thumbnail,
+    }
+}
+
+/// Downloads a stream's cover thumbnail in the background via Windows' built-in `curl.exe`.
+fn download_history_thumbnail(page_url: String, thumb_url: String) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(dest) = storage::history_thumb_path(&page_url) else {
+        return;
+    };
+    if dest.exists() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("history-thumb".into())
+        .spawn(move || {
+            if let Some(dir) = dest.parent()
+                && std::fs::create_dir_all(dir).is_err()
+            {
+                return;
+            }
+            let tmp = dest.with_extension("tmp");
+            let status = std::process::Command::new("curl.exe")
+                .args(["-fsSL", "--max-time", "8", "-o"])
+                .arg(&tmp)
+                .arg(&thumb_url)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            match status {
+                Ok(s) if s.success() && is_jpeg_file(&tmp) => {
+                    if std::fs::rename(&tmp, &dest).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        });
+}
+
+fn is_jpeg_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == [0xFF, 0xD8]
+}
+
+fn format_relative_time(elapsed_secs: i64) -> String {
+    let secs = elapsed_secs.max(0);
+    if secs < 60 {
+        "Just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 172_800 {
+        "Yesterday".into()
+    } else {
+        format!("{}d ago", secs / 86_400)
     }
 }

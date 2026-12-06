@@ -1,6 +1,6 @@
 //! The controls over the video: what they show, and when they hide.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use slint::{
 };
 use tracing::{debug, warn};
 
-use super::generated::{MenuRow, OverlayWindow};
+use super::generated::{HistoryItem, MenuRow, OverlayWindow};
 use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
 use crate::stream::Site;
@@ -52,6 +52,7 @@ pub struct Hud {
     duration: Cell<Option<f64>>,
     paused: Cell<bool>,
     speed: Cell<f64>,
+    history_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
 }
 
 impl Hud {
@@ -69,6 +70,7 @@ impl Hud {
             duration: Cell::new(None),
             paused: Cell::new(false),
             speed: Cell::new(1.0),
+            history_model: RefCell::new(None),
         });
 
         let weak = Rc::downgrade(&hud);
@@ -353,6 +355,42 @@ impl Hud {
         }
     }
 
+    pub fn is_history_open(&self) -> bool {
+        self.component
+            .upgrade()
+            .is_some_and(|component| component.get_history_open())
+    }
+
+    pub fn set_history(&self, items: Vec<HistoryItem>) {
+        if let Some(component) = self.component.upgrade() {
+            let model = Rc::new(VecModel::from(items));
+            self.history_model.replace(Some(Rc::clone(&model)));
+            component.set_history_items(ModelRc::from(model));
+        }
+    }
+
+    pub fn update_history_item(&self, index: usize, item: HistoryItem) {
+        if let Some(model) = self.history_model.borrow().as_ref() {
+            slint::Model::set_row_data(model.as_ref(), index, item);
+        }
+    }
+
+    pub fn set_history_open(&self, open: bool) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+            }
+            component.set_history_open(open);
+        }
+    }
+
+    pub fn close_popups(&self) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_history_open(false);
+            component.set_menu_open(false);
+        }
+    }
+
     /// The seekbar's preview, or none while it is being made.
     pub fn set_preview(&self, image: Option<Image>) {
         if let Some(component) = self.component.upgrade() {
@@ -428,8 +466,8 @@ impl Hud {
         let Some(component) = self.component.upgrade() else {
             return;
         };
-        // Not in the middle of dragging the seekbar or the window, nor while the menu is open.
-        if component.get_pressed() || component.get_menu_open() {
+        // Not in the middle of dragging the seekbar or the window, nor while a popup is open.
+        if component.get_pressed() || component.get_menu_open() || component.get_history_open() {
             return;
         }
         self.idle.stop();
@@ -516,7 +554,7 @@ fn format_cache(seconds: f64) -> String {
     }
 }
 
-fn format_time(seconds: f32) -> String {
+pub fn format_time(seconds: f32) -> String {
     let seconds = seconds.max(0.0) as u32;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {

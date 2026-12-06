@@ -101,6 +101,10 @@ pub enum HostEvent {
     Thumbnail,
     /// Ctrl+V.
     Paste,
+    /// Ctrl+H.
+    ToggleHistory,
+    /// Esc (to close popups like watch history).
+    ClosePopups,
     /// A key that a plugin has bound.
     PluginKey {
         key: KeyChord,
@@ -988,6 +992,12 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         }
         return true;
     }
+    if chord == KeyChord::HISTORY {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::ToggleHistory);
+        }
+        return true;
+    }
     if chord.has_modifiers() {
         let bound = state.plugin_keys.borrow().contains(&chord);
         if bound {
@@ -1020,6 +1030,7 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
             return true;
         }
         VK_ESCAPE => {
+            (state.handler)(hwnd, HostEvent::ClosePopups);
             if state.fullscreen.get().is_some() {
                 leave_fullscreen(hwnd, state);
             } else {

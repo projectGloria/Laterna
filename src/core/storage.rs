@@ -19,16 +19,28 @@ const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
 const FINISHED_MARGIN_MAX_SECONDS: f64 = 120.0;
 /// The schema version this build writes, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Where playback of a file stands.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     pub path: String,
+    pub title: Option<String>,
     pub position: f64,
     pub duration: Option<f64>,
     /// Playback reached the end.
     pub ended: bool,
+}
+
+/// One row of the watch history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub path: String,
+    pub title: Option<String>,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    /// Unix timestamp in seconds.
+    pub last_played: i64,
 }
 
 enum Command {
@@ -36,6 +48,13 @@ enum Command {
     ResumePoint {
         path: String,
         reply: Sender<Option<f64>>,
+    },
+    RecentHistory {
+        limit: usize,
+        reply: Sender<Option<Vec<HistoryEntry>>>,
+    },
+    RemoveHistory {
+        path: String,
     },
     Preference {
         key: &'static str,
@@ -89,6 +108,19 @@ impl Storage {
             path: path.to_owned(),
             reply,
         })
+    }
+
+    /// Most recently played items, newest first.
+    pub fn recent_history(&self, limit: usize) -> Vec<HistoryEntry> {
+        self.ask(|reply| Command::RecentHistory { limit, reply })
+            .unwrap_or_default()
+    }
+
+    /// Deletes one item from the watch history.
+    pub fn remove_history(&self, path: &str) {
+        self.send(Command::RemoveHistory {
+            path: path.to_owned(),
+        });
     }
 
     pub fn preference(&self, key: &'static str) -> Option<String> {
@@ -207,6 +239,23 @@ fn database_path() -> Option<PathBuf> {
     Some(PathBuf::from(local).join("Laterna").join("laterna.db"))
 }
 
+/// Disk path for a history item's cached thumbnail (`%LOCALAPPDATA%\Laterna\thumbs\<hash>.jpg`).
+pub fn history_thumb_path(key: &str) -> Option<PathBuf> {
+    let dir = database_path()?.parent()?.join("thumbs");
+    let hash = fnv1a_nocase(key);
+    Some(dir.join(format!("{hash:016x}.jpg")))
+}
+
+/// Stable 64-bit FNV-1a hash (ASCII case-insensitive to match SQLite `COLLATE NOCASE`).
+fn fnv1a_nocase(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     if let Some(folder) = path.parent()
         && let Err(err) = std::fs::create_dir_all(folder)
@@ -269,6 +318,17 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         )?;
         info!("added plugin storage to the database");
     }
+    if version < 3 {
+        let has_title = db
+            .prepare("PRAGMA table_info(history)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.as_deref() == Ok("title"));
+        if !has_title {
+            db.execute("ALTER TABLE history ADD COLUMN title TEXT", [])?;
+        }
+        db.pragma_update(None, "user_version", 3)?;
+        info!("added title column to history");
+    }
     Ok(())
 }
 
@@ -276,16 +336,22 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
     match command {
         Command::Progress(progress) => {
             let resume = resume_point(&progress);
+            let title = progress
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
             debug!(path = progress.path, ?resume, "saving progress");
             db.prepare_cached(
-                "INSERT INTO history (path, position, duration, last_played)
-                 VALUES (?1, ?2, ?3, unixepoch())
+                "INSERT INTO history (path, title, position, duration, last_played)
+                 VALUES (?1, ?2, ?3, ?4, unixepoch())
                  ON CONFLICT (path) DO UPDATE SET
+                     title = coalesce(excluded.title, title),
                      position = excluded.position,
                      duration = coalesce(excluded.duration, duration),
                      last_played = excluded.last_played",
             )?
-            .execute(params![progress.path, resume, progress.duration])?;
+            .execute(params![progress.path, title, resume, progress.duration])?;
         }
         Command::ResumePoint { path, reply } => {
             let position = db
@@ -294,6 +360,30 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                 .optional()?
                 .flatten();
             let _ = reply.send(position);
+        }
+        Command::RecentHistory { limit, reply } => {
+            let entries = db
+                .prepare_cached(
+                    "SELECT path, title, position, duration, last_played
+                     FROM history
+                     ORDER BY last_played DESC
+                     LIMIT ?1",
+                )?
+                .query_map([limit as i64], |row| {
+                    Ok(HistoryEntry {
+                        path: row.get(0)?,
+                        title: row.get(1)?,
+                        position: row.get(2)?,
+                        duration: row.get(3)?,
+                        last_played: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let _ = reply.send(Some(entries));
+        }
+        Command::RemoveHistory { path } => {
+            db.prepare_cached("DELETE FROM history WHERE path = ?1")?
+                .execute([&path])?;
         }
         Command::Preference { key, reply } => {
             let value = db
@@ -385,6 +475,7 @@ mod tests {
     fn progress(position: f64, duration: Option<f64>, ended: bool) -> Progress {
         Progress {
             path: String::from("C:\\a.mkv"),
+            title: Some(String::from("Example")),
             position,
             duration,
             ended,

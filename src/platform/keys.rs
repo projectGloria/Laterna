@@ -58,6 +58,14 @@ impl KeyChord {
         key: b'V' as u16,
     };
 
+    /// Toggles the watch history overlay.
+    pub const HISTORY: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'H' as u16,
+    };
+
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut chord = Self {
@@ -108,6 +116,7 @@ impl KeyChord {
         let alt_only = self.alt && !self.ctrl && !self.shift;
         (!self.has_modifiers() && BUILT_IN.contains(&self.key))
             || *self == Self::PASTE
+            || *self == Self::HISTORY
             // Alt+F4 closes the window, Alt+Space opens its menu.
             || (alt_only && (self.key == VK_F1 + 3 || self.key == 0x20))
     }

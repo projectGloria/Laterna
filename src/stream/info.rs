@@ -18,6 +18,8 @@ pub struct StreamInfo {
     pub audio: Option<String>,
     pub subtitles: Vec<Subtitle>,
     pub storyboard: Option<Storyboard>,
+    /// Cover/thumbnail image URL reported by yt-dlp, for Watch History.
+    pub thumbnail: Option<String>,
     pub user_agent: Option<String>,
     pub referer: Option<String>,
 }
@@ -97,6 +99,7 @@ impl StreamInfo {
             audio,
             subtitles: subtitles(video),
             storyboard: storyboard(&formats),
+            thumbnail: thumbnail_url(video),
             user_agent: header("User-Agent"),
             referer: header("Referer"),
         })
@@ -306,6 +309,39 @@ fn storyboard(formats: &[&Map<String, Value>]) -> Option<Storyboard> {
             })
         })
         .max_by_key(|board| board.tile_width * board.tile_height)
+}
+
+fn thumbnail_url(video: &Map<String, Value>) -> Option<String> {
+    let is_jpeg_or_png = |url: &str| {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let lower = path.to_ascii_lowercase();
+        lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png")
+    };
+    // Prefer a compact JPEG/PNG (<= 480px wide, e.g. YouTube mqdefault/hqdefault) so thumbnails
+    // decode instantaneously in Watch History.
+    if let Some(thumbs) = video.get("thumbnails").and_then(Value::as_array) {
+        let candidates: Vec<(&str, Option<u64>)> = thumbs
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|item| {
+                let url = text(item, "url")?;
+                is_jpeg_or_png(url).then(|| (url, item.get("width").and_then(Value::as_u64)))
+            })
+            .collect();
+        if let Some((url, _)) = candidates
+            .iter()
+            .filter(|(_, w)| w.is_some_and(|w| w <= 480))
+            .max_by_key(|(_, w)| w.unwrap_or(0))
+        {
+            return Some((*url).to_owned());
+        }
+        if let Some((url, _)) = candidates.first() {
+            return Some((*url).to_owned());
+        }
+    }
+    text(video, "thumbnail")
+        .filter(|u| is_jpeg_or_png(u))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

@@ -32,6 +32,12 @@ pub struct Callbacks {
     pub menu_pick: Box<dyn Fn(usize)>,
     /// Gets the fraction of the seekbar the pointer is over.
     pub preview: Box<dyn Fn(f64)>,
+    /// Toggles the watch history overlay.
+    pub history_toggle: Box<dyn Fn()>,
+    /// Opens the history entry at this index.
+    pub history_pick: Box<dyn Fn(usize)>,
+    /// Removes the history entry at this index.
+    pub history_remove: Box<dyn Fn(usize)>,
 }
 
 pub struct Overlay {
@@ -48,6 +54,9 @@ impl Overlay {
             plugin_click,
             menu_pick,
             preview,
+            history_toggle,
+            history_pick,
+            history_remove,
         } = callbacks;
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
@@ -103,6 +112,17 @@ impl Overlay {
             }
         });
         component.on_seek_hovered(move |fraction| preview(f64::from(fraction)));
+        component.on_toggle_history(move || history_toggle());
+        component.on_history_picked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_pick(index);
+            }
+        });
+        component.on_history_removed(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_remove(index);
+            }
+        });
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;

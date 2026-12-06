@@ -421,6 +421,7 @@ struct Mpv<'a> {
     released: Receiver<Infallible>,
     file_loaded: Cell<bool>,
     output_checked: Cell<bool>,
+    thumb_captured: Cell<bool>,
     /// From a seek command until playback restarts. Positions in between are outdated.
     seeking: Cell<bool>,
     time_pos_sent: Cell<Option<Instant>>,
@@ -437,6 +438,7 @@ struct Mpv<'a> {
 
 struct Current {
     path: String,
+    title: Option<String>,
     /// The last known position. `None` until playback has started.
     position: Option<f64>,
     duration: Option<f64>,
@@ -478,6 +480,7 @@ impl<'a> Mpv<'a> {
             released,
             file_loaded: Cell::new(false),
             output_checked: Cell::new(false),
+            thumb_captured: Cell::new(false),
             seeking: Cell::new(false),
             time_pos_sent: Cell::new(None),
             cache_sent: Cell::new(None),
@@ -991,6 +994,7 @@ impl<'a> Mpv<'a> {
             current.saved = Instant::now();
             Progress {
                 path: current.path.clone(),
+                title: current.title.clone(),
                 position,
                 duration: current.duration,
                 ended: false,
@@ -1100,13 +1104,23 @@ impl<'a> Mpv<'a> {
                 });
                 match path {
                     Some(path) => {
+                        let title = self.get_string(c"media-title");
                         self.events.send(PlayerEvent::Path(path.clone()));
                         self.current.replace(Some(Current {
-                            path,
+                            path: path.clone(),
+                            title: title.clone(),
                             position: None,
                             duration: None,
                             saved: Instant::now(),
                         }));
+                        // Record immediately so newly opened videos appear in Watch History right away.
+                        self.storage.save_progress(Progress {
+                            path,
+                            title,
+                            position: 0.0,
+                            duration: self.get_double(c"duration"),
+                            ended: false,
+                        });
                     }
                     None => error!("could not read the path of the loaded file"),
                 }
@@ -1119,6 +1133,7 @@ impl<'a> Mpv<'a> {
                     self.events.send(PlayerEvent::Resumed(position));
                 }
                 self.output_checked.set(false);
+                self.thumb_captured.set(false);
                 info!("file loaded");
             }
             Event::EndFile { reason, error } => {
@@ -1151,17 +1166,24 @@ impl<'a> Mpv<'a> {
                 self.seeking.set(false);
                 self.refresh_time_pos();
                 self.check_video_output();
+                self.capture_history_thumbnail();
             }
             Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
             Event::Property(PlayerEvent::CacheDuration(duration)) => {
                 self.on_cache_duration(duration);
             }
             Event::Property(event) => {
-                let paused = match event {
-                    PlayerEvent::Paused(paused) => Some(paused == Some(true)),
+                let paused = match &event {
+                    PlayerEvent::Paused(paused) => Some(*paused == Some(true)),
                     PlayerEvent::Duration(duration) => {
                         if let Some(current) = self.current.borrow_mut().as_mut() {
-                            current.duration = duration;
+                            current.duration = *duration;
+                        }
+                        None
+                    }
+                    PlayerEvent::Title(title) => {
+                        if let Some(current) = self.current.borrow_mut().as_mut() {
+                            current.title = title.clone();
                         }
                         None
                     }
@@ -1252,6 +1274,40 @@ impl<'a> Mpv<'a> {
         });
         if has_video {
             error!("the file has video, but there is no video output");
+        }
+    }
+
+    /// Saves a JPEG thumbnail for the current video into `%LOCALAPPDATA%\Laterna\thumbs\` once per
+    /// file, if not already cached (e.g. downloaded from yt-dlp for web streams).
+    fn capture_history_thumbnail(&self) {
+        if self.thumb_captured.get() || self.get_string(c"current-vo").is_none() {
+            return;
+        }
+        let path = self
+            .current
+            .borrow()
+            .as_ref()
+            .map(|current| current.path.clone());
+        let Some(path) = path else {
+            return;
+        };
+        let Some(dest) = super::storage::history_thumb_path(&path) else {
+            self.thumb_captured.set(true);
+            return;
+        };
+        self.thumb_captured.set(true);
+        if dest.exists() {
+            return;
+        }
+        if let Some(dir) = dest.parent()
+            && let Err(err) = std::fs::create_dir_all(dir)
+        {
+            warn!(%err, "could not create thumbs directory");
+            return;
+        }
+        if let Some(dest_str) = dest.to_str() {
+            debug!("capturing history thumbnail -> {dest_str}");
+            let _ = self.command(&["screenshot-to-file", dest_str, "video"]);
         }
     }
 }
