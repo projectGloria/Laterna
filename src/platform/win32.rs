@@ -36,7 +36,7 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -1147,7 +1147,11 @@ fn pick_file(hwnd: HWND, state: &HostState) -> Option<String> {
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
         lpstrTitle: w!("Open"),
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR,
         ..Default::default()
     };
     // SAFETY: `dialog` and the buffer it points to live through the call, which runs a modal
@@ -1236,7 +1240,15 @@ pub fn clipboard(host: HWND) -> Option<Clipboard> {
     // SAFETY: the clipboard is opened for `host`, which is ours, and closed before returning.
     // Handles from GetClipboardData belong to the clipboard and are only read while it is open.
     unsafe {
-        if let Err(err) = OpenClipboard(Some(host)) {
+        let mut opened = OpenClipboard(Some(host));
+        for _ in 0..2 {
+            if opened.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            opened = OpenClipboard(Some(host));
+        }
+        if let Err(err) = opened {
             warn!(%err, "could not open the clipboard");
             return None;
         }

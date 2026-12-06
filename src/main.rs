@@ -14,7 +14,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libloading::os::windows::Library;
 use tracing::level_filters::LevelFilter;
@@ -151,6 +151,11 @@ fn run(api: MpvApi) -> ExitCode {
     let layout = load_layout(&storage);
     let app = Rc::new(App::default());
     app.storage.get_or_init(|| storage.clone());
+    app.stream_height.set(
+        storage
+            .preference(STREAM_HEIGHT_KEY)
+            .and_then(|text| text.parse().ok()),
+    );
     let handler = {
         let app = Rc::clone(&app);
         Box::new(move |host, event| app.handle(host, event))
@@ -325,6 +330,8 @@ const WINDOW_KEY: &str = "window";
 const PIP_KEY: &str = "pip";
 /// The height of the stream quality picked last.
 const STREAM_HEIGHT_KEY: &str = "stream_height";
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const STREAM_CACHE_LIMIT: usize = 16;
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -388,8 +395,12 @@ struct App {
     thumbs: RefCell<Option<Thumbnailer>>,
     /// The stream that is playing or being loaded.
     stream: RefCell<Option<Stream>>,
+    /// Recently resolved streams, keyed by requested URL and canonical page URL.
+    stream_cache: RefCell<HashMap<String, CachedStream>>,
+    /// Preferred stream height, cached in memory to avoid a storage round-trip per switch.
+    stream_height: Cell<Option<u32>>,
     /// The link currently being opened, for transitioning Opening → Opened / Failed.
-    pending_link: RefCell<Option<(stream::Site, String)>>,
+    pending_link: RefCell<Option<PendingLink>>,
     tracks: RefCell<Vec<Track>>,
     /// What each row of the menu does.
     menu: RefCell<Vec<MenuAction>>,
@@ -402,6 +413,24 @@ struct App {
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     preview: RefCell<Preview>,
+}
+
+struct CachedStream {
+    info: StreamInfo,
+    cached_at: Instant,
+}
+
+enum PendingLink {
+    Resolving { site: stream::Site, url: String },
+    LoadingStream { site: stream::Site, url: String },
+}
+
+impl PendingLink {
+    fn into_parts(self) -> (stream::Site, String) {
+        match self {
+            Self::Resolving { site, url } | Self::LoadingStream { site, url } => (site, url),
+        }
+    }
 }
 
 struct Stream {
@@ -489,7 +518,7 @@ impl App {
             }
             HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
-            HostEvent::OpenFile(path) => self.send(PlayerCommand::LoadFile(path)),
+            HostEvent::OpenFile(path) => self.open_file(path),
             HostEvent::Paste => self.paste(host),
             HostEvent::ToggleHistory => self.toggle_history(),
             HostEvent::ClosePopups => {
@@ -647,11 +676,18 @@ impl App {
                     self.playback.set(playback);
                     if let Some(overlay) = self.overlay.get() {
                         if loaded {
-                            if let Some((site, url)) = self.pending_link.take() {
-                                overlay
-                                    .hud()
-                                    .show_loading_opened(site, &site.opened_label(&url));
-                            } else {
+                            let is_loading_stream = matches!(
+                                *self.pending_link.borrow(),
+                                Some(PendingLink::LoadingStream { .. })
+                            );
+                            if is_loading_stream {
+                                if let Some(pending) = self.pending_link.take() {
+                                    let (site, url) = pending.into_parts();
+                                    overlay
+                                        .hud()
+                                        .show_loading_opened(site, &site.opened_label(&url));
+                                }
+                            } else if self.pending_link.borrow().is_none() {
                                 overlay.hud().hide_loading();
                             }
                         } else {
@@ -773,6 +809,35 @@ impl App {
                         overlay.hud().set_has_playlist(has);
                     }
                 }
+                PlayerEvent::LoadFailed(reason) => {
+                    let is_loading_stream = matches!(
+                        *self.pending_link.borrow(),
+                        Some(PendingLink::LoadingStream { .. })
+                    );
+                    if is_loading_stream && let Some(pending) = self.pending_link.take() {
+                        let (site, url) = pending.into_parts();
+                        let page_url = self
+                            .stream
+                            .borrow()
+                            .as_ref()
+                            .map(|s| s.info.page_url.clone());
+                        {
+                            let mut cache = self.stream_cache.borrow_mut();
+                            cache.remove(&url);
+                            if let Some(page_url) = page_url {
+                                cache.remove(&page_url);
+                            }
+                        }
+                        if let Some(overlay) = self.overlay.get() {
+                            overlay
+                                .hud()
+                                .show_loading_failed(site, &site.failed_label(&url));
+                        }
+                        self.toast(&format!("Could not open stream: {reason}"), ERROR_TOAST);
+                    } else {
+                        self.toast(&format!("Could not open video: {reason}"), ERROR_TOAST);
+                    }
+                }
             }
         }
         if !self.closing.get() {
@@ -799,26 +864,57 @@ impl App {
         }
         let path = Path::new(target);
         if path.is_absolute() && path.exists() {
-            self.send(PlayerCommand::LoadFile(target.to_owned()));
+            self.open_file(target.to_owned());
         } else {
             warn!("not a file nor a link: {target}");
             self.toast("Not a file or a link", ERROR_TOAST);
         }
     }
 
+    fn open_file(&self, path: String) {
+        if let Some(resolver) = self.resolver.borrow().as_ref() {
+            resolver.cancel();
+        }
+        self.pending_link.take();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().hide_loading();
+        }
+        self.send(PlayerCommand::LoadFile(path));
+    }
+
     fn open_link(&self, url: String) {
         let site = stream::Site::from_url(&url);
+        let cached = {
+            let mut cache = self.stream_cache.borrow_mut();
+            cache.retain(|_, entry| entry.cached_at.elapsed() < STREAM_CACHE_TTL);
+            cache.get(&url).map(|entry| entry.info.clone())
+        };
+        if let Some(info) = cached {
+            debug!(url, "using cached stream info");
+            if let Some(resolver) = self.resolver.borrow().as_ref() {
+                resolver.cancel();
+            }
+            if let Some(overlay) = self.overlay.get() {
+                overlay.hud().show_loading(site, &site.opening_label(&url));
+            }
+            self.apply_resolved_stream(url, info);
+            return;
+        }
         let request = self
             .resolver
             .borrow()
             .as_ref()
             .and_then(|resolver| resolver.resolve(url.clone()));
         if request.is_some() {
-            self.pending_link.replace(Some((site, url.clone())));
+            self.pending_link.replace(Some(PendingLink::Resolving {
+                site,
+                url: url.clone(),
+            }));
             if let Some(overlay) = self.overlay.get() {
                 overlay.hud().show_loading(site, &site.opening_label(&url));
             }
         } else {
+            self.pending_link.take();
             // Without the net thread, mpv may still manage a direct link.
             self.send(PlayerCommand::LoadFile(url));
         }
@@ -850,27 +946,14 @@ impl App {
             }
             match resolved.result {
                 Ok(info) => {
-                    if let Some(overlay) = self.overlay.get() {
-                        overlay.hud().hide_toast();
-                        overlay.hud().set_site(stream::Site::from_url(&info.page_url));
-                    }
-                    if let Some(thumb_url) = info.thumbnail.clone() {
-                        download_history_thumbnail(info.page_url.clone(), thumb_url);
-                    }
-                    let height = self
-                        .storage
-                        .get()
-                        .and_then(|storage| storage.preference(STREAM_HEIGHT_KEY))
-                        .and_then(|text| text.parse().ok());
-                    let quality = info.pick_quality(height);
-                    self.stream.replace(Some(Stream { info, quality }));
-                    self.load_stream(None);
+                    self.cache_stream(&resolved.url, &info);
+                    self.apply_resolved_stream(resolved.url, info);
                 }
                 Err(ResolveError::Missing) => {
                     let site = self
                         .pending_link
                         .take()
-                        .map(|(site, _)| site)
+                        .map(|pending| pending.into_parts().0)
                         .unwrap_or_else(|| stream::Site::from_url(&resolved.url));
                     if let Some(overlay) = self.overlay.get() {
                         overlay
@@ -884,7 +967,7 @@ impl App {
                     let site = self
                         .pending_link
                         .take()
-                        .map(|(site, _)| site)
+                        .map(|pending| pending.into_parts().0)
                         .unwrap_or_else(|| stream::Site::from_url(&resolved.url));
                     if let Some(overlay) = self.overlay.get() {
                         overlay
@@ -894,6 +977,56 @@ impl App {
                 }
             }
         }
+    }
+
+    fn cache_stream(&self, requested_url: &str, info: &StreamInfo) {
+        let mut cache = self.stream_cache.borrow_mut();
+        cache.retain(|_, entry| entry.cached_at.elapsed() < STREAM_CACHE_TTL);
+        let now = Instant::now();
+        cache.insert(
+            requested_url.to_owned(),
+            CachedStream {
+                info: info.clone(),
+                cached_at: now,
+            },
+        );
+        if info.page_url != requested_url {
+            cache.insert(
+                info.page_url.clone(),
+                CachedStream {
+                    info: info.clone(),
+                    cached_at: now,
+                },
+            );
+        }
+        while cache.len() > STREAM_CACHE_LIMIT {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.cached_at)
+                .map(|(key, _)| key.clone())
+            {
+                cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn apply_resolved_stream(&self, requested_url: String, info: StreamInfo) {
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().hide_toast();
+            overlay.hud().set_site(stream::Site::from_url(&info.page_url));
+        }
+        if let Some(thumb_url) = info.thumbnail.clone() {
+            download_history_thumbnail(info.page_url.clone(), thumb_url);
+        }
+        let quality = info.pick_quality(self.stream_height.get());
+        self.pending_link.replace(Some(PendingLink::LoadingStream {
+            site: stream::Site::from_url(&requested_url),
+            url: requested_url,
+        }));
+        self.stream.replace(Some(Stream { info, quality }));
+        self.load_stream(None);
     }
 
     /// Loads the stream in its current quality.
@@ -1155,8 +1288,11 @@ impl App {
                     stream.quality = quality;
                     stream.info.qualities.get(quality).and_then(|q| q.height)
                 };
-                if let (Some(height), Some(storage)) = (height, self.storage.get()) {
-                    storage.set_preference(STREAM_HEIGHT_KEY, height.to_string());
+                if let Some(height) = height {
+                    self.stream_height.set(Some(height));
+                    if let Some(storage) = self.storage.get() {
+                        storage.set_preference(STREAM_HEIGHT_KEY, height.to_string());
+                    }
                 }
                 // Where it is now, unless nothing has played yet.
                 self.load_stream(self.position.get());

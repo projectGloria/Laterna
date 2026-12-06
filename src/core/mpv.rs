@@ -161,6 +161,8 @@ pub enum PlayerEvent {
     CacheDuration(Option<f64>),
     /// Whether the playlist has more than one item (enables prev/next buttons).
     HasPlaylist(bool),
+    /// Opening or playing a file/stream failed.
+    LoadFailed(String),
     /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
     Exiting,
 }
@@ -434,6 +436,8 @@ struct Mpv<'a> {
     resuming: Cell<Option<f64>>,
     /// The stream being loaded or played, as the URL mpv plays and the page it came from.
     stream: RefCell<Option<(String, String)>>,
+    /// Local file path whose folder playlist should be populated once playback starts.
+    pending_playlist: RefCell<Option<String>>,
 }
 
 struct Current {
@@ -489,6 +493,7 @@ impl<'a> Mpv<'a> {
             current: RefCell::new(None),
             resuming: Cell::new(None),
             stream: RefCell::new(None),
+            pending_playlist: RefCell::new(None),
         };
         Ok((mpv, wake))
     }
@@ -552,6 +557,7 @@ impl<'a> Mpv<'a> {
             (c"volume-max", c"100"),
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
+            (c"network-timeout", c"20"),
             (c"sub-font", c"Montserrat"),
             (c"sub-bold", c"yes"),
             (c"osd-font", c"Montserrat"),
@@ -725,10 +731,14 @@ impl<'a> Mpv<'a> {
                 let options = start_option(resume);
                 self.stream.replace(None);
                 info!("loading {path}{}", resume_text(resume));
-                self.load(&path, &options, resume);
-                self.populate_folder_playlist(&path);
+                if self.load(&path, &options, resume) {
+                    self.pending_playlist.replace(Some(path));
+                } else {
+                    self.pending_playlist.replace(None);
+                }
             }
             PlayerCommand::LoadStream(stream) => {
+                self.pending_playlist.replace(None);
                 self.save_progress();
                 let resume = match stream.start {
                     _ if stream.live => None,
@@ -852,11 +862,19 @@ impl<'a> Mpv<'a> {
 
     /// Adds sibling media files in the same folder to mpv's playlist in natural order.
     fn populate_folder_playlist(&self, path: &str) {
+        const MAX_PLAYLIST_FILES: usize = 200;
+
         let current = std::path::Path::new(path);
+        if !current.is_absolute() {
+            self.events.send(PlayerEvent::HasPlaylist(false));
+            return;
+        }
         let Some(dir) = current.parent() else {
+            self.events.send(PlayerEvent::HasPlaylist(false));
             return;
         };
         let Ok(entries) = std::fs::read_dir(dir) else {
+            self.events.send(PlayerEvent::HasPlaylist(false));
             return;
         };
         let mut files: Vec<std::path::PathBuf> = entries
@@ -878,39 +896,50 @@ impl<'a> Mpv<'a> {
             .iter()
             .position(|p| p.file_name().map(|n| n.to_ascii_lowercase()) == current_name)
         else {
+            self.events.send(PlayerEvent::HasPlaylist(false));
             return;
         };
+        let (window, local_index) = playlist_window(files.len(), index, MAX_PLAYLIST_FILES);
+        let files = &files[window];
+        let mut count: usize = 1;
         // Append files after the current item.
-        for file in &files[index + 1..] {
-            if let Some(s) = file.to_str() {
-                let _ = self.command(&["loadfile", s, "append"]);
+        for file in &files[local_index + 1..] {
+            if let Some(s) = file.to_str()
+                && self.command(&["loadfile", s, "append"]).is_ok()
+            {
+                count += 1;
             }
         }
         // Prepend files before the current item, preserving their natural order.
-        for (insert_at, file) in files[..index].iter().enumerate() {
-            if let Some(s) = file.to_str() {
-                let count_before = self.get_int(c"playlist-count").unwrap_or(0);
-                if self.command(&["loadfile", s, "append"]).is_ok() {
-                    let from = count_before.to_string();
-                    let to = insert_at.to_string();
-                    let _ = self.command(&["playlist-move", &from, &to]);
-                }
+        let mut inserted = 0usize;
+        for file in &files[..local_index] {
+            if let Some(s) = file.to_str()
+                && self.command(&["loadfile", s, "append"]).is_ok()
+            {
+                let from = count.to_string();
+                let to = inserted.to_string();
+                let _ = self.command(&["playlist-move", &from, &to]);
+                count += 1;
+                inserted += 1;
             }
         }
-        let count = self.get_int(c"playlist-count").unwrap_or(0);
         self.events.send(PlayerEvent::HasPlaylist(count > 1));
     }
 
     /// Replaces the file. `resume` is reported once it has loaded.
-    fn load(&self, url: &str, options: &str, resume: Option<f64>) {
+    fn load(&self, url: &str, options: &str, resume: Option<f64>) -> bool {
         // The index is only used by other flags; the options apply to this file only.
-        if self
-            .command(&["loadfile", url, "replace", "-1", options])
-            .is_ok()
-        {
-            self.resuming.set(resume);
-            // `keep-open` leaves the player paused at the end of the previous file.
-            self.set_paused(false);
+        match self.command(&["loadfile", url, "replace", "-1", options]) {
+            Ok(()) => {
+                self.resuming.set(resume);
+                // `keep-open` leaves the player paused at the end of the previous file.
+                self.set_paused(false);
+                true
+            }
+            Err(err) => {
+                self.events.send(PlayerEvent::LoadFailed(err));
+                false
+            }
         }
     }
 
@@ -1149,7 +1178,10 @@ impl<'a> Mpv<'a> {
                 self.events.send(PlayerEvent::VideoResolution(None));
                 self.events.send(PlayerEvent::FileLoaded(false));
                 if reason == ffi::MPV_END_FILE_REASON_ERROR {
-                    error!("playback failed: {} ({error})", self.error_text(error));
+                    self.pending_playlist.replace(None);
+                    let message = self.error_text(error);
+                    error!("playback failed: {message} ({error})");
+                    self.events.send(PlayerEvent::LoadFailed(message));
                 } else {
                     debug!(reason, "file ended");
                 }
@@ -1167,6 +1199,9 @@ impl<'a> Mpv<'a> {
                 self.refresh_time_pos();
                 self.check_video_output();
                 self.capture_history_thumbnail();
+                if let Some(path) = self.pending_playlist.take() {
+                    self.populate_folder_playlist(&path);
+                }
             }
             Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
             Event::Property(PlayerEvent::CacheDuration(duration)) => {
@@ -1312,6 +1347,18 @@ impl<'a> Mpv<'a> {
     }
 }
 
+/// A bounded window of at most `limit` items centered around `index`, returning the slice range
+/// and `index` relative to that window.
+fn playlist_window(len: usize, index: usize, limit: usize) -> (std::ops::Range<usize>, usize) {
+    if len <= limit || limit == 0 {
+        return (0..len, index);
+    }
+    let half = limit / 2;
+    let start = index.saturating_sub(half).min(len - limit);
+    let end = start + limit;
+    (start..end, index - start)
+}
+
 /// A per-file option for `loadfile`, quoted so that the value may hold commas and the like.
 fn is_media_file(path: &std::path::Path) -> bool {
     path.extension()
@@ -1435,5 +1482,13 @@ mod tests {
         );
         assert_eq!(start_option(Some(1.5)), "start=1.500");
         assert_eq!(start_option(None), "");
+    }
+
+    #[test]
+    fn playlist_window_centers_around_current_index() {
+        assert_eq!(playlist_window(5, 2, 200), (0..5, 2));
+        assert_eq!(playlist_window(10, 0, 4), (0..4, 0));
+        assert_eq!(playlist_window(10, 5, 4), (3..7, 2));
+        assert_eq!(playlist_window(10, 9, 4), (6..10, 3));
     }
 }

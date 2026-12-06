@@ -17,7 +17,7 @@ use crate::core::mailbox::{Inbox, Outbox, mailbox};
 use crate::platform::win32::{HostNotifier, Notice};
 
 /// yt-dlp needs a few seconds for most sites; longer means it is stuck.
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(45);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `CREATE_NO_WINDOW`: yt-dlp is a console program, and Laterna has no console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Errors longer than this are cut, as they are shown in a toast.
@@ -162,9 +162,9 @@ pub enum ResolveError {
     Failed(String),
 }
 
-struct Job {
-    request: u64,
-    url: String,
+enum Job {
+    Resolve { request: u64, url: String },
+    Cancel,
 }
 
 /// The main thread's side.
@@ -198,8 +198,16 @@ impl Resolver {
         let sent = self
             .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(Job { request, url }).is_ok());
+            .is_some_and(|jobs| jobs.send(Job::Resolve { request, url }).is_ok());
         sent.then_some(request)
+    }
+
+    /// Cancels any in-flight resolution and marks already-queued outcomes as stale.
+    pub fn cancel(&self) {
+        self.next.set(self.next.get() + 1);
+        if let Some(jobs) = self.jobs.as_ref() {
+            let _ = jobs.send(Job::Cancel);
+        }
     }
 
     /// The latest request's number, if any.
@@ -248,15 +256,17 @@ async fn serve(mut jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
                 if let Some(task) = current.take() {
                     task.abort();
                 }
-                let outbox = std::rc::Rc::clone(&outbox);
-                current = Some(tokio::task::spawn_local(async move {
-                    let result = resolve(&job.url).await;
-                    outbox.send(Resolved {
-                        request: job.request,
-                        url: job.url,
-                        result,
-                    });
-                }));
+                if let Job::Resolve { request, url } = job {
+                    let outbox = std::rc::Rc::clone(&outbox);
+                    current = Some(tokio::task::spawn_local(async move {
+                        let result = resolve(&url).await;
+                        outbox.send(Resolved {
+                            request,
+                            url,
+                            result,
+                        });
+                    }));
+                }
             }
             if let Some(task) = current {
                 task.abort();
@@ -272,14 +282,21 @@ async fn resolve(url: &str) -> Result<StreamInfo, ResolveError> {
     };
     info!("resolving {url} with {}", program.display());
     let started = Instant::now();
-    let child = Command::new(&program)
-        .args([
-            "-J",
-            "--no-playlist",
-            "--no-warnings",
-            "--no-progress",
-            "--",
-        ])
+    let mut command = Command::new(&program);
+    command.args([
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--no-check-formats",
+        "--socket-timeout",
+        "10",
+    ]);
+    if Site::from_url(url) == Site::YouTube {
+        command.args(["--extractor-args", "youtube:skip=translated_subs"]);
+    }
+    let child = command
+        .arg("--")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
