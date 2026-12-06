@@ -67,6 +67,8 @@ jobs:
 
       - name: Stage application payload
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
           if (Test-Path stage) { Remove-Item -Recurse -Force stage }
@@ -74,6 +76,20 @@ jobs:
           $exe = "target\release\laterna.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           Copy-Item $exe "stage\laterna.exe"
+
+          $headers = @{ "User-Agent" = "Laterna-Release"; "Authorization" = "Bearer $env:GH_TOKEN" }
+          $mpvRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' } | Select-Object -First 1
+          if (-not $mpvAsset) { throw "Could not find baseline mpv-dev-x86_64 asset in shinchiro/mpv-winbuild-cmake" }
+          $mpvArchive = Join-Path $env:TEMP "mpv-dev.7z"
+          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive
+          7z e $mpvArchive "libmpv-2.dll" "-ostage" -y
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "stage\libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
+
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "stage\yt-dlp.exe"
+          if (-not (Test-Path "stage\yt-dlp.exe")) { throw "Failed to download yt-dlp.exe" }
+
+          Get-ChildItem stage | Select-Object Name, Length
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

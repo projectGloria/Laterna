@@ -48,25 +48,63 @@ fn main() -> ExitCode {
     run(api)
 }
 
+fn show_startup_error(message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = OsStr::new("Laterna")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `title` and `body` are valid null-terminated UTF-16 buffers, and HWND(null) is valid.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn load_mpv() -> Option<(Library, MpvApi)> {
     let path = match std::env::current_exe() {
         Ok(exe) => exe.with_file_name("libmpv-2.dll"),
         Err(err) => {
             error!(%err, "could not determine the executable's directory");
+            show_startup_error(&format!(
+                "Could not determine the executable's directory:\n{err}"
+            ));
             return None;
         }
     };
     let library = match ffi::load_library(&path) {
         Ok(library) => library,
         Err(err) => {
-            error!("could not load {}: {}", path.display(), describe(&err));
+            let reason = describe(&err);
+            error!("could not load {}: {}", path.display(), reason);
+            show_startup_error(&format!(
+                "Could not load {}.\n\n{reason}",
+                path.display()
+            ));
             return None;
         }
     };
     let api = match MpvApi::resolve(&library) {
         Ok(api) => api,
         Err(err) => {
-            error!("{} is not usable: {}", path.display(), describe(&err));
+            let reason = describe(&err);
+            error!("{} is not usable: {}", path.display(), reason);
+            show_startup_error(&format!(
+                "{} is not usable.\n\n{reason}",
+                path.display()
+            ));
             return None;
         }
     };
@@ -76,6 +114,9 @@ fn load_mpv() -> Option<(Library, MpvApi)> {
     let header = format!("{}.{}", ffi::MPV_MAJOR_VERSION, ffi::MPV_MINOR_VERSION);
     if major != ffi::MPV_MAJOR_VERSION {
         error!("libmpv client API mismatch: DLL {major}.{minor}, header {header}");
+        show_startup_error(&format!(
+            "libmpv client API mismatch: DLL {major}.{minor}, expected {header}."
+        ));
         return None;
     }
     info!(
