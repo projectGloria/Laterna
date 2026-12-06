@@ -101,6 +101,12 @@ component HistoryRow inherits TouchArea {
     in property <HistoryItem> entry;
     in property <float> ui-scale: 1.0;
     callback removed();
+    callback hovered();
+    changed has-hover => {
+        if (self.has-hover) {
+            root.hovered();
+        }
+    }
 
     property <color> accent: entry.site-id == 1 ? #ff0033
         : entry.site-id == 2 ? #9146ff
@@ -433,6 +439,7 @@ export component OverlayWindow inherits Window {
     callback toggle-history();
     callback history-picked(index: int);
     callback history-removed(index: int);
+    callback history-hovered(index: int);
     // The pointer is over the seekbar, at this fraction of it.
     callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
@@ -1446,6 +1453,9 @@ export component OverlayWindow inherits Window {
                             }
                             removed => {
                                 root.history-removed(index);
+                            }
+                            hovered => {
+                                root.history-hovered(index);
                             }
                         }
                     }

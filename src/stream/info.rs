@@ -16,12 +16,20 @@ pub struct StreamInfo {
     pub qualities: Vec<Quality>,
     /// The best audio-only format, played next to a video-only one.
     pub audio: Option<String>,
+    pub audio_content_length: Option<u64>,
+    pub audio_mime: Option<String>,
     pub subtitles: Vec<Subtitle>,
     pub storyboard: Option<Storyboard>,
     /// Cover/thumbnail image URL reported by yt-dlp, for Watch History.
     pub thumbnail: Option<String>,
     pub user_agent: Option<String>,
     pub referer: Option<String>,
+    /// HLS master playlist URL when resolved via YouTube Innertube (visionOS/iOS).
+    pub hls_master_url: Option<String>,
+    /// HLS audio rendition display names (when > 1 track).
+    pub hls_audio_tracks: Vec<String>,
+    /// Resolver backend that produced this info ("visionos", "ios", "android", "yt-dlp").
+    pub source: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +38,9 @@ pub struct Quality {
     pub height: Option<u32>,
     pub url: String,
     pub kind: QualityKind,
+    pub content_length: Option<u64>,
+    pub mime: Option<String>,
+    pub codecs: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +97,9 @@ impl StreamInfo {
                 .and_then(|headers| text(headers, name))
                 .map(str::to_owned)
         };
-        let audio = best_audio(&formats);
-        let qualities = qualities(&formats, audio.is_some());
+        let audio_info = best_audio_info(&formats);
+        let audio = audio_info.as_ref().map(|a| a.url.clone());
+        let qualities = qualities(&formats, &audio_info);
         if qualities.is_empty() {
             return Err("yt-dlp found nothing playable".into());
         }
@@ -97,11 +109,16 @@ impl StreamInfo {
             is_live: video.get("is_live").and_then(Value::as_bool) == Some(true),
             qualities,
             audio,
+            audio_content_length: audio_info.as_ref().and_then(|a| a.content_length),
+            audio_mime: audio_info.and_then(|a| a.mime),
             subtitles: subtitles(video),
             storyboard: storyboard(&formats),
             thumbnail: thumbnail_url(video),
             user_agent: header("User-Agent"),
             referer: header("Referer"),
+            hls_master_url: None,
+            hls_audio_tracks: Vec::new(),
+            source: "yt-dlp",
         })
     }
 
@@ -157,22 +174,38 @@ fn is_playlist(format: &Map<String, Value>) -> bool {
     text(format, "protocol").is_some_and(|protocol| protocol.starts_with("m3u8"))
 }
 
+struct AudioInfo {
+    url: String,
+    content_length: Option<u64>,
+    mime: Option<String>,
+}
+
 /// The last is yt-dlp's best. Direct downloads come before playlists, which mpv opens more slowly.
-fn best_audio(formats: &[&Map<String, Value>]) -> Option<String> {
+fn best_audio_info(formats: &[&Map<String, Value>]) -> Option<AudioInfo> {
     let audio = || {
         formats
             .iter()
             .filter(|format| !is_storyboard(format) && is_audio_only(format))
     };
-    audio()
+    let format = audio()
         .rfind(|format| !is_playlist(format))
-        .or_else(|| audio().next_back())
-        .and_then(|format| text(format, "url"))
-        .map(str::to_owned)
+        .or_else(|| audio().next_back())?;
+    let url = text(format, "url")?.to_owned();
+    let content_length = format
+        .get("filesize")
+        .or_else(|| format.get("filesize_approx"))
+        .and_then(Value::as_u64);
+    let mime = text(format, "ext").map(|ext| format!("audio/{ext}"));
+    Some(AudioInfo {
+        url,
+        content_length,
+        mime,
+    })
 }
 
 /// One per height, best first, then "Audio only" if there is separate audio.
-fn qualities(formats: &[&Map<String, Value>], has_audio: bool) -> Vec<Quality> {
+fn qualities(formats: &[&Map<String, Value>], audio_info: &Option<AudioInfo>) -> Vec<Quality> {
+    let has_audio = audio_info.is_some();
     let mut qualities: Vec<(Quality, bool)> = Vec::new();
     for format in formats {
         if is_storyboard(format) || is_audio_only(format) || codec(format, "vcodec") == Some("none")
@@ -192,11 +225,20 @@ fn qualities(formats: &[&Map<String, Value>], has_audio: bool) -> Vec<Quality> {
         if kind == QualityKind::VideoOnly && !has_audio {
             continue;
         }
+        let content_length = format
+            .get("filesize")
+            .or_else(|| format.get("filesize_approx"))
+            .and_then(Value::as_u64);
+        let mime = text(format, "ext").map(|ext| format!("video/{ext}"));
+        let codecs = codec(format, "vcodec").map(str::to_owned);
         let quality = Quality {
             label: label(format, height),
             height,
             url: url.to_owned(),
             kind,
+            content_length,
+            mime,
+            codecs,
         };
         let direct = !is_playlist(format);
         // Later formats are better, except that a direct download beats a playlist.
@@ -211,12 +253,15 @@ fn qualities(formats: &[&Map<String, Value>], has_audio: bool) -> Vec<Quality> {
     }
     let mut qualities: Vec<Quality> = qualities.into_iter().map(|(quality, _)| quality).collect();
     qualities.sort_by_key(|quality| std::cmp::Reverse(quality.height));
-    if has_audio && let Some(audio) = best_audio(formats) {
+    if let Some(audio) = audio_info {
         qualities.push(Quality {
             label: "Audio only".into(),
             height: None,
-            url: audio,
+            url: audio.url.clone(),
             kind: QualityKind::AudioOnly,
+            content_length: audio.content_length,
+            mime: audio.mime.clone(),
+            codecs: None,
         });
     }
     qualities

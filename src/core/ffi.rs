@@ -22,6 +22,8 @@ pub const MPV_FORMAT_STRING: MpvFormat = 1;
 pub const MPV_FORMAT_FLAG: MpvFormat = 3;
 pub const MPV_FORMAT_INT64: MpvFormat = 4;
 pub const MPV_FORMAT_DOUBLE: MpvFormat = 5;
+pub const MPV_FORMAT_NODE: MpvFormat = 6;
+pub const MPV_FORMAT_NODE_ARRAY: MpvFormat = 7;
 pub const MPV_FORMAT_NODE_MAP: MpvFormat = 8;
 pub const MPV_FORMAT_BYTE_ARRAY: MpvFormat = 9;
 
@@ -162,11 +164,12 @@ mpv_api! {
     set_option_string = c"mpv_set_option_string":
         fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
     command = c"mpv_command": fn(*mut MpvHandle, *mut *const c_char) -> c_int;
+    command_async = c"mpv_command_async": fn(*mut MpvHandle, u64, *mut *const c_char) -> c_int;
     command_ret = c"mpv_command_ret":
         fn(*mut MpvHandle, *mut *const c_char, *mut MpvNode) -> c_int;
     free_node_contents = c"mpv_free_node_contents": fn(*mut MpvNode);
-    set_property = c"mpv_set_property":
-        fn(*mut MpvHandle, *const c_char, MpvFormat, *mut c_void) -> c_int;
+    set_property_async = c"mpv_set_property_async":
+        fn(*mut MpvHandle, u64, *const c_char, MpvFormat, *mut c_void) -> c_int;
     get_property = c"mpv_get_property":
         fn(*mut MpvHandle, *const c_char, MpvFormat, *mut c_void) -> c_int;
     observe_property = c"mpv_observe_property":

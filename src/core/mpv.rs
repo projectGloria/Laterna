@@ -69,6 +69,8 @@ pub enum PlayerCommand {
     LoadFile(String),
     /// A resolved link. Its page stands in for it in the watch history.
     LoadStream(StreamLoad),
+    /// Stops the current playback immediately (e.g. before resolving the next video).
+    Stop,
     /// Picks an audio or subtitle track by mpv's ID; `None` turns it off.
     SetTrack(TrackKind, Option<i64>),
     /// Adds a subtitle file or URL, and shows it.
@@ -108,6 +110,10 @@ pub struct StreamLoad {
     /// Where to start. `None` resumes from the history, unless the stream is live.
     pub start: Option<f64>,
     pub live: bool,
+    /// Single-variant HLS VOD: limit lavf probe duration for faster startup.
+    pub is_hls_vod: bool,
+    /// Audio-only quality selected on an HLS stream (disables video track).
+    pub audio_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +363,7 @@ fn run(
     events.send(PlayerEvent::Ready(wake));
 
     loop {
+        let mut pending = Vec::new();
         loop {
             match commands.try_recv() {
                 Ok(PlayerCommand::Quit) | Err(TryRecvError::Disconnected) => {
@@ -364,9 +371,12 @@ fn run(
                     mpv.save_volume();
                     return Ok(());
                 }
-                Ok(command) => mpv.execute(command),
+                Ok(command) => pending.push(command),
                 Err(TryRecvError::Empty) => break,
             }
+        }
+        for command in coalesce_commands(pending) {
+            mpv.execute(command);
         }
         let mut event = mpv.wait_event(-1.0);
         while !matches!(event, Event::None) {
@@ -389,6 +399,11 @@ const ID_MEDIA_TITLE: u64 = 6;
 const ID_TRACK_LIST: u64 = 7;
 const ID_SPEED: u64 = 8;
 const ID_CACHE_DURATION: u64 = 9;
+const ID_CACHE_TIME: u64 = 10;
+const ID_CACHE_STATE: u64 = 11;
+
+const BACK_CACHE_SIZE: &str = "8MiB";
+const SEEK_DISK_CACHE_LIMIT: u64 = 64 * 1024 * 1024;
 
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
@@ -410,6 +425,11 @@ enum Event {
     VideoReconfig,
     PlaybackRestart,
     TracksChanged,
+    CacheTime(Option<f64>),
+    CacheState {
+        ranges: Vec<(f64, f64)>,
+        disk_bytes: u64,
+    },
     Property(PlayerEvent),
     QueueOverflow,
     Other,
@@ -438,6 +458,15 @@ struct Mpv<'a> {
     stream: RefCell<Option<(String, String)>>,
     /// Local file path whose folder playlist should be populated once playback starts.
     pending_playlist: RefCell<Option<String>>,
+    /// Timing for `LATERNA_PERF=1` (`("open"|"seek", Instant)`).
+    perf_timing: Cell<Option<(&'static str, Instant)>>,
+    current_pos: Cell<f64>,
+    cache_time: Cell<f64>,
+    cache_ranges: RefCell<Vec<(f64, f64)>>,
+    is_network_stream: Cell<bool>,
+    is_live_stream: Cell<bool>,
+    seek_cache_target: Cell<Option<(f64, f64)>>,
+    seek_disk_bytes: Cell<u64>,
 }
 
 struct Current {
@@ -494,6 +523,14 @@ impl<'a> Mpv<'a> {
             resuming: Cell::new(None),
             stream: RefCell::new(None),
             pending_playlist: RefCell::new(None),
+            perf_timing: Cell::new(None),
+            current_pos: Cell::new(0.0),
+            cache_time: Cell::new(0.0),
+            cache_ranges: RefCell::new(Vec::new()),
+            is_network_stream: Cell::new(false),
+            is_live_stream: Cell::new(false),
+            seek_cache_target: Cell::new(None),
+            seek_disk_bytes: Cell::new(0),
         };
         Ok((mpv, wake))
     }
@@ -557,6 +594,13 @@ impl<'a> Mpv<'a> {
             (c"volume-max", c"100"),
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
+            (c"cache", c"yes"),
+            (c"demuxer-max-bytes", c"24MiB"),
+            (c"demuxer-max-back-bytes", c"8MiB"),
+            (c"demuxer-readahead-secs", c"20"),
+            (c"hr-seek", c"yes"),
+            (c"force-seekable", c"yes"),
+            (c"audio-client-name", c"Laterna"),
             (c"network-timeout", c"20"),
             (c"sub-font", c"Montserrat"),
             (c"sub-bold", c"yes"),
@@ -565,6 +609,12 @@ impl<'a> Mpv<'a> {
         ] {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
+        }
+        let cache_dir = playback_cache_dir();
+        if let Some(cache_str) = cache_dir.to_str()
+            && let Ok(c_cache) = CString::new(cache_str)
+        {
+            let _ = self.set_option(c"demuxer-cache-dir", &c_cache);
         }
         self.restore_volume();
         Ok(())
@@ -627,6 +677,16 @@ impl<'a> Mpv<'a> {
                 c"demuxer-cache-duration",
                 ffi::MPV_FORMAT_DOUBLE,
             ),
+            (
+                ID_CACHE_TIME,
+                c"demuxer-cache-time",
+                ffi::MPV_FORMAT_DOUBLE,
+            ),
+            (
+                ID_CACHE_STATE,
+                c"demuxer-cache-state",
+                ffi::MPV_FORMAT_NODE,
+            ),
         ] {
             // SAFETY: `ctx` is valid and `name` is a C string.
             let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
@@ -649,6 +709,42 @@ impl<'a> Mpv<'a> {
         // SAFETY: the array is null-terminated, and `args` keeps its strings alive for the call.
         let code = unsafe { (self.api.command)(self.ctx, pointers.as_mut_ptr()) };
         self.check(&what, code)
+    }
+
+    fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        let what = format!("command_async {args:?}");
+        let args = args
+            .iter()
+            .map(|arg| CString::new(*arg))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                error!("{what} contains a NUL byte");
+                err.to_string()
+            })?;
+        let mut pointers: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        pointers.push(ptr::null());
+        // SAFETY: the array is null-terminated, `args` keeps its strings alive for the call,
+        // and mpv copies async command arguments before returning.
+        let code = unsafe { (self.api.command_async)(self.ctx, 0, pointers.as_mut_ptr()) };
+        self.check(&what, code)
+    }
+
+    fn set_property_async_string(&self, name: &CStr, value: &str) {
+        let Ok(cval) = CString::new(value) else {
+            return;
+        };
+        let mut ptr: *const c_char = cval.as_ptr();
+        // SAFETY: MPV_FORMAT_STRING reads a `const char*`, which mpv copies during the call.
+        let code = unsafe {
+            (self.api.set_property_async)(
+                self.ctx,
+                0,
+                name.as_ptr(),
+                ffi::MPV_FORMAT_STRING,
+                (&raw mut ptr).cast(),
+            )
+        };
+        let _ = self.check(&format!("async property {}={value}", name.to_string_lossy()), code);
     }
 
     /// Reads a property into `out`. `None` means unavailable or failed; failures are logged.
@@ -711,8 +807,9 @@ impl<'a> Mpv<'a> {
         let mut value = c_int::from(paused);
         // SAFETY: MPV_FORMAT_FLAG reads an `int`, which mpv copies during the call.
         let code = unsafe {
-            (self.api.set_property)(
+            (self.api.set_property_async)(
                 self.ctx,
+                0,
                 c"pause".as_ptr(),
                 ffi::MPV_FORMAT_FLAG,
                 (&raw mut value).cast(),
@@ -727,6 +824,7 @@ impl<'a> Mpv<'a> {
             PlayerCommand::LoadFile(path) => {
                 // Reopening the same file picks up where it is now.
                 self.save_progress();
+                self.reset_stream_cache_state(false, false);
                 let resume = self.storage.resume_point(&path);
                 let options = start_option(resume);
                 self.stream.replace(None);
@@ -740,6 +838,7 @@ impl<'a> Mpv<'a> {
             PlayerCommand::LoadStream(stream) => {
                 self.pending_playlist.replace(None);
                 self.save_progress();
+                self.reset_stream_cache_state(true, stream.live);
                 let resume = match stream.start {
                     _ if stream.live => None,
                     Some(start) => Some(start),
@@ -756,6 +855,17 @@ impl<'a> Mpv<'a> {
                 if let Some(referer) = &stream.referer {
                     options.push(option("referrer", referer));
                 }
+                if !stream.live {
+                    options.push("cache-secs=40".to_owned());
+                }
+                if stream.is_hls_vod {
+                    options.push("demuxer-lavf-analyzeduration=0.8".to_owned());
+                }
+                options.push(if stream.audio_only {
+                    "vid=no".to_owned()
+                } else {
+                    "vid=auto".to_owned()
+                });
                 options.retain(|option| !option.is_empty());
                 info!(
                     "loading the stream of {}{}",
@@ -768,13 +878,19 @@ impl<'a> Mpv<'a> {
                 let announce = if stream.start.is_some() { None } else { resume };
                 self.load(&stream.video_url, &options.join(","), announce);
             }
+            PlayerCommand::Stop => {
+                self.pending_playlist.replace(None);
+                self.save_progress();
+                self.reset_stream_cache_state(false, false);
+                let _ = self.command_async(&["stop"]);
+            }
             PlayerCommand::SetTrack(kind, id) => {
                 let property = match kind {
                     TrackKind::Audio => "aid",
                     TrackKind::Subtitle => "sid",
                 };
                 let value = id.map_or_else(|| "no".to_owned(), |id| id.to_string());
-                let _ = self.command(&["set", property, &value]);
+                let _ = self.command_async(&["set", property, &value]);
             }
             PlayerCommand::AddSubtitle {
                 url,
@@ -782,7 +898,7 @@ impl<'a> Mpv<'a> {
                 language,
             } => {
                 info!("adding subtitles {title:?} from {url}");
-                let _ = self.command(&["sub-add", &url, "select", &title, &language]);
+                let _ = self.command_async(&["sub-add", &url, "select", &title, &language]);
             }
             PlayerCommand::TogglePause
             | PlayerCommand::SetPaused(_)
@@ -799,7 +915,7 @@ impl<'a> Mpv<'a> {
                         self.set_paused(false);
                     }
                 } else {
-                    let _ = self.command(&["cycle", "pause"]);
+                    let _ = self.command_async(&["cycle", "pause"]);
                 }
             }
             PlayerCommand::SetPaused(true) => self.set_paused(true),
@@ -814,34 +930,48 @@ impl<'a> Mpv<'a> {
                 }
             }
             PlayerCommand::SeekRelative(seconds) => {
-                let _ = self.seek(&seconds.to_string(), "relative");
+                let current = self.current_pos.get();
+                if current > 0.0 || self.file_loaded.get() {
+                    let target = (current + f64::from(seconds)).max(0.0);
+                    let mode = self.seek_mode_for(target);
+                    self.maybe_retain_back_cache(target);
+                    let _ = self.seek(&format!("{target:.3}"), mode);
+                } else {
+                    let _ = self.seek(&seconds.to_string(), "relative");
+                }
             }
             PlayerCommand::SeekAbsolute(seconds) => {
-                let _ = self.seek(&format!("{seconds:.3}"), "absolute");
+                let target = seconds.max(0.0);
+                let mode = self.seek_mode_for(target);
+                self.maybe_retain_back_cache(target);
+                let _ = self.seek(&format!("{target:.3}"), mode);
             }
             PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
             PlayerCommand::SetVolume(volume) => {
-                let _ =
-                    self.command(&["set", "volume", &format!("{:.1}", volume.clamp(0.0, 100.0))]);
+                let _ = self.command_async(&[
+                    "set",
+                    "volume",
+                    &format!("{:.1}", volume.clamp(0.0, 100.0)),
+                ]);
             }
             PlayerCommand::AdjustVolume(change) => {
-                let _ = self.command(&["add", "volume", &format!("{change:.2}")]);
+                let _ = self.command_async(&["add", "volume", &format!("{change:.2}")]);
             }
             PlayerCommand::ToggleMute => {
-                let _ = self.command(&["cycle", "mute"]);
+                let _ = self.command_async(&["cycle", "mute"]);
             }
             PlayerCommand::SetMute(muted) => {
-                let _ = self.command(&["set", "mute", if muted { "yes" } else { "no" }]);
+                let _ = self.command_async(&["set", "mute", if muted { "yes" } else { "no" }]);
             }
             PlayerCommand::PlaylistPrev => {
-                let _ = self.command(&["playlist-prev", "weak"]);
+                let _ = self.command_async(&["playlist-prev", "weak"]);
             }
             PlayerCommand::PlaylistNext => {
-                let _ = self.command(&["playlist-next", "weak"]);
+                let _ = self.command_async(&["playlist-next", "weak"]);
             }
             PlayerCommand::SetSpeed(speed) => {
                 let clamped = speed.clamp(0.25, 4.0);
-                let _ = self.command(&["set", "speed", &format!("{clamped:.2}")]);
+                let _ = self.command_async(&["set", "speed", &format!("{clamped:.2}")]);
             }
             PlayerCommand::CycleRepeat => {
                 let next = self.repeat.get().next();
@@ -851,8 +981,8 @@ impl<'a> Mpv<'a> {
                     RepeatMode::Current => ("inf", "no"),
                     RepeatMode::Playlist => ("no", "inf"),
                 };
-                let _ = self.command(&["set", "loop-file", loop_file]);
-                let _ = self.command(&["set", "loop-playlist", loop_playlist]);
+                let _ = self.command_async(&["set", "loop-file", loop_file]);
+                let _ = self.command_async(&["set", "loop-playlist", loop_playlist]);
                 self.events.send(PlayerEvent::Repeat(next));
             }
             // Ends the thread's loop before it gets here.
@@ -928,8 +1058,11 @@ impl<'a> Mpv<'a> {
 
     /// Replaces the file. `resume` is reported once it has loaded.
     fn load(&self, url: &str, options: &str, resume: Option<f64>) -> bool {
+        if crate::core::perf::enabled() {
+            self.perf_timing.set(Some(("load", Instant::now())));
+        }
         // The index is only used by other flags; the options apply to this file only.
-        match self.command(&["loadfile", url, "replace", "-1", options]) {
+        match self.command_async(&["loadfile", url, "replace", "-1", options]) {
             Ok(()) => {
                 self.resuming.set(resume);
                 // `keep-open` leaves the player paused at the end of the previous file.
@@ -981,13 +1114,82 @@ impl<'a> Mpv<'a> {
     }
 
     fn seek(&self, target: &str, mode: &str) -> Result<(), String> {
-        self.command(&["seek", target, mode])?;
+        if crate::core::perf::enabled() {
+            let label = if mode.contains("keyframes") {
+                "seek(keyframes)"
+            } else {
+                "seek(exact)"
+            };
+            self.perf_timing.set(Some((label, Instant::now())));
+        }
+        self.command_async(&["seek", target, mode])?;
         self.seeking.set(true);
         Ok(())
     }
 
+    fn reset_stream_cache_state(&self, is_network: bool, is_live: bool) {
+        self.current_pos.set(0.0);
+        self.cache_time.set(0.0);
+        self.cache_ranges.borrow_mut().clear();
+        self.is_network_stream.set(is_network);
+        self.is_live_stream.set(is_live);
+        self.set_seek_cache_target(None);
+        self.seek_disk_bytes.set(0);
+    }
+
+    fn seek_mode_for(&self, target: f64) -> &'static str {
+        let ranges = self.cache_ranges.borrow();
+        choose_seek_mode(
+            target,
+            self.current_pos.get(),
+            self.is_network_stream.get(),
+            self.is_live_stream.get(),
+            self.cache_time.get(),
+            &ranges,
+        )
+    }
+
+    fn maybe_retain_back_cache(&self, target: f64) {
+        let current = self.current_pos.get();
+        if (target < current || self.seek_cache_target.get().is_some())
+            && self.file_loaded.get()
+            && self.is_network_stream.get()
+            && !self.is_live_stream.get()
+            && self.seek_disk_bytes.get() < SEEK_DISK_CACHE_LIMIT
+        {
+            let ranges = self.cache_ranges.borrow();
+            let end = ranges
+                .iter()
+                .filter(|&&(start, _)| start > target)
+                .map(|&(_, end)| end)
+                .chain(self.seek_cache_target.get().map(|(_, end)| end))
+                .fold(target, f64::max);
+            drop(ranges);
+            self.set_seek_cache_target((target < end).then_some((target, end)));
+        }
+    }
+
+    fn set_seek_cache_target(&self, target: Option<(f64, f64)>) {
+        if self.seek_cache_target.get().is_some() != target.is_some() {
+            self.set_property_async_string(
+                c"file-local-options/demuxer-max-back-bytes",
+                if target.is_some() {
+                    "12MiB"
+                } else {
+                    BACK_CACHE_SIZE
+                },
+            );
+            self.set_property_async_string(
+                c"file-local-options/cache-on-disk",
+                if target.is_some() { "yes" } else { "no" },
+            );
+        }
+        self.seek_cache_target.set(target);
+    }
+
     fn on_time_pos(&self, position: Option<f64>) {
         if let Some(position) = position {
+            self.current_pos.set(position);
             let due = self.current.borrow_mut().as_mut().is_some_and(|current| {
                 current.position = Some(position);
                 current.saved.elapsed() >= PROGRESS_INTERVAL
@@ -1195,6 +1397,14 @@ impl<'a> Mpv<'a> {
             }
             Event::TracksChanged => self.events.send(PlayerEvent::Tracks(self.tracks())),
             Event::PlaybackRestart => {
+                if crate::core::perf::enabled()
+                    && let Some((action, started)) = self.perf_timing.take()
+                {
+                    info!(
+                        "[perf] {action} -> PlaybackRestart: {} ms",
+                        started.elapsed().as_millis()
+                    );
+                }
                 self.seeking.set(false);
                 self.refresh_time_pos();
                 self.check_video_output();
@@ -1206,6 +1416,23 @@ impl<'a> Mpv<'a> {
             Event::Property(PlayerEvent::TimePos(position)) => self.on_time_pos(position),
             Event::Property(PlayerEvent::CacheDuration(duration)) => {
                 self.on_cache_duration(duration);
+            }
+            Event::CacheTime(time) => {
+                self.cache_time.set(time.unwrap_or(0.0));
+            }
+            Event::CacheState { ranges, disk_bytes } => {
+                self.seek_disk_bytes.set(self.seek_disk_bytes.get().max(disk_bytes));
+                if let Some((from, end)) = self.seek_cache_target.get() {
+                    let filled = ranges
+                        .iter()
+                        .filter(|&&(a, b)| a <= from && from <= b)
+                        .map(|&(_, b)| b)
+                        .fold(from, f64::max);
+                    let target = (filled < end && self.seek_disk_bytes.get() < SEEK_DISK_CACHE_LIMIT)
+                        .then_some((filled, end));
+                    self.set_seek_cache_target(target);
+                }
+                *self.cache_ranges.borrow_mut() = ranges;
             }
             Event::Property(event) => {
                 let paused = match &event {
@@ -1342,7 +1569,7 @@ impl<'a> Mpv<'a> {
         }
         if let Some(dest_str) = dest.to_str() {
             debug!("capturing history thumbnail -> {dest_str}");
-            let _ = self.command(&["screenshot-to-file", dest_str, "video"]);
+            let _ = self.command_async(&["screenshot-to-file", dest_str, "video"]);
         }
     }
 }
@@ -1447,6 +1674,17 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
         ID_TRACK_LIST => Event::TracksChanged,
         ID_SPEED => Event::Property(PlayerEvent::Speed(double())),
         ID_CACHE_DURATION => Event::Property(PlayerEvent::CacheDuration(double())),
+        ID_CACHE_TIME => Event::CacheTime(double()),
+        ID_CACHE_STATE => {
+            if available && property.format == ffi::MPV_FORMAT_NODE {
+                // SAFETY: with MPV_FORMAT_NODE, `data` points to a valid `MpvNode` for this event.
+                let node = unsafe { &*property.data.cast::<ffi::MpvNode>() };
+                // SAFETY: `node` belongs to the current `MPV_EVENT_PROPERTY_CHANGE` event.
+                unsafe { parse_cache_state(node) }.unwrap_or(Event::Other)
+            } else {
+                Event::Other
+            }
+        }
         ID_MEDIA_TITLE => {
             let title = (available && property.format == ffi::MPV_FORMAT_STRING)
                 // SAFETY: with this format `data` points to a C string pointer.
@@ -1467,6 +1705,146 @@ pub(crate) unsafe fn copy_str(text: *const c_char) -> String {
     unsafe { CStr::from_ptr(text) }
         .to_string_lossy()
         .into_owned()
+}
+
+fn playback_cache_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Laterna").join("playback-cache"))
+        .unwrap_or_else(|| std::env::temp_dir().join("laterna-playback-cache"));
+    if std::fs::create_dir_all(&base).is_err() {
+        return std::env::temp_dir();
+    }
+    base
+}
+
+/// Coalesces queued commands before sending them to mpv:
+/// - Drops any commands before the latest `LoadFile`/`LoadStream`/`Stop`.
+/// - Collapses consecutive `SeekAbsolute` to the last one.
+/// - Sums consecutive `SeekRelative` deltas.
+/// - Collapses consecutive `SetVolume` to the last one.
+fn coalesce_commands(commands: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
+    let start = commands
+        .iter()
+        .rposition(|c| {
+            matches!(
+                c,
+                PlayerCommand::LoadFile(_) | PlayerCommand::LoadStream(_) | PlayerCommand::Stop
+            )
+        })
+        .unwrap_or(0);
+    let mut out: Vec<PlayerCommand> = Vec::with_capacity(commands.len() - start);
+    for cmd in commands.into_iter().skip(start) {
+        match (out.last_mut(), &cmd) {
+            (Some(PlayerCommand::SeekAbsolute(prev)), PlayerCommand::SeekAbsolute(next)) => {
+                *prev = *next;
+            }
+            (Some(PlayerCommand::SeekRelative(prev)), PlayerCommand::SeekRelative(next)) => {
+                *prev = prev.saturating_add(*next);
+            }
+            (Some(PlayerCommand::SetVolume(prev)), PlayerCommand::SetVolume(next)) => {
+                *prev = *next;
+            }
+            _ => out.push(cmd),
+        }
+    }
+    out
+}
+
+/// Chooses `"absolute+exact"` for local files, live streams, buffered targets, or short jumps,
+/// and `"absolute+keyframes"` for unbuffered remote jumps (`>= 8.0` s) so distant seeks respond
+/// immediately without decoding an extra GOP.
+fn choose_seek_mode(
+    target: f64,
+    current: f64,
+    is_network: bool,
+    is_live: bool,
+    cache_time: f64,
+    ranges: &[(f64, f64)],
+) -> &'static str {
+    if !is_network || is_live {
+        return "absolute+exact";
+    }
+    let in_ranges = ranges
+        .iter()
+        .any(|&(start, end)| target >= start && target <= end);
+    let in_forward_cache = target >= current && target <= cache_time;
+    if in_ranges || in_forward_cache || (target - current).abs() < 8.0 {
+        "absolute+exact"
+    } else {
+        "absolute+keyframes"
+    }
+}
+
+/// # Safety
+/// `node` must be a valid `MpvNode` from the current `MPV_EVENT_PROPERTY_CHANGE` event.
+unsafe fn parse_cache_state(node: &ffi::MpvNode) -> Option<Event> {
+    // SAFETY: `node` is valid for the current event; helpers check format tags and pointers.
+    unsafe {
+        let ranges_node = node_map_field(node, b"seekable-ranges")?;
+        let (_, range_items) = node_entries(ranges_node, ffi::MPV_FORMAT_NODE_ARRAY)?;
+        let ranges = range_items
+            .iter()
+            .filter_map(|entry| {
+                let start = node_double(node_map_field(entry, b"start")?)?;
+                let end = node_double(node_map_field(entry, b"end")?)?;
+                (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
+            })
+            .collect();
+        let disk_bytes = node_map_field(node, b"file-cache-bytes")
+            .filter(|n| n.format == ffi::MPV_FORMAT_INT64)
+            .and_then(|n| u64::try_from(n.u.int64).ok())
+            .unwrap_or(0);
+        Some(Event::CacheState { ranges, disk_bytes })
+    }
+}
+
+/// # Safety
+/// `node` must be a valid `MpvNode`.
+unsafe fn node_entries(
+    node: &ffi::MpvNode,
+    format: ffi::MpvFormat,
+) -> Option<(&ffi::MpvNodeList, &[ffi::MpvNode])> {
+    if node.format != format {
+        return None;
+    }
+    // SAFETY: when `format` is `NODE_ARRAY` or `NODE_MAP`, `u.list` points to `MpvNodeList`.
+    let list = unsafe { node.u.list.as_ref()? };
+    let values = if list.num <= 0 || list.values.is_null() {
+        &[]
+    } else {
+        // SAFETY: `list.values` has `list.num` elements when `list.num > 0`.
+        unsafe { std::slice::from_raw_parts(list.values, list.num as usize) }
+    };
+    Some((list, values))
+}
+
+/// # Safety
+/// `node` must be a valid `MpvNode`.
+unsafe fn node_map_field<'a>(node: &'a ffi::MpvNode, key: &[u8]) -> Option<&'a ffi::MpvNode> {
+    // SAFETY: `node_entries` validates `MPV_FORMAT_NODE_MAP` and `list.num`.
+    let (list, values) = unsafe { node_entries(node, ffi::MPV_FORMAT_NODE_MAP)? };
+    if list.keys.is_null() {
+        return None;
+    }
+    values.iter().enumerate().find_map(|(i, value)| {
+        // SAFETY: for `MPV_FORMAT_NODE_MAP`, `list.keys` has `list.num` C-string pointers.
+        let key_ptr = unsafe { *list.keys.add(i) };
+        if key_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `key_ptr` is a valid C string from mpv.
+        let name = unsafe { CStr::from_ptr(key_ptr) };
+        (name.to_bytes() == key).then_some(value)
+    })
+}
+
+fn node_double(node: &ffi::MpvNode) -> Option<f64> {
+    if node.format == ffi::MPV_FORMAT_DOUBLE {
+        // SAFETY: `u.double` is active when `format == MPV_FORMAT_DOUBLE`.
+        Some(unsafe { node.u.double })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1490,5 +1868,45 @@ mod tests {
         assert_eq!(playlist_window(10, 0, 4), (0..4, 0));
         assert_eq!(playlist_window(10, 5, 4), (3..7, 2));
         assert_eq!(playlist_window(10, 9, 4), (6..10, 3));
+    }
+
+    #[test]
+    fn coalesces_queued_seeks_volumes_and_loads() {
+        let cmds = vec![
+            PlayerCommand::LoadFile("old.mp4".into()),
+            PlayerCommand::SeekAbsolute(10.0),
+            PlayerCommand::LoadFile("new.mp4".into()),
+            PlayerCommand::SeekAbsolute(20.0),
+            PlayerCommand::SeekAbsolute(35.0),
+            PlayerCommand::SeekRelative(5),
+            PlayerCommand::SeekRelative(5),
+            PlayerCommand::SetVolume(40.0),
+            PlayerCommand::SetVolume(75.0),
+        ];
+        let out = coalesce_commands(cmds);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(&out[0], PlayerCommand::LoadFile(p) if p == "new.mp4"));
+        assert!(matches!(out[1], PlayerCommand::SeekAbsolute(t) if (t - 35.0).abs() < f64::EPSILON));
+        assert!(matches!(out[2], PlayerCommand::SeekRelative(10)));
+        assert!(matches!(out[3], PlayerCommand::SetVolume(v) if (v - 75.0).abs() < f64::EPSILON));
+    }
+
+    #[test]
+    fn chooses_adaptive_seek_mode() {
+        // Local files & live streams always exact
+        assert_eq!(choose_seek_mode(300.0, 10.0, false, false, 0.0, &[]), "absolute+exact");
+        assert_eq!(choose_seek_mode(300.0, 10.0, true, true, 0.0, &[]), "absolute+exact");
+        // Short network jumps (< 8s) are exact
+        assert_eq!(choose_seek_mode(15.0, 10.0, true, false, 12.0, &[]), "absolute+exact");
+        // Buffered network jumps are exact
+        assert_eq!(
+            choose_seek_mode(120.0, 10.0, true, false, 30.0, &[(0.0, 30.0), (100.0, 150.0)]),
+            "absolute+exact"
+        );
+        // Unbuffered distant network jumps use keyframes
+        assert_eq!(
+            choose_seek_mode(300.0, 10.0, true, false, 30.0, &[(0.0, 30.0)]),
+            "absolute+keyframes"
+        );
     }
 }

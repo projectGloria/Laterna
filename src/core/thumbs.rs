@@ -159,28 +159,16 @@ fn thumbnail_thread(
     outbox: &Outbox<Outcome>,
     stop: &AtomicBool,
 ) {
-    let mpv = match HiddenMpv::create(api) {
-        Ok(mpv) => mpv,
-        Err(err) => {
-            error!("no seekbar previews: {err}");
-            // Keeps taking requests, so that the main thread's side needn't care.
-            while requests.recv().is_ok() {}
-            return;
-        }
-    };
-    let (wake, released) = WakeHandle::new(api, mpv.ctx);
     let mut worker = Worker {
-        mpv,
-        released,
+        api,
+        outbox,
+        mpv: None,
+        released: None,
         stop,
         generation: 0,
         source: None,
         loaded: None,
     };
-    if !outbox.send(Outcome::Ready(wake)) {
-        return;
-    }
-    info!("thumbnail player ready");
     while let Ok(first) = requests.recv() {
         let mut wanted = None;
         for request in std::iter::once(first).chain(requests.try_iter()) {
@@ -223,9 +211,11 @@ fn thumbnail_thread(
 }
 
 struct Worker<'a> {
-    mpv: HiddenMpv,
+    api: MpvApi,
+    outbox: &'a Outbox<Outcome>,
+    mpv: Option<HiddenMpv>,
     /// Disconnects when the main thread drops the wake handle.
-    released: Receiver<Infallible>,
+    released: Option<Receiver<Infallible>>,
     stop: &'a AtomicBool,
     generation: u64,
     source: Option<Source>,
@@ -236,13 +226,38 @@ struct Worker<'a> {
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
         // The wake handle must be gone before the handle is destroyed.
-        let _ = self.released.recv();
+        if let Some(released) = &self.released {
+            let _ = released.recv();
+        }
     }
 }
 
 impl Worker<'_> {
+    fn ensure_mpv(&mut self) -> bool {
+        if self.mpv.is_none() {
+            match HiddenMpv::create(self.api) {
+                Ok(mpv) => {
+                    let (wake, released) = WakeHandle::new(self.api, mpv.ctx);
+                    if !self.outbox.send(Outcome::Ready(wake)) {
+                        return false;
+                    }
+                    info!("thumbnail player ready (lazy)");
+                    self.released = Some(released);
+                    self.mpv = Some(mpv);
+                }
+                Err(err) => {
+                    error!("no local seekbar previews: {err}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn unload(&self) {
-        let _ = self.mpv.command(&["stop"]);
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["stop"]);
+        }
     }
 
     fn make(&mut self, key: u32, seconds: f64) -> Vec<Thumbnail> {
@@ -251,19 +266,25 @@ impl Worker<'_> {
             None => Vec::new(),
             Some(Source::File(path)) => {
                 let path = path.clone();
-                let ready = if self.loaded.is_some() {
-                    self.mpv.seek(seconds)
+                let was_loaded = self.loaded.is_some();
+                if !self.ensure_mpv() {
+                    return Vec::new();
+                }
+                let Some(mpv) = self.mpv.as_ref() else {
+                    return Vec::new();
+                };
+                let ready = if was_loaded {
+                    mpv.seek(seconds)
                 } else {
                     let options = format!("start={seconds:.3},vf=scale={FRAME_WIDTH}:-2");
-                    let loaded = self.mpv.load(&path, &options);
+                    let loaded = mpv.load(&path, &options);
                     self.loaded = loaded.then_some(0);
                     loaded
                 };
-                if !ready || !self.mpv.wait_for_frame(self.stop) {
+                if !ready || !mpv.wait_for_frame(self.stop) {
                     return Vec::new();
                 }
-                self.mpv
-                    .screenshot()
+                mpv.screenshot()
                     .map(|frame| {
                         let (width, height) = (frame.width, frame.height);
                         vec![Thumbnail {
@@ -288,14 +309,24 @@ impl Worker<'_> {
                     // Already cut; the main thread has them all unless the request is stale.
                     return Vec::new();
                 }
-                if !self.mpv.load(&url, "") || !self.mpv.wait_for_frame(self.stop) {
+                let Ok(bytes) = crate::stream::http::get_bytes(&url, &[]) else {
                     self.loaded = None;
                     return Vec::new();
+                };
+                if self.stop.load(Ordering::Acquire) {
+                    return Vec::new();
                 }
-                self.loaded = Some(fragment);
-                let Some(frame) = self.mpv.screenshot() else {
+                let Ok(decoded) = image::load_from_memory(&bytes) else {
+                    self.loaded = None;
                     return Vec::new();
                 };
+                let rgba_img = decoded.to_rgba8();
+                let frame = Frame {
+                    width: rgba_img.width(),
+                    height: rgba_img.height(),
+                    rgba: rgba_img.into_raw(),
+                };
+                self.loaded = Some(fragment);
                 (0..per_fragment)
                     .filter_map(|index| {
                         let (x, y) = (index % columns * tile_width, index / columns * tile_height);

@@ -1,6 +1,9 @@
 //! Turns links to web pages into URLs mpv can play, by asking yt-dlp on a thread of its own.
 
+pub mod http;
 pub mod info;
+pub mod proxy;
+pub mod youtube;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -164,6 +167,8 @@ pub enum ResolveError {
 
 enum Job {
     Resolve { request: u64, url: String },
+    ResolveYtDlp { request: u64, url: String },
+    Prefetch { url: String },
     Cancel,
 }
 
@@ -200,6 +205,24 @@ impl Resolver {
             .as_ref()
             .is_some_and(|jobs| jobs.send(Job::Resolve { request, url }).is_ok());
         sent.then_some(request)
+    }
+
+    /// Forces resolution via yt-dlp (e.g. when a fast Innertube stream fails in mpv).
+    pub fn resolve_ytdlp(&self, url: String) -> Option<u64> {
+        let request = self.next.get() + 1;
+        self.next.set(request);
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(Job::ResolveYtDlp { request, url }).is_ok());
+        sent.then_some(request)
+    }
+
+    /// Low-priority background prefetch (does not cancel active playback resolution).
+    pub fn prefetch(&self, url: String) {
+        if let Some(jobs) = self.jobs.as_ref() {
+            let _ = jobs.send(Job::Prefetch { url });
+        }
     }
 
     /// Cancels any in-flight resolution and marks already-queued outcomes as stale.
@@ -252,20 +275,45 @@ async fn serve(mut jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
         .run_until(async move {
             let mut current: Option<TaskHandle<()>> = None;
             while let Some(job) = jobs.recv().await {
-                // Dropping yt-dlp's future kills it.
-                if let Some(task) = current.take() {
-                    task.abort();
-                }
-                if let Job::Resolve { request, url } = job {
-                    let outbox = std::rc::Rc::clone(&outbox);
-                    current = Some(tokio::task::spawn_local(async move {
-                        let result = resolve(&url).await;
-                        outbox.send(Resolved {
-                            request,
-                            url,
-                            result,
+                match job {
+                    Job::Cancel => {
+                        if let Some(task) = current.take() {
+                            task.abort();
+                        }
+                    }
+                    Job::Resolve { request, url } => {
+                        if let Some(task) = current.take() {
+                            task.abort();
+                        }
+                        let outbox = std::rc::Rc::clone(&outbox);
+                        current = Some(tokio::task::spawn_local(async move {
+                            let result = resolve(&url, false).await;
+                            outbox.send(Resolved {
+                                request,
+                                url,
+                                result,
+                            });
+                        }));
+                    }
+                    Job::ResolveYtDlp { request, url } => {
+                        if let Some(task) = current.take() {
+                            task.abort();
+                        }
+                        let outbox = std::rc::Rc::clone(&outbox);
+                        current = Some(tokio::task::spawn_local(async move {
+                            let result = resolve(&url, true).await;
+                            outbox.send(Resolved {
+                                request,
+                                url,
+                                result,
+                            });
+                        }));
+                    }
+                    Job::Prefetch { url } => {
+                        tokio::task::spawn_local(async move {
+                            let _ = resolve(&url, false).await;
                         });
-                    }));
+                    }
                 }
             }
             if let Some(task) = current {
@@ -275,7 +323,105 @@ async fn serve(mut jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
         .await;
 }
 
-async fn resolve(url: &str) -> Result<StreamInfo, ResolveError> {
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const STREAM_CACHE_MAX: usize = 128;
+
+fn shared_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>> {
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn cache_get(key: &str) -> Option<StreamInfo> {
+    let cache = shared_cache().lock();
+    cache
+        .get(key)
+        .filter(|(_, at)| at.elapsed() < STREAM_CACHE_TTL)
+        .map(|(info, _)| info.clone())
+}
+
+pub fn cache_put(key: &str, info: &StreamInfo) {
+    if info.is_live {
+        return;
+    }
+    let mut cache = shared_cache().lock();
+    cache.retain(|_, (_, at)| at.elapsed() < STREAM_CACHE_TTL);
+    if cache.len() >= STREAM_CACHE_MAX
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    let now = Instant::now();
+    cache.insert(key.to_owned(), (info.clone(), now));
+    if info.page_url != key {
+        cache.insert(info.page_url.clone(), (info.clone(), now));
+    }
+}
+
+pub fn cache_invalidate(key: &str) {
+    shared_cache().lock().remove(key);
+}
+
+fn force_ytdlp() -> bool {
+    std::env::var_os("LATERNA_FORCE_YTDLP").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+async fn resolve(url: &str, only_ytdlp: bool) -> Result<StreamInfo, ResolveError> {
+    if !only_ytdlp {
+        if let Some(info) = cache_get(url) {
+            return Ok(info);
+        }
+        if Site::from_url(url) == Site::YouTube
+            && !force_ytdlp()
+            && let Some(video_id) = youtube::extract_video_id(url)
+        {
+            let canonical = youtube::canonical_url(&video_id);
+            if let Some(info) = cache_get(&canonical) {
+                return Ok(info);
+            }
+            let started = Instant::now();
+            let owned_url = url.to_owned();
+            let owned_id = video_id.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                youtube::resolve_youtube(&owned_id, &owned_url)
+            })
+            .await;
+            match native {
+                Ok(Ok(info)) => {
+                    let elapsed = started.elapsed().as_secs_f64();
+                    info!(
+                        "resolved YouTube via {} in {:.0} ms: {:?}, {} qualities, {} subtitles, storyboard: {}, live: {}",
+                        info.source,
+                        elapsed * 1000.0,
+                        info.title,
+                        info.qualities.len(),
+                        info.subtitles.len(),
+                        info.storyboard.is_some(),
+                        info.is_live,
+                    );
+                    cache_put(url, &info);
+                    return Ok(info);
+                }
+                Ok(Err(err)) => {
+                    warn!(%video_id, "native YouTube resolver failed ({err}), falling back to yt-dlp");
+                }
+                Err(err) => {
+                    warn!(%video_id, "native YouTube task failed ({err}), falling back to yt-dlp");
+                }
+            }
+        }
+    }
+
+    let info = resolve_ytdlp(url).await?;
+    cache_put(url, &info);
+    Ok(info)
+}
+
+async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     let Some(program) = find_ytdlp() else {
         warn!("yt-dlp not found");
         return Err(ResolveError::Missing);

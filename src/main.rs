@@ -219,11 +219,22 @@ fn run(api: MpvApi) -> ExitCode {
                 }
             })
         },
-        history_remove: Box::new(move |index| {
-            if let Some(app) = weak.upgrade() {
-                app.remove_history(index);
-            }
-        }),
+        history_remove: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.remove_history(index);
+                }
+            })
+        },
+        history_hover: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.hover_history(index);
+                }
+            })
+        },
     };
     let overlay = match Overlay::create(window.hwnd(), callbacks) {
         Ok(overlay) => overlay,
@@ -330,8 +341,6 @@ const WINDOW_KEY: &str = "window";
 const PIP_KEY: &str = "pip";
 /// The height of the stream quality picked last.
 const STREAM_HEIGHT_KEY: &str = "stream_height";
-const STREAM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-const STREAM_CACHE_LIMIT: usize = 16;
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -395,10 +404,10 @@ struct App {
     thumbs: RefCell<Option<Thumbnailer>>,
     /// The stream that is playing or being loaded.
     stream: RefCell<Option<Stream>>,
-    /// Recently resolved streams, keyed by requested URL and canonical page URL.
-    stream_cache: RefCell<HashMap<String, CachedStream>>,
     /// Preferred stream height, cached in memory to avoid a storage round-trip per switch.
     stream_height: Cell<Option<u32>>,
+    /// Whether the current link already fell back from Innertube to yt-dlp after a playback error.
+    stream_fallback_tried: Cell<bool>,
     /// The link currently being opened, for transitioning Opening → Opened / Failed.
     pending_link: RefCell<Option<PendingLink>>,
     tracks: RefCell<Vec<Track>>,
@@ -410,14 +419,13 @@ struct App {
     history_thumbs: RefCell<HashMap<String, slint::Image>>,
     /// Loads uncached history thumbnails one per tick after the panel opens so Ctrl+H is instant.
     history_thumb_timer: slint::Timer,
+    /// Debounces Watch History hover prefetching.
+    history_hover_timer: slint::Timer,
+    /// When the current link started opening, for `LATERNA_PERF` timing.
+    open_started: Cell<Option<Instant>>,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     preview: RefCell<Preview>,
-}
-
-struct CachedStream {
-    info: StreamInfo,
-    cached_at: Instant,
 }
 
 enum PendingLink {
@@ -816,17 +824,24 @@ impl App {
                     );
                     if is_loading_stream && let Some(pending) = self.pending_link.take() {
                         let (site, url) = pending.into_parts();
-                        let page_url = self
+                        let (page_url, source) = self
                             .stream
                             .borrow()
                             .as_ref()
-                            .map(|s| s.info.page_url.clone());
+                            .map(|s| (s.info.page_url.clone(), s.info.source))
+                            .unwrap_or_default();
+                        stream::cache_invalidate(&url);
+                        if !page_url.is_empty() {
+                            stream::cache_invalidate(&page_url);
+                        }
+                        if source != "yt-dlp"
+                            && !self.stream_fallback_tried.replace(true)
+                            && let Some(resolver) = self.resolver.borrow().as_ref()
+                            && resolver.resolve_ytdlp(url.clone()).is_some()
                         {
-                            let mut cache = self.stream_cache.borrow_mut();
-                            cache.remove(&url);
-                            if let Some(page_url) = page_url {
-                                cache.remove(&page_url);
-                            }
+                            warn!(%url, %reason, "fast stream failed in mpv, falling back to yt-dlp");
+                            self.pending_link.replace(Some(PendingLink::Resolving { site, url }));
+                            continue;
                         }
                         if let Some(overlay) = self.overlay.get() {
                             overlay
@@ -883,12 +898,18 @@ impl App {
     }
 
     fn open_link(&self, url: String) {
+        if self.playback.get().loaded {
+            self.send(PlayerCommand::Stop);
+        }
+        self.stream_fallback_tried.set(false);
+        self.open_started.set(Some(Instant::now()));
         let site = stream::Site::from_url(&url);
-        let cached = {
-            let mut cache = self.stream_cache.borrow_mut();
-            cache.retain(|_, entry| entry.cached_at.elapsed() < STREAM_CACHE_TTL);
-            cache.get(&url).map(|entry| entry.info.clone())
-        };
+        let cached = stream::cache_get(&url).or_else(|| {
+            (site == stream::Site::YouTube)
+                .then(|| stream::youtube::extract_video_id(&url))
+                .flatten()
+                .and_then(|id| stream::cache_get(&stream::youtube::canonical_url(&id)))
+        });
         if let Some(info) = cached {
             debug!(url, "using cached stream info");
             if let Some(resolver) = self.resolver.borrow().as_ref() {
@@ -946,7 +967,7 @@ impl App {
             }
             match resolved.result {
                 Ok(info) => {
-                    self.cache_stream(&resolved.url, &info);
+                    stream::cache_put(&resolved.url, &info);
                     self.apply_resolved_stream(resolved.url, info);
                 }
                 Err(ResolveError::Missing) => {
@@ -979,40 +1000,16 @@ impl App {
         }
     }
 
-    fn cache_stream(&self, requested_url: &str, info: &StreamInfo) {
-        let mut cache = self.stream_cache.borrow_mut();
-        cache.retain(|_, entry| entry.cached_at.elapsed() < STREAM_CACHE_TTL);
-        let now = Instant::now();
-        cache.insert(
-            requested_url.to_owned(),
-            CachedStream {
-                info: info.clone(),
-                cached_at: now,
-            },
-        );
-        if info.page_url != requested_url {
-            cache.insert(
-                info.page_url.clone(),
-                CachedStream {
-                    info: info.clone(),
-                    cached_at: now,
-                },
+    fn apply_resolved_stream(&self, requested_url: String, info: StreamInfo) {
+        if crate::core::perf::enabled()
+            && let Some(started) = self.open_started.take()
+        {
+            info!(
+                "[perf] open -> resolved ({}): {} ms",
+                info.source,
+                started.elapsed().as_millis()
             );
         }
-        while cache.len() > STREAM_CACHE_LIMIT {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.cached_at)
-                .map(|(key, _)| key.clone())
-            {
-                cache.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn apply_resolved_stream(&self, requested_url: String, info: StreamInfo) {
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().hide_toast();
             overlay.hud().set_site(stream::Site::from_url(&info.page_url));
@@ -1039,18 +1036,70 @@ impl App {
             let Some(chosen) = info.qualities.get(*quality) else {
                 return;
             };
-            info!("stream quality: {}", chosen.label);
+            info!("stream quality: {} (via {})", chosen.label, info.source);
+            let mut is_hls_vod = false;
+            let mut audio_only = false;
+            let (video_url, audio_url) = if let Some(master) = info.hls_master_url.as_deref() {
+                if chosen.kind == QualityKind::AudioOnly {
+                    audio_only = true;
+                    is_hls_vod = !info.is_live;
+                    (stream::proxy::local_hls(master, 360, None), None)
+                } else {
+                    let max_height = chosen.height.unwrap_or(0);
+                    is_hls_vod = !info.is_live;
+                    if is_hls_vod {
+                        let resume_at = start
+                            .or_else(|| {
+                                self.storage
+                                    .get()
+                                    .and_then(|s| s.resume_point(&info.page_url))
+                            })
+                            .unwrap_or(0.0);
+                        stream::proxy::prefetch_opening(master, max_height, None, resume_at);
+                    }
+                    (stream::proxy::local_hls(master, max_height, None), None)
+                }
+            } else if chosen.kind == QualityKind::VideoOnly
+                && let Some(audio) = info.audio.as_deref()
+            {
+                if stream::proxy::is_googlevideo_url(&chosen.url)
+                    && stream::proxy::is_googlevideo_url(audio)
+                {
+                    let v = stream::proxy::local_url(
+                        &chosen.url,
+                        chosen.content_length,
+                        chosen.mime.as_deref().unwrap_or("video/mp4"),
+                    );
+                    let a = stream::proxy::local_url(
+                        audio,
+                        info.audio_content_length,
+                        info.audio_mime.as_deref().unwrap_or("audio/mp4"),
+                    );
+                    (stream::proxy::edl_source(&v, &a), None)
+                } else {
+                    (chosen.url.clone(), Some(audio.to_owned()))
+                }
+            } else if stream::proxy::is_googlevideo_url(&chosen.url) {
+                let proxied = stream::proxy::local_url(
+                    &chosen.url,
+                    chosen.content_length,
+                    chosen.mime.as_deref().unwrap_or("video/mp4"),
+                );
+                (proxied, None)
+            } else {
+                (chosen.url.clone(), None)
+            };
             StreamLoad {
                 page_url: info.page_url.clone(),
-                video_url: chosen.url.clone(),
-                audio_url: (chosen.kind == QualityKind::VideoOnly)
-                    .then(|| info.audio.clone())
-                    .flatten(),
+                video_url,
+                audio_url,
                 title: info.title.clone(),
                 user_agent: info.user_agent.clone(),
                 referer: info.referer.clone(),
                 start,
                 live: info.is_live,
+                is_hls_vod,
+                audio_only,
             }
         };
         self.send(PlayerCommand::LoadStream(load));
@@ -1321,6 +1370,7 @@ impl App {
         };
         if overlay.hud().is_history_open() {
             self.history_thumb_timer.stop();
+            self.history_hover_timer.stop();
             overlay.hud().set_history_open(false);
         } else {
             self.refresh_history();
@@ -1403,7 +1453,37 @@ impl App {
         }
     }
 
+    fn hover_history(self: &Rc<Self>, index: usize) {
+        let Some(path) = self
+            .history
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
+        if stream::Site::from_url(&path) != stream::Site::YouTube
+            || stream::cache_get(&path).is_some()
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.history_hover_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(350),
+            move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(resolver) = app.resolver.borrow().as_ref() {
+                    resolver.prefetch(path.clone());
+                }
+            },
+        );
+    }
+
     fn pick_history(&self, index: usize) {
+        self.history_hover_timer.stop();
         let path = self
             .history
             .borrow()
@@ -1498,11 +1578,8 @@ fn format_history_item(
     }
 }
 
-/// Downloads a stream's cover thumbnail in the background via Windows' built-in `curl.exe`.
+/// Downloads a stream's cover thumbnail in the background via the pooled HTTP client.
 fn download_history_thumbnail(page_url: String, thumb_url: String) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let Some(dest) = storage::history_thumb_path(&page_url) else {
         return;
     };
@@ -1517,33 +1594,23 @@ fn download_history_thumbnail(page_url: String, thumb_url: String) {
             {
                 return;
             }
+            let Ok(bytes) = stream::http::get_bytes(&thumb_url, &[]) else {
+                return;
+            };
+            let valid_image = bytes.starts_with(&[0xFF, 0xD8])
+                || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+            if !valid_image {
+                return;
+            }
             let tmp = dest.with_extension("tmp");
-            let status = std::process::Command::new("curl.exe")
-                .args(["-fsSL", "--max-time", "8", "-o"])
-                .arg(&tmp)
-                .arg(&thumb_url)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            match status {
-                Ok(s) if s.success() && is_jpeg_file(&tmp) => {
-                    if std::fs::rename(&tmp, &dest).is_err() {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-                _ => {
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                if std::fs::rename(&tmp, &dest).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         });
-}
-
-fn is_jpeg_file(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 2];
-    file.read_exact(&mut magic).is_ok() && magic == [0xFF, 0xD8]
 }
 
 fn format_relative_time(elapsed_secs: i64) -> String {

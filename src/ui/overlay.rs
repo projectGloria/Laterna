@@ -38,6 +38,8 @@ pub struct Callbacks {
     pub history_pick: Box<dyn Fn(usize)>,
     /// Removes the history entry at this index.
     pub history_remove: Box<dyn Fn(usize)>,
+    /// Hovers the history entry at this index (used for stream prefetching).
+    pub history_hover: Box<dyn Fn(usize)>,
 }
 
 pub struct Overlay {
@@ -57,6 +59,7 @@ impl Overlay {
             history_toggle,
             history_pick,
             history_remove,
+            history_hover,
         } = callbacks;
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
@@ -121,6 +124,11 @@ impl Overlay {
         component.on_history_removed(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 history_remove(index);
+            }
+        });
+        component.on_history_hovered(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_hover(index);
             }
         });
         let hud = Hud::create(&component, send);
