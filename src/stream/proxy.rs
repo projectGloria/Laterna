@@ -25,6 +25,8 @@ const FRESH_URL_WAIT: Duration = Duration::from_secs(6);
 const MAX_PROXY_CONNS: usize = 64;
 const OPENING_SEGMENTS: usize = 3;
 const OPENING_LIMIT: usize = 32 << 20;
+const SEGMENT_CACHE_MAX_BYTES: usize = 256 << 20;
+const SEGMENT_CACHE_MAX_ITEM: usize = 16 << 20;
 
 const HLS: &str = "#hls";
 const PASS: &str = "#pass";
@@ -32,6 +34,57 @@ const PASS: &str = "#pass";
 type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct SegmentCache {
+    entries: HashMap<String, (Arc<[u8]>, String, u64)>,
+    bytes: usize,
+    seq: u64,
+}
+
+static SEGMENT_CACHE: Mutex<Option<SegmentCache>> = Mutex::new(None);
+
+fn segment_cache_get(url: &str) -> Option<(Arc<[u8]>, String)> {
+    let mut guard = SEGMENT_CACHE.lock();
+    let cache = guard.as_mut()?;
+    cache.seq += 1;
+    let seq = cache.seq;
+    let (body, mime, last_used) = cache.entries.get_mut(url)?;
+    *last_used = seq;
+    Some((body.clone(), mime.clone()))
+}
+
+fn segment_cache_put(url: &str, body: Arc<[u8]>, mime: String) {
+    segment_cache_put_with_limit(url, body, mime, SEGMENT_CACHE_MAX_BYTES);
+}
+
+fn segment_cache_put_with_limit(url: &str, body: Arc<[u8]>, mime: String, max_bytes: usize) {
+    if body.is_empty() || body.len() > SEGMENT_CACHE_MAX_ITEM || body.len() > max_bytes {
+        return;
+    }
+    let mut guard = SEGMENT_CACHE.lock();
+    let cache = guard.get_or_insert_with(SegmentCache::default);
+    if let Some((old, _, _)) = cache.entries.remove(url) {
+        cache.bytes = cache.bytes.saturating_sub(old.len());
+    }
+    while cache.bytes + body.len() > max_bytes {
+        let Some(oldest_key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, _, seq))| *seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some((removed, _, _)) = cache.entries.remove(&oldest_key) {
+            cache.bytes = cache.bytes.saturating_sub(removed.len());
+        }
+    }
+    cache.seq += 1;
+    let seq = cache.seq;
+    cache.bytes += body.len();
+    cache.entries.insert(url.to_owned(), (body, mime, seq));
+}
 
 pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
     const MAX_BYTES: usize = 2 << 20;
@@ -52,11 +105,23 @@ pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
     cache.push_back((url.to_owned(), text));
 }
 
+#[derive(Clone)]
+struct DiskKey {
+    video_id: String,
+    key: String,
+    time_range: Option<(f64, f64)>,
+}
+
+pub fn clear_memory_cache() {
+    *SEGMENT_CACHE.lock() = None;
+}
+
 struct Entry {
     url: String,
     len: Option<u64>,
     mime: String,
     added: Instant,
+    disk_key: Option<DiskKey>,
 }
 
 struct Proxy {
@@ -187,7 +252,13 @@ fn is_disallowed_host(u: &url::Url) -> bool {
     false
 }
 
-fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
+fn register(
+    p: &Proxy,
+    url: &str,
+    len: Option<u64>,
+    mime: &str,
+    disk_key: Option<DiskKey>,
+) -> u64 {
     let id = {
         let mut n = p.next.lock();
         *n += 1;
@@ -205,6 +276,7 @@ fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
             len,
             mime: sanitize_header_val(mime),
             added: Instant::now(),
+            disk_key,
         },
     );
     id
@@ -218,7 +290,7 @@ pub fn local_url(url: &str, len: Option<u64>, mime: &str) -> String {
     let Some(p) = proxy() else {
         return url.to_owned();
     };
-    let id = register(p, url, len, mime);
+    let id = register(p, url, len, mime, None);
     format!("{}/s/{id}", p.base())
 }
 
@@ -233,11 +305,16 @@ pub fn edl_source(video_url: &str, audio_url: &str) -> String {
 }
 
 /// Serves an HLS master playlist to mpv through the local proxy, selecting only the chosen variant.
-pub fn local_hls(url: &str, max_height: u32, audio: Option<&str>) -> String {
+pub fn local_hls(url: &str, max_height: u32, audio: Option<&str>, video_id: Option<&str>) -> String {
     let Some(p) = proxy() else {
         return url.to_owned();
     };
-    let id = register(p, url, None, HLS);
+    let disk_key = video_id.map(|vid| DiskKey {
+        video_id: vid.to_owned(),
+        key: String::new(),
+        time_range: None,
+    });
+    let id = register(p, url, None, HLS, disk_key);
     let mut out = format!("{}/h/{id}.m3u8?max={max_height}", p.base());
     if let Some(audio) = audio {
         out.push_str("&audio=");
@@ -349,16 +426,28 @@ pub fn select_master(text: &str, max_height: u32, audio_name: Option<&str>) -> O
     Some(out)
 }
 
-fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> String {
+fn rewrite_playlist(
+    p: &Proxy,
+    base: &str,
+    text: &str,
+    max_height: u32,
+    disk_key: Option<&DiskKey>,
+) -> String {
     let fragmented_mp4 = text
         .lines()
         .any(|line| line.trim_start().starts_with("#EXT-X-MAP:"));
-    let local = |u: &str, playlist: bool| -> String {
+    let is_master = text.contains("#EXT-X-STREAM-INF");
+    let is_vod_media = !is_master && text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST");
+    let local = |u: &str, playlist: bool, seg_disk: Option<DiskKey>| -> String {
         let Some(url) = playlist_url(base, u) else {
             return format!("{}/invalid", p.base());
         };
         if playlist {
-            format!("{}/h/{}.m3u8?max=0", p.base(), register(p, &url, None, HLS))
+            format!(
+                "{}/h/{}.m3u8?max=0",
+                p.base(),
+                register(p, &url, None, HLS, seg_disk)
+            )
         } else {
             let path = url.split(['?', '#']).next().unwrap_or(&url);
             let extension = path
@@ -380,7 +469,7 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
             format!(
                 "{}/p/{}.{ext}",
                 p.base(),
-                register(p, &url, None, PASS)
+                register(p, &url, None, PASS, seg_disk)
             )
         }
     };
@@ -399,25 +488,66 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
     let mut out = String::with_capacity(text.len());
     let mut skip_next_uri = false;
     let mut next_is_playlist = false;
+    let mut next_playlist_height: Option<u32> = None;
+    let mut pending_extinf: Option<f64> = None;
+    let mut cursor_secs = 0.0f64;
+    let mut seg_index = 0usize;
+    let media_dk = disk_key.filter(|dk| is_vod_media && !dk.key.is_empty());
+
     for line in lines {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
+        if t.starts_with("#EXTINF:") {
+            pending_extinf = t
+                .strip_prefix("#EXTINF:")
+                .and_then(|rest| rest.split(',').next())
+                .and_then(|d| d.trim().parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d > 0.0);
+        }
         if t.starts_with("#EXT-X-STREAM-INF") {
-            if any_fits && max_height > 0 && height_of(t).is_some_and(|h| h > max_height) {
+            let h = height_of(t);
+            if any_fits && max_height > 0 && h.is_some_and(|h| h > max_height) {
                 skip_next_uri = true;
                 continue;
             }
             next_is_playlist = true;
+            next_playlist_height = h;
         }
         if !t.starts_with('#') {
             if skip_next_uri {
                 skip_next_uri = false;
                 continue;
             }
-            out.push_str(&local(t, next_is_playlist));
+            let seg_disk = if next_is_playlist {
+                disk_key.map(|dk| {
+                    let h = next_playlist_height.unwrap_or(max_height);
+                    DiskKey {
+                        video_id: dk.video_id.clone(),
+                        key: format!("v{h}"),
+                        time_range: None,
+                    }
+                })
+            } else if let Some(dk) = media_dk {
+                let dur = pending_extinf.take().unwrap_or(0.0);
+                let time_range = (dk.key.starts_with('v') && dur > 0.0)
+                    .then_some((cursor_secs, cursor_secs + dur));
+                cursor_secs += dur;
+                let idx = seg_index;
+                seg_index += 1;
+                let ext = if fragmented_mp4 { "m4s" } else { "ts" };
+                Some(DiskKey {
+                    video_id: dk.video_id.clone(),
+                    key: format!("{}_s{idx:05}.{ext}", dk.key),
+                    time_range,
+                })
+            } else {
+                None
+            };
+            out.push_str(&local(t, next_is_playlist, seg_disk));
             next_is_playlist = false;
+            next_playlist_height = None;
             out.push('\n');
             continue;
         }
@@ -427,8 +557,23 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
                 let u = &rest[..j];
                 let playlist =
                     t.starts_with("#EXT-X-MEDIA") || t.starts_with("#EXT-X-I-FRAME-STREAM-INF");
+                let seg_disk = if playlist && t.starts_with("#EXT-X-MEDIA") {
+                    disk_key.map(|dk| DiskKey {
+                        video_id: dk.video_id.clone(),
+                        key: "a".to_owned(),
+                        time_range: None,
+                    })
+                } else if !playlist && t.starts_with("#EXT-X-MAP:") {
+                    media_dk.map(|dk| DiskKey {
+                        video_id: dk.video_id.clone(),
+                        key: format!("{}_init.mp4", dk.key),
+                        time_range: None,
+                    })
+                } else {
+                    None
+                };
                 out.push_str(&t[..i + 5]);
-                out.push_str(&local(u, playlist));
+                out.push_str(&local(u, playlist, seg_disk));
                 out.push_str(&rest[j..]);
                 out.push('\n');
                 continue;
@@ -466,6 +611,7 @@ fn serve_playlist(
     url: &str,
     max_height: u32,
     audio: Option<&str>,
+    disk_key: Option<&DiskKey>,
 ) -> std::io::Result<()> {
     let mut text = PLAYLISTS
         .lock()
@@ -508,7 +654,13 @@ fn serve_playlist(
         .contains("#EXT-X-STREAM-INF")
         .then(|| select_master(&text, max_height, audio))
         .flatten();
-    let body = rewrite_playlist(p, url, selected.as_deref().unwrap_or(&text), max_height);
+    let body = rewrite_playlist(
+        p,
+        url,
+        selected.as_deref().unwrap_or(&text),
+        max_height,
+        disk_key,
+    );
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -521,21 +673,55 @@ fn serve_playlist(
 fn serve_pass(
     conn: &mut TcpStream,
     url: &str,
+    disk_key: Option<&DiskKey>,
     range: Option<(u64, Option<u64>)>,
     head_only: bool,
 ) -> std::io::Result<()> {
-    if matches!(range, None | Some((0, None)))
-        && !head_only
-        && let Some((body, mime)) = take_opening(url)
-    {
-        let mime = sanitize_header_val(&mime);
-        write!(
-            conn,
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )?;
-        conn.write_all(&body)?;
-        return conn.flush();
+    if matches!(range, None | Some((0, None))) && !head_only {
+        if let Some((body, mime)) = segment_cache_get(url) {
+            let mime = sanitize_header_val(&mime);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            conn.write_all(&body)?;
+            return conn.flush();
+        }
+        if let Some(dk) = disk_key
+            && let Some(bytes) = super::disk_cache::read_segment(&dk.video_id, &dk.key)
+        {
+            let mime = if dk.key.ends_with(".ts") {
+                "video/MP2T"
+            } else {
+                "video/mp4"
+            };
+            segment_cache_put(url, Arc::from(bytes.as_slice()), mime.to_owned());
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )?;
+            conn.write_all(&bytes)?;
+            return conn.flush();
+        }
+        if let Some((body, mime)) = take_opening(url) {
+            segment_cache_put(url, body.clone(), mime.to_string());
+            if let Some(dk) = disk_key {
+                super::disk_cache::write_segment(&dk.video_id, &dk.key, &body);
+                if let Some((s, e)) = dk.time_range {
+                    super::disk_cache::record_time_range(&dk.video_id, s, e);
+                }
+            }
+            let mime = sanitize_header_val(&mime);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            conn.write_all(&body)?;
+            return conn.flush();
+        }
     }
 
     let Some(r) = open_pass(url, range) else {
@@ -551,18 +737,25 @@ fn serve_pass(
             .and_then(|v| v.to_str().ok())
             .map(sanitize_header_val)
     };
+    let content_type = hdr("content-type").unwrap_or_else(|| "application/octet-stream".into());
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
         if status == 206 {
             "Partial Content"
         } else {
             "OK"
         },
-        hdr("content-type").unwrap_or_else(|| "application/octet-stream".into())
     );
     let length = hdr("content-length");
     let can_have_body = status >= 200 && status != 204 && status != 304;
     let chunked = length.is_none() && can_have_body;
+    let capture_limit_ok = status == 200
+        && can_have_body
+        && matches!(range, None | Some((0, None)))
+        && length
+            .as_deref()
+            .and_then(|l| l.parse::<usize>().ok())
+            .is_none_or(|l| l <= SEGMENT_CACHE_MAX_ITEM);
     let (req_start, end) = range.unwrap_or((0, None));
     let stream_base = if status == 200 { 0 } else { req_start };
     let end = end.or_else(|| {
@@ -592,6 +785,7 @@ fn serve_pass(
     let mut resumes = 0u32;
     let mut buf = [0u8; 32 * 1024];
     let mut writer = std::io::BufWriter::with_capacity(buf.len() + 32, conn);
+    let mut captured = capture_limit_ok.then(Vec::new);
     loop {
         let n = match body.read(&mut buf) {
             Ok(0) => break,
@@ -625,11 +819,30 @@ fn serve_pass(
         }
         writer.flush()?;
         sent += n as u64;
+        if let Some(buf_cap) = captured.as_mut() {
+            if buf_cap.len() + n <= SEGMENT_CACHE_MAX_ITEM {
+                buf_cap.extend_from_slice(&buf[..n]);
+            } else {
+                captured = None;
+            }
+        }
     }
     if chunked {
         writer.write_all(b"0\r\n\r\n")?;
     }
-    writer.flush()
+    writer.flush()?;
+    if let Some(bytes) = captured
+        && !bytes.is_empty()
+    {
+        if let Some(dk) = disk_key {
+            super::disk_cache::write_segment(&dk.video_id, &dk.key, &bytes);
+            if let Some((s, e)) = dk.time_range {
+                super::disk_cache::record_time_range(&dk.video_id, s, e);
+            }
+        }
+        segment_cache_put(url, Arc::from(bytes), content_type);
+    }
+    Ok(())
 }
 
 fn open_pass(
@@ -730,9 +943,12 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
     };
-    let lookup = |rest: &str| -> Option<String> {
+    let lookup = |rest: &str| -> Option<(String, Option<DiskKey>)> {
         let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
-        p.streams.lock().get(&id).map(|e| e.url.clone())
+        p.streams
+            .lock()
+            .get(&id)
+            .map(|e| (e.url.clone(), e.disk_key.clone()))
     };
     if let Some(rest) = path.strip_prefix("/h/") {
         let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
@@ -744,7 +960,9 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         let max = param("max").and_then(|m| m.parse().ok()).unwrap_or(0);
         let audio = param("audio").map(urldecode);
         return match lookup(rest) {
-            Some(url) => serve_playlist(&mut conn, p, &url, max, audio.as_deref()),
+            Some((url, dk)) => {
+                serve_playlist(&mut conn, p, &url, max, audio.as_deref(), dk.as_ref())
+            }
             None => conn.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
@@ -752,7 +970,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     }
     if let Some(rest) = path.strip_prefix("/p/") {
         return match lookup(rest) {
-            Some(url) => serve_pass(&mut conn, &url, range, method == "HEAD"),
+            Some((url, dk)) => serve_pass(&mut conn, &url, dk.as_ref(), range, method == "HEAD"),
             None => conn.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
@@ -1222,7 +1440,7 @@ mod tests {
         let p = proxy().unwrap_or_else(|| panic!("proxy"));
         let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let url = format!("http://{addr}/data");
-        let id = register(p, &url, Some(total), "application/octet-stream");
+        let id = register(p, &url, Some(total), "application/octet-stream", None);
         let server = std::thread::spawn(move || {
             let (mut first, _) = upstream.accept().unwrap_or_else(|e| panic!("{e}"));
             first.set_read_timeout(Some(Duration::from_secs(3))).ok();
@@ -1277,5 +1495,22 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(result.len() - body, total as usize);
         assert!(result.ends_with(b"end"));
+    }
+
+    #[test]
+    fn segment_cache_retains_and_evicts_lru() {
+        *SEGMENT_CACHE.lock() = None;
+        let a = Arc::<[u8]>::from(vec![1u8; 6]);
+        let b = Arc::<[u8]>::from(vec![2u8; 6]);
+        let c = Arc::<[u8]>::from(vec![3u8; 6]);
+        segment_cache_put_with_limit("https://example.com/a.m4s", a, "video/mp4".into(), 12);
+        segment_cache_put_with_limit("https://example.com/b.m4s", b, "video/mp4".into(), 12);
+        // Touch `a` so `b` becomes least-recently-used.
+        assert!(segment_cache_get("https://example.com/a.m4s").is_some());
+        segment_cache_put_with_limit("https://example.com/c.m4s", c, "video/mp4".into(), 12);
+        assert!(segment_cache_get("https://example.com/a.m4s").is_some());
+        assert!(segment_cache_get("https://example.com/b.m4s").is_none());
+        assert!(segment_cache_get("https://example.com/c.m4s").is_some());
+        *SEGMENT_CACHE.lock() = None;
     }
 }

@@ -11,6 +11,8 @@ pub struct StreamInfo {
     /// The page, which the watch history is keyed by.
     pub page_url: String,
     pub title: String,
+    pub channel: Option<String>,
+    pub channel_id: Option<String>,
     pub is_live: bool,
     /// Best first. Video qualities come before "Audio only".
     pub qualities: Vec<Quality>,
@@ -103,9 +105,22 @@ impl StreamInfo {
         if qualities.is_empty() {
             return Err("yt-dlp found nothing playable".into());
         }
+        let page_url = text(video, "webpage_url").unwrap_or(url).to_owned();
+        let channel = text(video, "channel")
+            .or_else(|| text(video, "uploader"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| channel_from_live_url(&page_url));
+        let channel_id = text(video, "channel_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Ok(Self {
-            page_url: text(video, "webpage_url").unwrap_or(url).to_owned(),
+            page_url,
             title: text(video, "title").unwrap_or(url).to_owned(),
+            channel,
+            channel_id,
             is_live: video.get("is_live").and_then(Value::as_bool) == Some(true),
             qualities,
             audio,
@@ -136,6 +151,24 @@ impl StreamInfo {
             .or_else(|| videos().next_back())
             .map_or(0, |(index, _)| index)
     }
+}
+
+/// Extracts the streamer handle from `twitch.tv/<name>` or `kick.com/<name>` when metadata omits it.
+pub fn channel_from_live_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host != "twitch.tv" && host != "kick.com" {
+        return None;
+    }
+    let seg = parsed.path_segments()?.find(|s| !s.is_empty())?;
+    if matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "directory" | "videos" | "clips" | "categories" | "search" | "settings"
+    ) {
+        return None;
+    }
+    Some(seg.to_owned())
 }
 
 fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

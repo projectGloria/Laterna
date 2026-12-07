@@ -86,6 +86,12 @@ export struct MenuRow {
     checked: bool,
 }
 
+// One cached/buffered time interval on the seekbar, in seconds.
+export struct CacheRange {
+    start: float,
+    end: float,
+}
+
 // One entry in the Watch History overlay.
 export struct HistoryItem {
     title: string,
@@ -95,12 +101,19 @@ export struct HistoryItem {
     site-id: int,
     thumbnail: image,
     has-thumbnail: bool,
+    cache-size: string,
 }
 
 component HistoryRow inherits TouchArea {
     in property <HistoryItem> entry;
     in property <float> ui-scale: 1.0;
+    in property <bool> selected: false;
+    in property <bool> editable: true;
+    in property <bool> show-personal-move: false;
     callback removed();
+    callback edited();
+    callback moved-personal();
+    callback cleared-cache();
     callback hovered();
     changed has-hover => {
         if (self.has-hover) {
@@ -118,13 +131,19 @@ component HistoryRow inherits TouchArea {
         : entry.site-id == 9 ? #0066dc
         : #ffffff80;
 
-    height: 68px * self.ui-scale;
+    property <bool> has-cache-btn: self.editable && self.entry.cache-size != "";
+
+    height: 76px * self.ui-scale;
     mouse-cursor: pointer;
 
     Rectangle {
-        background: root.has-hover || remove-btn.has-hover ? #1b1e26 : #12141a;
+        background: root.selected ? #232733
+            : (root.has-hover || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover) ? #1b1e26
+            : #12141a;
         border-width: 1px;
-        border-color: root.has-hover || remove-btn.has-hover ? #ffffff26 : #ffffff0e;
+        border-color: root.selected ? #ffffff48
+            : (root.has-hover || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover) ? #ffffff26
+            : #ffffff0e;
         clip: true;
 
         // Left brand accent stripe
@@ -134,15 +153,15 @@ component HistoryRow inherits TouchArea {
             width: 3px;
             height: parent.height;
             background: root.accent;
-            opacity: root.has-hover ? 1.0 : 0.65;
+            opacity: root.selected || root.has-hover ? 1.0 : 0.65;
         }
 
-        // 16:9 thumbnail box with fallback site/file icon and progress bar
+        // 16:9 thumbnail box with fallback site/file icon and progress bar (no corner badge)
         thumb-box := Rectangle {
             x: 10px * root.ui-scale;
             y: (parent.height - self.height) / 2;
-            width: 96px * root.ui-scale;
-            height: 54px * root.ui-scale;
+            width: 112px * root.ui-scale;
+            height: 63px * root.ui-scale;
             background: #0a0b0e;
             border-width: 1px;
             border-color: #ffffff18;
@@ -160,36 +179,20 @@ component HistoryRow inherits TouchArea {
             SiteIcon {
                 visible: !root.entry.has-thumbnail && root.entry.site-id > 0;
                 site-id: root.entry.site-id;
-                width: 24px * root.ui-scale;
-                height: 24px * root.ui-scale;
+                width: 26px * root.ui-scale;
+                height: 26px * root.ui-scale;
             }
 
             Path {
                 visible: !root.entry.has-thumbnail && root.entry.site-id == 0;
-                width: 20px * root.ui-scale;
-                height: 20px * root.ui-scale;
+                width: 22px * root.ui-scale;
+                height: 22px * root.ui-scale;
                 viewbox-width: 16;
                 viewbox-height: 16;
                 fill: transparent;
                 stroke: #ffffff60;
                 stroke-width: 1.4px;
                 commands: "M 1.5 3 H 14.5 V 13 H 1.5 Z M 6.5 5.8 L 10.5 8 L 6.5 10.2 Z";
-            }
-
-            // Compact site badge in the top-left corner over the thumbnail
-            Rectangle {
-                visible: root.entry.has-thumbnail && root.entry.site-id > 0;
-                x: 3px;
-                y: 3px;
-                width: 18px * root.ui-scale;
-                height: 18px * root.ui-scale;
-                background: #0d0e11d8;
-
-                SiteIcon {
-                    site-id: root.entry.site-id;
-                    width: 12px * root.ui-scale;
-                    height: 12px * root.ui-scale;
-                }
             }
 
             // Playback progress bar along the bottom edge of the thumbnail
@@ -211,31 +214,75 @@ component HistoryRow inherits TouchArea {
             }
         }
 
+        property <length> right-reserve: (root.editable
+            ? (root.show-personal-move ? (root.has-cache-btn ? 228px : 202px) : (root.has-cache-btn ? 202px : 176px))
+            : 122px) * root.ui-scale;
+
         Text {
-            x: 118px * root.ui-scale;
-            y: 13px * root.ui-scale;
-            width: max(parent.width - self.x - 122px * root.ui-scale, 0px);
+            x: 134px * root.ui-scale;
+            y: 15px * root.ui-scale;
+            width: max(parent.width - self.x - right-reserve, 0px);
             text: root.entry.title;
             overflow: elide;
             color: #ffffff;
-            font-size: max(13px * root.ui-scale, 11px);
+            font-size: max(13.5px * root.ui-scale, 11px);
         }
 
-        Text {
-            x: 118px * root.ui-scale;
-            y: 35px * root.ui-scale;
-            width: max(parent.width - self.x - 122px * root.ui-scale, 0px);
-            text: root.entry.subtitle;
-            overflow: elide;
-            color: #ffffff78;
-            font-size: max(10.5px * root.ui-scale, 9.5px);
+        // Inline site icon before source & channel metadata
+        HorizontalLayout {
+            x: 134px * root.ui-scale;
+            y: 41px * root.ui-scale;
+            width: max(parent.width - self.x - right-reserve, 0px);
+            height: 18px * root.ui-scale;
+            spacing: 5px * root.ui-scale;
+            alignment: start;
+
+            Rectangle {
+                visible: root.entry.site-id > 0;
+                width: 13px * root.ui-scale;
+                height: parent.height;
+
+                SiteIcon {
+                    site-id: root.entry.site-id;
+                    width: 13px * root.ui-scale;
+                    height: 13px * root.ui-scale;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            Text {
+                vertical-alignment: center;
+                text: root.entry.subtitle;
+                overflow: elide;
+                color: #ffffff88;
+                font-size: max(11px * root.ui-scale, 9.5px);
+            }
+
+            Rectangle {
+                visible: root.entry.cache-size != "";
+                width: cache-pill-text.preferred-width + 10px * root.ui-scale;
+                height: 16px * root.ui-scale;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                background: #5cb8ff22;
+                border-width: 1px;
+                border-color: #5cb8ff45;
+
+                cache-pill-text := Text {
+                    text: root.entry.cache-size;
+                    color: #5cb8ff;
+                    font-size: max(9.5px * root.ui-scale, 8.5px);
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
         }
 
         Text {
             visible: root.entry.time-text != "";
-            x: parent.width - 116px * root.ui-scale;
+            x: parent.width - right-reserve + 4px * root.ui-scale;
             y: 0;
-            width: 80px * root.ui-scale;
+            width: 104px * root.ui-scale;
             height: parent.height;
             vertical-alignment: center;
             horizontal-alignment: right;
@@ -244,7 +291,95 @@ component HistoryRow inherits TouchArea {
             font-size: max(11px * root.ui-scale, 9.5px);
         }
 
+        clear-cache-btn := TouchArea {
+            visible: root.has-cache-btn;
+            x: parent.width - (root.show-personal-move ? 110px : 84px) * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.cleared-cache();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: clear-cache-btn.has-hover ? #5cb8ff2c : transparent;
+            }
+
+            // Trash / clear cached segments icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: clear-cache-btn.has-hover ? #5cb8ff : (root.has-hover ? #5cb8ffa0 : #5cb8ff55);
+                stroke-width: 1.4px;
+                commands: "M 2 3.5 H 10 M 4.5 3.5 V 2 H 7.5 V 3.5 M 3.2 3.5 L 3.7 10.2 H 8.3 L 8.8 3.5";
+            }
+        }
+
+        move-btn := TouchArea {
+            visible: root.editable && root.show-personal-move;
+            x: parent.width - 84px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.moved-personal();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: move-btn.has-hover ? #ffffff20 : transparent;
+            }
+
+            // Lock icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: move-btn.has-hover ? #ffffff : (root.has-hover ? #ffffff88 : #ffffff30);
+                stroke-width: 1.4px;
+                commands: "M 2.5 5.5 H 9.5 V 10.5 H 2.5 Z M 4 5.5 V 3.8 A 2 2 0 0 1 8 3.8 V 5.5";
+            }
+        }
+
+        edit-btn := TouchArea {
+            visible: root.editable;
+            x: parent.width - 58px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.edited();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: edit-btn.has-hover ? #ffffff20 : transparent;
+            }
+
+            // Pencil icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: edit-btn.has-hover ? #ffffff : (root.has-hover ? #ffffff88 : #ffffff30);
+                stroke-width: 1.4px;
+                commands: "M 2 10 L 2.5 7.5 L 8.2 1.8 L 10.2 3.8 L 4.5 9.5 Z";
+            }
+        }
+
         remove-btn := TouchArea {
+            visible: root.editable;
             x: parent.width - 32px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -374,9 +509,38 @@ export component OverlayWindow inherits Window {
     // Qualities, audio and subtitle tracks. The menu button shows only when there are some.
     in property <[MenuRow]> menu-rows;
     in-out property <bool> menu-open;
-    // Watch history overlay entries and visibility.
+    // Watch history / Personal history overlay entries and visibility.
     in property <[HistoryItem]> history-items;
     in-out property <bool> history-open;
+    in property <int> history-selected: 0;
+    in-out property <length> history-scroll-y: 0px;
+    in property <bool> history-is-personal;
+    in property <bool> private-mode-active;
+    in property <string> total-cache-text;
+    // Smart search (Ctrl+F) overlay.
+    in-out property <bool> search-open;
+    in property <string> search-query;
+    in property <[HistoryItem]> search-items;
+    in property <int> search-selected: 0;
+    in-out property <length> search-scroll-y: 0px;
+    // YouTube channel latest videos (Ctrl+G) overlay.
+    in-out property <bool> channel-open;
+    in property <string> channel-name;
+    in property <bool> channel-loading;
+    in property <string> channel-error;
+    in property <[HistoryItem]> channel-items;
+    in property <int> channel-selected: 0;
+    in-out property <length> channel-scroll-y: 0px;
+    // Personal history password modal (Ctrl+N).
+    in-out property <bool> password-open;
+    in property <string> password-title;
+    in property <string> password-masked;
+    in property <string> password-error;
+    // Edit history item modal.
+    in-out property <bool> edit-open;
+    in property <string> edit-title;
+    in property <image> edit-thumb;
+    in property <bool> edit-has-thumb;
     // Active video resolution badge (e.g. "1080p", "4K"), empty when there is no video.
     in property <string> quality-label;
     // Active playback speed label (e.g. "1×", "1.5×") and whether it differs from 1×.
@@ -388,6 +552,8 @@ export component OverlayWindow inherits Window {
     in property <string> cache-text;
     // Buffered seconds ahead of current position (0 for local/uncached media).
     in property <float> cache-duration;
+    // Merged cached time ranges (in seconds) across the current media.
+    in property <[CacheRange]> cache-ranges;
     // Whether prev/next playlist items exist.
     in property <bool> has-playlist;
     // Whether clicking total time shows remaining time ("-M:SS") instead of total duration.
@@ -440,6 +606,22 @@ export component OverlayWindow inherits Window {
     callback history-picked(index: int);
     callback history-removed(index: int);
     callback history-hovered(index: int);
+    callback history-edited(index: int);
+    callback history-moved-personal(index: int);
+    callback history-toggle-private-mode();
+    callback history-clear-cache(index: int);
+    callback history-clear-all-cache();
+    callback history-closed();
+    callback search-picked(index: int);
+    callback search-closed();
+    callback channel-picked(index: int);
+    callback channel-hovered(index: int);
+    callback channel-closed();
+    callback password-closed();
+    callback edit-pick-thumb();
+    callback edit-reset-thumb();
+    callback edit-save();
+    callback edit-cancel();
     // The pointer is over the seekbar, at this fraction of it.
     callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
@@ -927,22 +1109,32 @@ export component OverlayWindow inherits Window {
                 Rectangle {
                     height: max(4px * bar.s, 3px);
                     border-radius: self.height / 2;
-                    background: #ffffff38;
-
-                    // Cached / buffered range ahead of playback position on network streams.
-                    Rectangle {
-                        visible: root.duration > 0 && root.cache-duration > 0;
-                        x: 0;
-                        width: parent.width * clamp((root.position + root.cache-duration) / max(root.duration, 0.001), 0, 1);
-                        border-radius: parent.border-radius;
-                        background: #ffffff80;
-                    }
+                    background: #ffffff2e;
+                    clip: true;
 
                     Rectangle {
                         x: 0;
                         width: parent.width * seek.shown;
                         border-radius: parent.border-radius;
-                        background: white;
+                        background: #ffffffc8;
+                    }
+
+                    // Cached / buffered segments (all disjoint ranges retained across seeks).
+                    for range in root.cache-ranges : Rectangle {
+                        visible: root.duration > 0 && range.end > range.start;
+                        x: parent.width * clamp(range.start / max(root.duration, 0.001), 0, 1);
+                        width: parent.width * max(clamp(range.end / max(root.duration, 0.001), 0, 1) - clamp(range.start / max(root.duration, 0.001), 0, 1), 0);
+                        border-radius: parent.border-radius;
+                        background: #5cb8ff78;
+                    }
+
+                    // Fallback single range when demuxer-cache-state ranges aren't available yet.
+                    Rectangle {
+                        visible: root.cache-ranges.length == 0 && root.duration > 0 && root.cache-duration > 0;
+                        x: 0;
+                        width: parent.width * clamp((root.position + root.cache-duration) / max(root.duration, 0.001), 0, 1);
+                        border-radius: parent.border-radius;
+                        background: #5cb8ff78;
                     }
                 }
 
@@ -1313,13 +1505,13 @@ export component OverlayWindow inherits Window {
             }
         }
 
-        // Watch History overlay (Ctrl+H or History button), styled with sharp corner brackets.
+        // Watch History / Personal History overlay (Ctrl+H / Ctrl+N), styled with sharp corner brackets.
         history-backdrop := TouchArea {
             visible: root.history-open;
             width: 100%;
             height: 100%;
             clicked => {
-                root.history-open = false;
+                root.history-closed();
             }
 
             Rectangle {
@@ -1333,8 +1525,8 @@ export component OverlayWindow inherits Window {
                 property <length> header-h: 46px * self.s;
                 property <length> pad: 14px * self.s;
 
-                width: clamp(parent.width * 0.62, min(320px, parent.width - 24px), 760px);
-                height: clamp(parent.height * 0.72, min(220px, parent.height - 48px), 580px);
+                width: clamp(parent.width * 0.80, min(420px, parent.width - 24px), 1080px);
+                height: clamp(parent.height * 0.84, min(280px, parent.height - 40px), 780px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 background: #0d0e11f5;
@@ -1342,15 +1534,15 @@ export component OverlayWindow inherits Window {
                 // Keeps clicks inside the card from dismissing the backdrop.
                 TouchArea { }
 
-                // 4 sharp L-shaped corner brackets matching the status card.
-                Rectangle { x: 0; y: 0; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
-                Rectangle { x: 0; y: 0; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
-                Rectangle { x: parent.width - history-card.arm; y: 0; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
-                Rectangle { x: parent.width - history-card.stroke; y: 0; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
-                Rectangle { x: 0; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
-                Rectangle { x: 0; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
-                Rectangle { x: parent.width - history-card.arm; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: #ffffffb0; }
-                Rectangle { x: parent.width - history-card.stroke; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: #ffffffb0; }
+                // 4 sharp L-shaped corner brackets
+                Rectangle { x: 0; y: 0; width: history-card.arm; height: history-card.stroke; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: 0; y: 0; width: history-card.stroke; height: history-card.arm; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: parent.width - history-card.arm; y: 0; width: history-card.arm; height: history-card.stroke; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: parent.width - history-card.stroke; y: 0; width: history-card.stroke; height: history-card.arm; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: parent.width - history-card.arm; y: parent.height - history-card.stroke; width: history-card.arm; height: history-card.stroke; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
+                Rectangle { x: parent.width - history-card.stroke; y: parent.height - history-card.arm; width: history-card.stroke; height: history-card.arm; background: root.history-is-personal ? #c4a0ff : #ffffffb0; }
 
                 // Header
                 Text {
@@ -1358,10 +1550,64 @@ export component OverlayWindow inherits Window {
                     y: 0;
                     height: history-card.header-h;
                     vertical-alignment: center;
-                    text: "WATCH HISTORY";
+                    text: root.history-is-personal ? "PERSONAL HISTORY" : "WATCH HISTORY";
                     color: #ffffff;
                     font-size: max(13px * history-card.s, 11px);
                     letter-spacing: 1px;
+                }
+
+                // Clear all video cache button
+                clear-all-cache-btn := TouchArea {
+                    visible: root.total-cache-text != "";
+                    x: parent.width - (root.history-is-personal ? 242px : 104px) * history-card.s - self.width;
+                    y: (history-card.header-h - self.height) / 2;
+                    width: clear-all-label.preferred-width + 16px * history-card.s;
+                    height: 22px * history-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.history-clear-all-cache();
+                    }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: #5cb8ff50;
+                        background: clear-all-cache-btn.has-hover ? #5cb8ff28 : #5cb8ff12;
+
+                        clear-all-label := Text {
+                            text: root.total-cache-text;
+                            color: #7cc6ff;
+                            font-size: max(9.5px * history-card.s, 8.5px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                // Private Mode toggle when viewing Personal History
+                private-mode-btn := TouchArea {
+                    visible: root.history-is-personal;
+                    x: parent.width - 236px * history-card.s;
+                    y: (history-card.header-h - self.height) / 2;
+                    width: 130px * history-card.s;
+                    height: 22px * history-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.history-toggle-private-mode();
+                    }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: root.private-mode-active ? #c4a0ff : #ffffff24;
+                        background: root.private-mode-active ? #c4a0ff28 : (private-mode-btn.has-hover ? #ffffff18 : #ffffff0c);
+
+                        Text {
+                            text: root.private-mode-active ? "PRIVATE MODE: ON" : "PRIVATE MODE: OFF";
+                            color: root.private-mode-active ? #e0ccff : #ffffff98;
+                            font-size: max(9.5px * history-card.s, 8.5px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
                 }
 
                 Rectangle {
@@ -1374,7 +1620,7 @@ export component OverlayWindow inherits Window {
                     background: #ffffff0c;
 
                     Text {
-                        text: "Ctrl+H";
+                        text: root.history-is-personal ? "Ctrl+N" : "Ctrl+H";
                         color: #ffffff80;
                         font-size: max(9.5px * history-card.s, 8.5px);
                         vertical-alignment: center;
@@ -1389,7 +1635,7 @@ export component OverlayWindow inherits Window {
                     height: 28px * history-card.s;
                     mouse-cursor: pointer;
                     clicked => {
-                        root.history-open = false;
+                        root.history-closed();
                     }
 
                     Rectangle {
@@ -1426,7 +1672,7 @@ export component OverlayWindow inherits Window {
                     height: parent.height - history-card.header-h;
                     vertical-alignment: center;
                     horizontal-alignment: center;
-                    text: "No watch history yet";
+                    text: root.history-is-personal ? "Personal history is empty" : "No watch history yet";
                     color: #ffffff60;
                     font-size: max(13px * history-card.s, 11px);
                 }
@@ -1440,6 +1686,7 @@ export component OverlayWindow inherits Window {
                     height: max(parent.height - history-card.header-h - 20px * history-card.s, 0px);
                     content-width: self.width;
                     content-height: history-list.preferred-height;
+                    content-y <=> root.history-scroll-y;
 
                     history-list := VerticalLayout {
                         width: parent.width;
@@ -1448,15 +1695,591 @@ export component OverlayWindow inherits Window {
                         for item[index] in root.history-items: HistoryRow {
                             entry: item;
                             ui-scale: history-card.s;
+                            selected: index == root.history-selected;
+                            editable: true;
+                            show-personal-move: !root.history-is-personal;
                             clicked => {
                                 root.history-picked(index);
                             }
                             removed => {
                                 root.history-removed(index);
                             }
+                            edited => {
+                                root.history-edited(index);
+                            }
+                            moved-personal => {
+                                root.history-moved-personal(index);
+                            }
+                            cleared-cache => {
+                                root.history-clear-cache(index);
+                            }
                             hovered => {
                                 root.history-hovered(index);
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smart Search overlay (Ctrl+F)
+        search-backdrop := TouchArea {
+            visible: root.search-open;
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.search-closed();
+            }
+
+            Rectangle {
+                background: #00000088;
+            }
+
+            search-card := Rectangle {
+                property <float> s: root.ui-scale;
+                property <length> arm: 16px * self.s;
+                property <length> stroke: max(2px * self.s, 1.5px);
+                property <length> pad: 14px * self.s;
+                property <length> input-h: 48px * self.s;
+
+                width: clamp(parent.width * 0.74, min(380px, parent.width - 24px), 920px);
+                height: clamp(parent.height * 0.76, min(260px, parent.height - 40px), 680px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0d0e11f5;
+
+                TouchArea { }
+
+                Rectangle { x: 0; y: 0; width: search-card.arm; height: search-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: 0; width: search-card.stroke; height: search-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - search-card.arm; y: 0; width: search-card.arm; height: search-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - search-card.stroke; y: 0; width: search-card.stroke; height: search-card.arm; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - search-card.stroke; width: search-card.arm; height: search-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - search-card.arm; width: search-card.stroke; height: search-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - search-card.arm; y: parent.height - search-card.stroke; width: search-card.arm; height: search-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - search-card.stroke; y: parent.height - search-card.arm; width: search-card.stroke; height: search-card.arm; background: #ffffffb0; }
+
+                // Search input bar
+                Rectangle {
+                    x: search-card.pad;
+                    y: search-card.pad;
+                    width: parent.width - 2 * search-card.pad;
+                    height: search-card.input-h;
+                    background: #141720;
+                    border-width: 1px;
+                    border-color: #ffffff28;
+
+                    Path {
+                        x: 14px * search-card.s;
+                        y: (parent.height - self.height) / 2;
+                        width: 14px * search-card.s;
+                        height: 14px * search-card.s;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: transparent;
+                        stroke: #ffffff80;
+                        stroke-width: 1.6px;
+                        commands: "M 7 12 A 5 5 0 1 0 7 2 A 5 5 0 1 0 7 12 Z M 11 11 L 14.5 14.5";
+                    }
+
+                    Text {
+                        x: 38px * search-card.s;
+                        y: 0;
+                        width: parent.width - 104px * search-card.s;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: root.search-query == ""
+                            ? "Search channels, live streamers, or titles..."
+                            : root.search-query + "|";
+                        overflow: elide;
+                        color: root.search-query == "" ? #ffffff50 : #ffffff;
+                        font-size: max(14px * search-card.s, 11.5px);
+                    }
+
+                    Rectangle {
+                        x: parent.width - 58px * search-card.s;
+                        y: (parent.height - self.height) / 2;
+                        width: 46px * search-card.s;
+                        height: 20px * search-card.s;
+                        border-width: 1px;
+                        border-color: #ffffff24;
+                        background: #ffffff0c;
+
+                        Text {
+                            text: "Ctrl+F";
+                            color: #ffffff80;
+                            font-size: max(9.5px * search-card.s, 8.5px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.search-items.length == 0;
+                    y: search-card.pad + search-card.input-h;
+                    width: parent.width;
+                    height: parent.height - search-card.pad - search-card.input-h;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: root.search-query == "" ? "Type to search watch history" : "No matching channels or videos";
+                    color: #ffffff60;
+                    font-size: max(13px * search-card.s, 11px);
+                }
+
+                Flickable {
+                    visible: root.search-items.length > 0;
+                    x: search-card.pad;
+                    y: search-card.pad + search-card.input-h + 10px * search-card.s;
+                    width: parent.width - 2 * search-card.pad;
+                    height: max(parent.height - search-card.pad * 2 - search-card.input-h - 10px * search-card.s, 0px);
+                    content-width: self.width;
+                    content-height: search-list.preferred-height;
+                    content-y <=> root.search-scroll-y;
+
+                    search-list := VerticalLayout {
+                        width: parent.width;
+                        spacing: 6px * search-card.s;
+
+                        for item[index] in root.search-items: HistoryRow {
+                            entry: item;
+                            ui-scale: search-card.s;
+                            selected: index == root.search-selected;
+                            editable: false;
+                            clicked => {
+                                root.search-picked(index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // YouTube Channel Latest Videos overlay (Ctrl+G)
+        channel-backdrop := TouchArea {
+            visible: root.channel-open;
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.channel-closed();
+            }
+
+            Rectangle {
+                background: #00000088;
+            }
+
+            channel-card := Rectangle {
+                property <float> s: root.ui-scale;
+                property <length> arm: 16px * self.s;
+                property <length> stroke: max(2px * self.s, 1.5px);
+                property <length> header-h: 46px * self.s;
+                property <length> pad: 14px * self.s;
+
+                width: clamp(parent.width * 0.80, min(420px, parent.width - 24px), 1080px);
+                height: clamp(parent.height * 0.84, min(280px, parent.height - 40px), 780px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0d0e11f5;
+
+                TouchArea { }
+
+                Rectangle { x: 0; y: 0; width: channel-card.arm; height: channel-card.stroke; background: #ff0033cc; }
+                Rectangle { x: 0; y: 0; width: channel-card.stroke; height: channel-card.arm; background: #ff0033cc; }
+                Rectangle { x: parent.width - channel-card.arm; y: 0; width: channel-card.arm; height: channel-card.stroke; background: #ff0033cc; }
+                Rectangle { x: parent.width - channel-card.stroke; y: 0; width: channel-card.stroke; height: channel-card.arm; background: #ff0033cc; }
+                Rectangle { x: 0; y: parent.height - channel-card.stroke; width: channel-card.arm; height: channel-card.stroke; background: #ff0033cc; }
+                Rectangle { x: 0; y: parent.height - channel-card.arm; width: channel-card.stroke; height: channel-card.arm; background: #ff0033cc; }
+                Rectangle { x: parent.width - channel-card.arm; y: parent.height - channel-card.stroke; width: channel-card.arm; height: channel-card.stroke; background: #ff0033cc; }
+                Rectangle { x: parent.width - channel-card.stroke; y: parent.height - channel-card.arm; width: channel-card.stroke; height: channel-card.arm; background: #ff0033cc; }
+
+                Text {
+                    x: channel-card.pad + 4px;
+                    y: 0;
+                    width: parent.width - 150px * channel-card.s;
+                    height: channel-card.header-h;
+                    vertical-alignment: center;
+                    text: root.channel-name == "" ? "CHANNEL LATEST VIDEOS" : "CHANNEL · " + root.channel-name;
+                    overflow: elide;
+                    color: #ffffff;
+                    font-size: max(13px * channel-card.s, 11px);
+                    letter-spacing: 0.8px;
+                }
+
+                Rectangle {
+                    x: parent.width - 96px * channel-card.s;
+                    y: (channel-card.header-h - self.height) / 2;
+                    width: 48px * channel-card.s;
+                    height: 20px * channel-card.s;
+                    border-width: 1px;
+                    border-color: #ffffff24;
+                    background: #ffffff0c;
+
+                    Text {
+                        text: "Ctrl+G";
+                        color: #ffffff80;
+                        font-size: max(9.5px * channel-card.s, 8.5px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                channel-close-btn := TouchArea {
+                    x: parent.width - 38px * channel-card.s;
+                    y: (channel-card.header-h - self.height) / 2;
+                    width: 28px * channel-card.s;
+                    height: 28px * channel-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.channel-closed();
+                    }
+
+                    Rectangle {
+                        border-radius: 3px;
+                        background: channel-close-btn.has-hover ? #ffffff20 : transparent;
+                    }
+
+                    Path {
+                        width: 10px * channel-card.s;
+                        height: 10px * channel-card.s;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        fill: transparent;
+                        stroke: channel-close-btn.has-hover ? #ffffff : #ffffffa0;
+                        stroke-width: 1.5px;
+                        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                    }
+                }
+
+                Rectangle {
+                    x: channel-card.pad;
+                    y: channel-card.header-h;
+                    width: parent.width - 2 * channel-card.pad;
+                    height: 1px;
+                    background: #ffffff18;
+                }
+
+                Text {
+                    visible: root.channel-loading || root.channel-error != "" || root.channel-items.length == 0;
+                    y: channel-card.header-h;
+                    width: parent.width;
+                    height: parent.height - channel-card.header-h;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: root.channel-loading ? "Fetching latest videos..."
+                        : root.channel-error != "" ? root.channel-error
+                        : "No videos found";
+                    color: root.channel-error != "" ? #e06c6c : #ffffff70;
+                    font-size: max(13px * channel-card.s, 11px);
+                }
+
+                Flickable {
+                    visible: !root.channel-loading && root.channel-error == "" && root.channel-items.length > 0;
+                    x: channel-card.pad;
+                    y: channel-card.header-h + 10px * channel-card.s;
+                    width: parent.width - 2 * channel-card.pad;
+                    height: max(parent.height - channel-card.header-h - 20px * channel-card.s, 0px);
+                    content-width: self.width;
+                    content-height: channel-list.preferred-height;
+                    content-y <=> root.channel-scroll-y;
+
+                    channel-list := VerticalLayout {
+                        width: parent.width;
+                        spacing: 6px * channel-card.s;
+
+                        for item[index] in root.channel-items: HistoryRow {
+                            entry: item;
+                            ui-scale: channel-card.s;
+                            selected: index == root.channel-selected;
+                            editable: false;
+                            clicked => {
+                                root.channel-picked(index);
+                            }
+                            hovered => {
+                                root.channel-hovered(index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Password Prompt modal (Ctrl+N)
+        password-backdrop := TouchArea {
+            visible: root.password-open;
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.password-closed();
+            }
+
+            Rectangle {
+                background: #00000090;
+            }
+
+            pw-card := Rectangle {
+                property <float> s: root.ui-scale;
+                property <length> arm: 14px * self.s;
+                property <length> stroke: max(2px * self.s, 1.5px);
+
+                width: min(390px * self.s, parent.width - 24px);
+                height: 186px * self.s;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0d0e11f8;
+
+                TouchArea { }
+
+                Rectangle { x: 0; y: 0; width: pw-card.arm; height: pw-card.stroke; background: #c4a0ff; }
+                Rectangle { x: 0; y: 0; width: pw-card.stroke; height: pw-card.arm; background: #c4a0ff; }
+                Rectangle { x: parent.width - pw-card.arm; y: 0; width: pw-card.arm; height: pw-card.stroke; background: #c4a0ff; }
+                Rectangle { x: parent.width - pw-card.stroke; y: 0; width: pw-card.stroke; height: pw-card.arm; background: #c4a0ff; }
+                Rectangle { x: 0; y: parent.height - pw-card.stroke; width: pw-card.arm; height: pw-card.stroke; background: #c4a0ff; }
+                Rectangle { x: 0; y: parent.height - pw-card.arm; width: pw-card.stroke; height: pw-card.arm; background: #c4a0ff; }
+                Rectangle { x: parent.width - pw-card.arm; y: parent.height - pw-card.stroke; width: pw-card.arm; height: pw-card.stroke; background: #c4a0ff; }
+                Rectangle { x: parent.width - pw-card.stroke; y: parent.height - pw-card.arm; width: pw-card.stroke; height: pw-card.arm; background: #c4a0ff; }
+
+                Text {
+                    x: 18px * pw-card.s;
+                    y: 16px * pw-card.s;
+                    text: root.password-title;
+                    color: #ffffff;
+                    font-size: max(13px * pw-card.s, 11px);
+                    letter-spacing: 1px;
+                }
+
+                Rectangle {
+                    x: 18px * pw-card.s;
+                    y: 52px * pw-card.s;
+                    width: parent.width - 36px * pw-card.s;
+                    height: 40px * pw-card.s;
+                    background: #141720;
+                    border-width: 1px;
+                    border-color: root.password-error != "" ? #e06c6c : #c4a0ff60;
+
+                    Text {
+                        x: 12px * pw-card.s;
+                        width: parent.width - 24px * pw-card.s;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: root.password-masked == "" ? "Type password..." : root.password-masked + "|";
+                        color: root.password-masked == "" ? #ffffff45 : #ffffff;
+                        font-size: max(15px * pw-card.s, 12px);
+                    }
+                }
+
+                Text {
+                    visible: root.password-error != "";
+                    x: 18px * pw-card.s;
+                    y: 102px * pw-card.s;
+                    width: parent.width - 36px * pw-card.s;
+                    text: root.password-error;
+                    color: #e06c6c;
+                    font-size: max(11px * pw-card.s, 10px);
+                }
+
+                Text {
+                    x: 18px * pw-card.s;
+                    y: parent.height - 34px * pw-card.s;
+                    text: "Enter to confirm · Esc to cancel";
+                    color: #ffffff60;
+                    font-size: max(10.5px * pw-card.s, 9.5px);
+                }
+            }
+        }
+
+        // Edit History Item modal (Title & Thumbnail)
+        edit-backdrop := TouchArea {
+            visible: root.edit-open;
+            width: 100%;
+            height: 100%;
+            clicked => {
+                root.edit-cancel();
+            }
+
+            Rectangle {
+                background: #00000090;
+            }
+
+            edit-card := Rectangle {
+                property <float> s: root.ui-scale;
+                property <length> arm: 14px * self.s;
+                property <length> stroke: max(2px * self.s, 1.5px);
+
+                width: min(500px * self.s, parent.width - 24px);
+                height: 290px * self.s;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0d0e11f8;
+
+                TouchArea { }
+
+                Rectangle { x: 0; y: 0; width: edit-card.arm; height: edit-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: 0; width: edit-card.stroke; height: edit-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - edit-card.arm; y: 0; width: edit-card.arm; height: edit-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - edit-card.stroke; y: 0; width: edit-card.stroke; height: edit-card.arm; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - edit-card.stroke; width: edit-card.arm; height: edit-card.stroke; background: #ffffffb0; }
+                Rectangle { x: 0; y: parent.height - edit-card.arm; width: edit-card.stroke; height: edit-card.arm; background: #ffffffb0; }
+                Rectangle { x: parent.width - edit-card.arm; y: parent.height - edit-card.stroke; width: edit-card.arm; height: edit-card.stroke; background: #ffffffb0; }
+                Rectangle { x: parent.width - edit-card.stroke; y: parent.height - edit-card.arm; width: edit-card.stroke; height: edit-card.arm; background: #ffffffb0; }
+
+                Text {
+                    x: 18px * edit-card.s;
+                    y: 16px * edit-card.s;
+                    text: "EDIT HISTORY ITEM";
+                    color: #ffffff;
+                    font-size: max(13px * edit-card.s, 11px);
+                    letter-spacing: 1px;
+                }
+
+                // Title input
+                Rectangle {
+                    x: 18px * edit-card.s;
+                    y: 48px * edit-card.s;
+                    width: parent.width - 36px * edit-card.s;
+                    height: 38px * edit-card.s;
+                    background: #141720;
+                    border-width: 1px;
+                    border-color: #ffffff30;
+
+                    Text {
+                        x: 12px * edit-card.s;
+                        width: parent.width - 24px * edit-card.s;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: root.edit-title + "|";
+                        overflow: elide;
+                        color: #ffffff;
+                        font-size: max(13px * edit-card.s, 11px);
+                    }
+                }
+
+                // Thumbnail preview
+                Rectangle {
+                    x: 18px * edit-card.s;
+                    y: 102px * edit-card.s;
+                    width: 160px * edit-card.s;
+                    height: 90px * edit-card.s;
+                    background: #0a0b0e;
+                    border-width: 1px;
+                    border-color: #ffffff20;
+                    clip: true;
+
+                    Image {
+                        visible: root.edit-has-thumb;
+                        width: 100%;
+                        height: 100%;
+                        source: root.edit-thumb;
+                        image-fit: cover;
+                    }
+
+                    Text {
+                        visible: !root.edit-has-thumb;
+                        width: parent.width;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        text: "No thumbnail";
+                        color: #ffffff50;
+                        font-size: max(11px * edit-card.s, 9.5px);
+                    }
+                }
+
+                pick-thumb-btn := TouchArea {
+                    x: 194px * edit-card.s;
+                    y: 106px * edit-card.s;
+                    width: 150px * edit-card.s;
+                    height: 32px * edit-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.edit-pick-thumb();
+                    }
+
+                    Rectangle {
+                        background: pick-thumb-btn.has-hover ? #ffffff28 : #ffffff14;
+                        border-width: 1px;
+                        border-color: #ffffff24;
+
+                        Text {
+                            text: "Change Thumbnail...";
+                            color: #ffffff;
+                            font-size: max(11.5px * edit-card.s, 10px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                reset-thumb-btn := TouchArea {
+                    x: 194px * edit-card.s;
+                    y: 148px * edit-card.s;
+                    width: 150px * edit-card.s;
+                    height: 32px * edit-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.edit-reset-thumb();
+                    }
+
+                    Rectangle {
+                        background: reset-thumb-btn.has-hover ? #e06c6c30 : #ffffff0c;
+                        border-width: 1px;
+                        border-color: #ffffff1c;
+
+                        Text {
+                            text: "Reset Thumbnail";
+                            color: #ffffffc0;
+                            font-size: max(11.5px * edit-card.s, 10px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                cancel-edit-btn := TouchArea {
+                    x: parent.width - 196px * edit-card.s;
+                    y: parent.height - 48px * edit-card.s;
+                    width: 84px * edit-card.s;
+                    height: 32px * edit-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.edit-cancel();
+                    }
+
+                    Rectangle {
+                        background: cancel-edit-btn.has-hover ? #ffffff20 : #ffffff0e;
+                        border-width: 1px;
+                        border-color: #ffffff20;
+
+                        Text {
+                            text: "Cancel";
+                            color: #ffffffd0;
+                            font-size: max(12px * edit-card.s, 10px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                save-edit-btn := TouchArea {
+                    x: parent.width - 102px * edit-card.s;
+                    y: parent.height - 48px * edit-card.s;
+                    width: 84px * edit-card.s;
+                    height: 32px * edit-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.edit-save();
+                    }
+
+                    Rectangle {
+                        background: save-edit-btn.has-hover ? #2ecc8750 : #2ecc8730;
+                        border-width: 1px;
+                        border-color: #2ecc8780;
+
+                        Text {
+                            text: "Save";
+                            color: #ffffff;
+                            font-size: max(12px * edit-card.s, 10px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
                         }
                     }
                 }

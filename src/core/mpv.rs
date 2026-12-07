@@ -96,6 +96,7 @@ pub enum PlayerCommand {
     PlaylistNext,
     SetSpeed(f64),
     CycleRepeat,
+    SetPersonalMode(bool),
     Quit,
 }
 
@@ -105,6 +106,8 @@ pub struct StreamLoad {
     /// Played next to a video-only `video_url`.
     pub audio_url: Option<String>,
     pub title: String,
+    pub channel: Option<String>,
+    pub channel_id: Option<String>,
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     /// Where to start. `None` resumes from the history, unless the stream is live.
@@ -114,6 +117,8 @@ pub struct StreamLoad {
     pub is_hls_vod: bool,
     /// Audio-only quality selected on an HLS stream (disables video track).
     pub audio_only: bool,
+    pub is_personal: bool,
+    pub initial_cache_ranges: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +170,8 @@ pub enum PlayerEvent {
     Repeat(RepeatMode),
     /// Network demuxer cache duration in seconds, or `None` for local/uncached media.
     CacheDuration(Option<f64>),
+    /// Merged cached time ranges `(start, end)` in seconds across the current media.
+    CacheRanges(Vec<(f64, f64)>),
     /// Whether the playlist has more than one item (enables prev/next buttons).
     HasPlaylist(bool),
     /// Opening or playing a file/stream failed.
@@ -402,9 +409,6 @@ const ID_CACHE_DURATION: u64 = 9;
 const ID_CACHE_TIME: u64 = 10;
 const ID_CACHE_STATE: u64 = 11;
 
-const BACK_CACHE_SIZE: &str = "8MiB";
-const SEEK_DISK_CACHE_LIMIT: u64 = 64 * 1024 * 1024;
-
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
 
@@ -428,11 +432,18 @@ enum Event {
     CacheTime(Option<f64>),
     CacheState {
         ranges: Vec<(f64, f64)>,
-        disk_bytes: u64,
     },
     Property(PlayerEvent),
     QueueOverflow,
     Other,
+}
+
+struct StreamMeta {
+    video_url: String,
+    page_url: String,
+    channel: Option<String>,
+    channel_id: Option<String>,
+    is_personal: bool,
 }
 
 /// Owns the `mpv_handle`. Dropping it destroys the player.
@@ -454,8 +465,10 @@ struct Mpv<'a> {
     current: RefCell<Option<Current>>,
     /// Where the file being loaded resumes, reported once it has loaded.
     resuming: Cell<Option<f64>>,
-    /// The stream being loaded or played, as the URL mpv plays and the page it came from.
-    stream: RefCell<Option<(String, String)>>,
+    /// The stream being loaded or played.
+    stream: RefCell<Option<StreamMeta>>,
+    /// Whether newly opened items should be recorded to Personal History.
+    personal_mode: Cell<bool>,
     /// Local file path whose folder playlist should be populated once playback starts.
     pending_playlist: RefCell<Option<String>>,
     /// Timing for `LATERNA_PERF=1` (`("open"|"seek", Instant)`).
@@ -463,15 +476,18 @@ struct Mpv<'a> {
     current_pos: Cell<f64>,
     cache_time: Cell<f64>,
     cache_ranges: RefCell<Vec<(f64, f64)>>,
+    cached_ranges_union: RefCell<Vec<(f64, f64)>>,
+    cache_ranges_sent: Cell<Option<Instant>>,
     is_network_stream: Cell<bool>,
     is_live_stream: Cell<bool>,
-    seek_cache_target: Cell<Option<(f64, f64)>>,
-    seek_disk_bytes: Cell<u64>,
 }
 
 struct Current {
     path: String,
     title: Option<String>,
+    channel: Option<String>,
+    channel_id: Option<String>,
+    is_personal: bool,
     /// The last known position. `None` until playback has started.
     position: Option<f64>,
     duration: Option<f64>,
@@ -522,15 +538,16 @@ impl<'a> Mpv<'a> {
             current: RefCell::new(None),
             resuming: Cell::new(None),
             stream: RefCell::new(None),
+            personal_mode: Cell::new(false),
             pending_playlist: RefCell::new(None),
             perf_timing: Cell::new(None),
             current_pos: Cell::new(0.0),
             cache_time: Cell::new(0.0),
             cache_ranges: RefCell::new(Vec::new()),
+            cached_ranges_union: RefCell::new(Vec::new()),
+            cache_ranges_sent: Cell::new(None),
             is_network_stream: Cell::new(false),
             is_live_stream: Cell::new(false),
-            seek_cache_target: Cell::new(None),
-            seek_disk_bytes: Cell::new(0),
         };
         Ok((mpv, wake))
     }
@@ -595,9 +612,9 @@ impl<'a> Mpv<'a> {
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
             (c"cache", c"yes"),
-            (c"demuxer-max-bytes", c"24MiB"),
-            (c"demuxer-max-back-bytes", c"8MiB"),
-            (c"demuxer-readahead-secs", c"20"),
+            (c"demuxer-max-bytes", c"512MiB"),
+            (c"demuxer-max-back-bytes", c"512MiB"),
+            (c"demuxer-readahead-secs", c"120"),
             (c"hr-seek", c"yes"),
             (c"force-seekable", c"yes"),
             (c"audio-client-name", c"Laterna"),
@@ -729,24 +746,6 @@ impl<'a> Mpv<'a> {
         self.check(&what, code)
     }
 
-    fn set_property_async_string(&self, name: &CStr, value: &str) {
-        let Ok(cval) = CString::new(value) else {
-            return;
-        };
-        let mut ptr: *const c_char = cval.as_ptr();
-        // SAFETY: MPV_FORMAT_STRING reads a `const char*`, which mpv copies during the call.
-        let code = unsafe {
-            (self.api.set_property_async)(
-                self.ctx,
-                0,
-                name.as_ptr(),
-                ffi::MPV_FORMAT_STRING,
-                (&raw mut ptr).cast(),
-            )
-        };
-        let _ = self.check(&format!("async property {}={value}", name.to_string_lossy()), code);
-    }
-
     /// Reads a property into `out`. `None` means unavailable or failed; failures are logged.
     ///
     /// # Safety
@@ -839,6 +838,10 @@ impl<'a> Mpv<'a> {
                 self.pending_playlist.replace(None);
                 self.save_progress();
                 self.reset_stream_cache_state(true, stream.live);
+                if !stream.live && !stream.initial_cache_ranges.is_empty() {
+                    *self.cached_ranges_union.borrow_mut() = stream.initial_cache_ranges.clone();
+                    self.events.send(PlayerEvent::CacheRanges(stream.initial_cache_ranges));
+                }
                 let resume = match stream.start {
                     _ if stream.live => None,
                     Some(start) => Some(start),
@@ -856,7 +859,10 @@ impl<'a> Mpv<'a> {
                     options.push(option("referrer", referer));
                 }
                 if !stream.live {
-                    options.push("cache-secs=40".to_owned());
+                    options.push("cache-secs=120".to_owned());
+                    options.push("cache-on-disk=yes".to_owned());
+                } else {
+                    options.push("cache-on-disk=no".to_owned());
                 }
                 if stream.is_hls_vod {
                     options.push("demuxer-lavf-analyzeduration=0.8".to_owned());
@@ -872,8 +878,13 @@ impl<'a> Mpv<'a> {
                     stream.page_url,
                     resume_text(resume)
                 );
-                self.stream
-                    .replace(Some((stream.video_url.clone(), stream.page_url)));
+                self.stream.replace(Some(StreamMeta {
+                    video_url: stream.video_url.clone(),
+                    page_url: stream.page_url,
+                    channel: stream.channel,
+                    channel_id: stream.channel_id,
+                    is_personal: stream.is_personal || self.personal_mode.get(),
+                }));
                 // Only a resume from the history is announced, not a change of quality.
                 let announce = if stream.start.is_some() { None } else { resume };
                 self.load(&stream.video_url, &options.join(","), announce);
@@ -934,7 +945,6 @@ impl<'a> Mpv<'a> {
                 if current > 0.0 || self.file_loaded.get() {
                     let target = (current + f64::from(seconds)).max(0.0);
                     let mode = self.seek_mode_for(target);
-                    self.maybe_retain_back_cache(target);
                     let _ = self.seek(&format!("{target:.3}"), mode);
                 } else {
                     let _ = self.seek(&seconds.to_string(), "relative");
@@ -943,7 +953,6 @@ impl<'a> Mpv<'a> {
             PlayerCommand::SeekAbsolute(seconds) => {
                 let target = seconds.max(0.0);
                 let mode = self.seek_mode_for(target);
-                self.maybe_retain_back_cache(target);
                 let _ = self.seek(&format!("{target:.3}"), mode);
             }
             PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
@@ -984,6 +993,9 @@ impl<'a> Mpv<'a> {
                 let _ = self.command_async(&["set", "loop-file", loop_file]);
                 let _ = self.command_async(&["set", "loop-playlist", loop_playlist]);
                 self.events.send(PlayerEvent::Repeat(next));
+            }
+            PlayerCommand::SetPersonalMode(on) => {
+                self.personal_mode.set(on);
             }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
@@ -1131,10 +1143,11 @@ impl<'a> Mpv<'a> {
         self.current_pos.set(0.0);
         self.cache_time.set(0.0);
         self.cache_ranges.borrow_mut().clear();
+        self.cached_ranges_union.borrow_mut().clear();
+        self.cache_ranges_sent.set(None);
         self.is_network_stream.set(is_network);
         self.is_live_stream.set(is_live);
-        self.set_seek_cache_target(None);
-        self.seek_disk_bytes.set(0);
+        self.events.send(PlayerEvent::CacheRanges(Vec::new()));
     }
 
     fn seek_mode_for(&self, target: f64) -> &'static str {
@@ -1147,44 +1160,6 @@ impl<'a> Mpv<'a> {
             self.cache_time.get(),
             &ranges,
         )
-    }
-
-    fn maybe_retain_back_cache(&self, target: f64) {
-        let current = self.current_pos.get();
-        if (target < current || self.seek_cache_target.get().is_some())
-            && self.file_loaded.get()
-            && self.is_network_stream.get()
-            && !self.is_live_stream.get()
-            && self.seek_disk_bytes.get() < SEEK_DISK_CACHE_LIMIT
-        {
-            let ranges = self.cache_ranges.borrow();
-            let end = ranges
-                .iter()
-                .filter(|&&(start, _)| start > target)
-                .map(|&(_, end)| end)
-                .chain(self.seek_cache_target.get().map(|(_, end)| end))
-                .fold(target, f64::max);
-            drop(ranges);
-            self.set_seek_cache_target((target < end).then_some((target, end)));
-        }
-    }
-
-    fn set_seek_cache_target(&self, target: Option<(f64, f64)>) {
-        if self.seek_cache_target.get().is_some() != target.is_some() {
-            self.set_property_async_string(
-                c"file-local-options/demuxer-max-back-bytes",
-                if target.is_some() {
-                    "12MiB"
-                } else {
-                    BACK_CACHE_SIZE
-                },
-            );
-            self.set_property_async_string(
-                c"file-local-options/cache-on-disk",
-                if target.is_some() { "yes" } else { "no" },
-            );
-        }
-        self.seek_cache_target.set(target);
     }
 
     fn on_time_pos(&self, position: Option<f64>) {
@@ -1226,9 +1201,12 @@ impl<'a> Mpv<'a> {
             Progress {
                 path: current.path.clone(),
                 title: current.title.clone(),
+                channel: current.channel.clone(),
+                channel_id: current.channel_id.clone(),
                 position,
                 duration: current.duration,
                 ended: false,
+                is_personal: current.is_personal,
             }
         };
         self.storage.save_progress(Progress { ended, ..progress });
@@ -1326,13 +1304,19 @@ impl<'a> Mpv<'a> {
             }
             Event::FileLoaded => {
                 self.file_loaded.set(true);
-                let path = self.get_string(c"path").map(|path| {
-                    // A stream is known by its page.
-                    match &*self.stream.borrow() {
-                        Some((url, page)) if *url == path => page.clone(),
-                        _ => path,
-                    }
-                });
+                let raw_path = self.get_string(c"path");
+                let (path, channel, channel_id, is_personal) = match raw_path {
+                    Some(path) => match &*self.stream.borrow() {
+                        Some(meta) if meta.video_url == path => (
+                            Some(meta.page_url.clone()),
+                            meta.channel.clone(),
+                            meta.channel_id.clone(),
+                            meta.is_personal,
+                        ),
+                        _ => (Some(path), None, None, self.personal_mode.get()),
+                    },
+                    None => (None, None, None, false),
+                };
                 match path {
                     Some(path) => {
                         let title = self.get_string(c"media-title");
@@ -1340,6 +1324,9 @@ impl<'a> Mpv<'a> {
                         self.current.replace(Some(Current {
                             path: path.clone(),
                             title: title.clone(),
+                            channel: channel.clone(),
+                            channel_id: channel_id.clone(),
+                            is_personal,
                             position: None,
                             duration: None,
                             saved: Instant::now(),
@@ -1348,9 +1335,12 @@ impl<'a> Mpv<'a> {
                         self.storage.save_progress(Progress {
                             path,
                             title,
+                            channel,
+                            channel_id,
                             position: 0.0,
                             duration: self.get_double(c"duration"),
                             ended: false,
+                            is_personal,
                         });
                     }
                     None => error!("could not read the path of the loaded file"),
@@ -1376,7 +1366,10 @@ impl<'a> Mpv<'a> {
                 self.file_loaded.set(false);
                 self.seeking.set(false);
                 self.cache_sent.set(None);
+                self.cached_ranges_union.borrow_mut().clear();
+                self.cache_ranges_sent.set(None);
                 self.events.send(PlayerEvent::CacheDuration(None));
+                self.events.send(PlayerEvent::CacheRanges(Vec::new()));
                 self.events.send(PlayerEvent::VideoResolution(None));
                 self.events.send(PlayerEvent::FileLoaded(false));
                 if reason == ffi::MPV_END_FILE_REASON_ERROR {
@@ -1420,19 +1413,24 @@ impl<'a> Mpv<'a> {
             Event::CacheTime(time) => {
                 self.cache_time.set(time.unwrap_or(0.0));
             }
-            Event::CacheState { ranges, disk_bytes } => {
-                self.seek_disk_bytes.set(self.seek_disk_bytes.get().max(disk_bytes));
-                if let Some((from, end)) = self.seek_cache_target.get() {
-                    let filled = ranges
-                        .iter()
-                        .filter(|&&(a, b)| a <= from && from <= b)
-                        .map(|&(_, b)| b)
-                        .fold(from, f64::max);
-                    let target = (filled < end && self.seek_disk_bytes.get() < SEEK_DISK_CACHE_LIMIT)
-                        .then_some((filled, end));
-                    self.set_seek_cache_target(target);
+            Event::CacheState { ranges } => {
+                *self.cache_ranges.borrow_mut() = ranges.clone();
+                if self.is_network_stream.get() {
+                    let merged = if self.is_live_stream.get() {
+                        merge_cache_ranges(&[], &ranges)
+                    } else {
+                        merge_cache_ranges(&self.cached_ranges_union.borrow(), &ranges)
+                    };
+                    *self.cached_ranges_union.borrow_mut() = merged.clone();
+                    let due = self
+                        .cache_ranges_sent
+                        .get()
+                        .is_none_or(|sent| sent.elapsed() >= CACHE_INTERVAL);
+                    if due {
+                        self.cache_ranges_sent.set(Some(Instant::now()));
+                        self.events.send(PlayerEvent::CacheRanges(merged));
+                    }
                 }
-                *self.cache_ranges.borrow_mut() = ranges;
             }
             Event::Property(event) => {
                 let paused = match &event {
@@ -1790,12 +1788,29 @@ unsafe fn parse_cache_state(node: &ffi::MpvNode) -> Option<Event> {
                 (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
             })
             .collect();
-        let disk_bytes = node_map_field(node, b"file-cache-bytes")
-            .filter(|n| n.format == ffi::MPV_FORMAT_INT64)
-            .and_then(|n| u64::try_from(n.u.int64).ok())
-            .unwrap_or(0);
-        Some(Event::CacheState { ranges, disk_bytes })
+        Some(Event::CacheState { ranges })
     }
+}
+
+fn merge_cache_ranges(existing: &[(f64, f64)], incoming: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut all: Vec<(f64, f64)> = existing
+        .iter()
+        .chain(incoming.iter())
+        .copied()
+        .filter(|&(a, b)| a.is_finite() && b.is_finite() && a >= 0.0 && b > a)
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1 + 1.0
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
 }
 
 /// # Safety
@@ -1908,5 +1923,13 @@ mod tests {
             choose_seek_mode(300.0, 10.0, true, false, 30.0, &[(0.0, 30.0)]),
             "absolute+keyframes"
         );
+    }
+
+    #[test]
+    fn merges_overlapping_and_disjoint_cache_ranges() {
+        let existing = vec![(0.0, 45.0), (120.0, 160.0)];
+        let incoming = vec![(45.5, 90.0), (150.0, 180.0), (300.0, 320.0)];
+        let merged = merge_cache_ranges(&existing, &incoming);
+        assert_eq!(merged, vec![(0.0, 90.0), (120.0, 180.0), (300.0, 320.0)]);
     }
 }

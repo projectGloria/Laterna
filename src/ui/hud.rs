@@ -12,7 +12,7 @@ use slint::{
 };
 use tracing::{debug, warn};
 
-use super::generated::{HistoryItem, MenuRow, OverlayWindow};
+use super::generated::{CacheRange, HistoryItem, MenuRow, OverlayWindow};
 use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
 use crate::stream::Site;
@@ -53,6 +53,8 @@ pub struct Hud {
     paused: Cell<bool>,
     speed: Cell<f64>,
     history_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
+    search_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
+    channel_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
 }
 
 impl Hud {
@@ -71,6 +73,8 @@ impl Hud {
             paused: Cell::new(false),
             speed: Cell::new(1.0),
             history_model: RefCell::new(None),
+            search_model: RefCell::new(None),
+            channel_model: RefCell::new(None),
         });
 
         let weak = Rc::downgrade(&hud);
@@ -282,6 +286,19 @@ impl Hud {
         }
     }
 
+    pub fn set_cache_ranges(&self, ranges: &[(f64, f64)]) {
+        if let Some(component) = self.component.upgrade() {
+            let items: Vec<CacheRange> = ranges
+                .iter()
+                .map(|&(start, end)| CacheRange {
+                    start: start as f32,
+                    end: end as f32,
+                })
+                .collect();
+            component.set_cache_ranges(ModelRc::new(VecModel::from(items)));
+        }
+    }
+
     pub fn set_has_playlist(&self, has_playlist: bool) {
         if let Some(component) = self.component.upgrade() {
             component.set_has_playlist(has_playlist);
@@ -355,12 +372,6 @@ impl Hud {
         }
     }
 
-    pub fn is_history_open(&self) -> bool {
-        self.component
-            .upgrade()
-            .is_some_and(|component| component.get_history_open())
-    }
-
     pub fn set_history(&self, items: Vec<HistoryItem>) {
         if let Some(component) = self.component.upgrade() {
             let model = Rc::new(VecModel::from(items));
@@ -375,18 +386,151 @@ impl Hud {
         }
     }
 
-    pub fn set_history_open(&self, open: bool) {
+    pub fn set_history_open(&self, open: bool, personal: bool, private_mode: bool) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+                component.set_history_is_personal(personal);
+                component.set_private_mode_active(private_mode);
+            }
+            component.set_history_open(open);
+        }
+    }
+
+    pub fn set_private_mode_active(&self, active: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_private_mode_active(active);
+        }
+    }
+
+    pub fn set_total_cache_text(&self, text: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_total_cache_text(text.into());
+        }
+    }
+
+    pub fn set_history_selected(&self, index: usize) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_history_selected(index as i32);
+            let scroll = ensure_visible_scroll(
+                index,
+                component.get_history_scroll_y(),
+                &component,
+                0.84,
+                780.0,
+                46.0,
+            );
+            component.set_history_scroll_y(scroll);
+        }
+    }
+
+    pub fn set_search_open(&self, open: bool) {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
             }
-            component.set_history_open(open);
+            component.set_search_open(open);
+        }
+    }
+
+    pub fn set_search_query(&self, query: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_search_query(query.into());
+        }
+    }
+
+    pub fn set_search_items(&self, items: Vec<HistoryItem>) {
+        if let Some(component) = self.component.upgrade() {
+            let model = Rc::new(VecModel::from(items));
+            self.search_model.replace(Some(Rc::clone(&model)));
+            component.set_search_items(ModelRc::from(model));
+        }
+    }
+
+    pub fn set_search_selected(&self, index: usize) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_search_selected(index as i32);
+            let scroll = ensure_visible_scroll(
+                index,
+                component.get_search_scroll_y(),
+                &component,
+                0.76,
+                680.0,
+                62.0,
+            );
+            component.set_search_scroll_y(scroll);
+        }
+    }
+
+    pub fn set_channel_open(&self, open: bool, name: &str, loading: bool, error: &str) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+            }
+            component.set_channel_name(name.into());
+            component.set_channel_loading(loading);
+            component.set_channel_error(error.into());
+            component.set_channel_open(open);
+        }
+    }
+
+    pub fn set_channel_items(&self, items: Vec<HistoryItem>) {
+        if let Some(component) = self.component.upgrade() {
+            let model = Rc::new(VecModel::from(items));
+            self.channel_model.replace(Some(Rc::clone(&model)));
+            component.set_channel_items(ModelRc::from(model));
+        }
+    }
+
+    pub fn update_channel_item(&self, index: usize, item: HistoryItem) {
+        if let Some(model) = self.channel_model.borrow().as_ref() {
+            slint::Model::set_row_data(model.as_ref(), index, item);
+        }
+    }
+
+    pub fn set_channel_selected(&self, index: usize) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_channel_selected(index as i32);
+            let scroll = ensure_visible_scroll(
+                index,
+                component.get_channel_scroll_y(),
+                &component,
+                0.84,
+                780.0,
+                46.0,
+            );
+            component.set_channel_scroll_y(scroll);
+        }
+    }
+
+    pub fn set_password_prompt(&self, open: bool, title: &str, masked: &str, error: &str) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+            }
+            component.set_password_title(title.into());
+            component.set_password_masked(masked.into());
+            component.set_password_error(error.into());
+            component.set_password_open(open);
+        }
+    }
+
+    pub fn set_edit_modal(&self, open: bool, title: &str, thumb: Option<Image>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_edit_title(title.into());
+            component.set_edit_has_thumb(thumb.is_some());
+            component.set_edit_thumb(thumb.unwrap_or_default());
+            component.set_edit_open(open);
         }
     }
 
     pub fn close_popups(&self) {
         if let Some(component) = self.component.upgrade() {
             component.set_history_open(false);
+            component.set_search_open(false);
+            component.set_channel_open(false);
+            component.set_password_open(false);
+            component.set_edit_open(false);
             component.set_menu_open(false);
         }
     }
@@ -500,6 +644,37 @@ impl Hud {
         component.set_duration(self.duration.get().unwrap_or(0.0) as f32);
         // Without a file, mpv isn't paused either.
         component.set_playing(position.is_some() && !self.paused.get());
+    }
+}
+
+fn ensure_visible_scroll(
+    index: usize,
+    current_viewport_y: f32,
+    component: &OverlayWindow,
+    card_height_frac: f32,
+    card_max_height: f32,
+    header_px: f32,
+) -> f32 {
+    let scale = component.window().scale_factor().max(1.0);
+    let phys = component.window().size();
+    let win_w = phys.width as f32 / scale;
+    let win_h = phys.height as f32 / scale;
+    let ui_scale = (win_w / 1280.0).min(win_h / 720.0).clamp(0.72, 1.25);
+    let card_h = (win_h * card_height_frac)
+        .max((win_h - 40.0).min(280.0))
+        .min(card_max_height);
+    let viewport_h = (card_h - (header_px + 20.0) * ui_scale).max(76.0);
+    let row_step = 82.0 * ui_scale; // 76px row + 6px spacing
+    let item_top = index as f32 * row_step;
+    let item_bottom = item_top + 76.0 * ui_scale;
+    // Slint Flickable.viewport-y is <= 0 (negative scroll offset).
+    let scroll_top = -current_viewport_y;
+    if item_top < scroll_top {
+        -item_top
+    } else if item_bottom > scroll_top + viewport_h {
+        -(item_bottom - viewport_h)
+    } else {
+        current_viewport_y
     }
 }
 

@@ -19,17 +19,20 @@ const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
 const FINISHED_MARGIN_MAX_SECONDS: f64 = 120.0;
 /// The schema version this build writes, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Where playback of a file stands.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     pub path: String,
     pub title: Option<String>,
+    pub channel: Option<String>,
+    pub channel_id: Option<String>,
     pub position: f64,
     pub duration: Option<f64>,
     /// Playback reached the end.
     pub ended: bool,
+    pub is_personal: bool,
 }
 
 /// One row of the watch history.
@@ -37,10 +40,13 @@ pub struct Progress {
 pub struct HistoryEntry {
     pub path: String,
     pub title: Option<String>,
+    pub channel: Option<String>,
+    pub channel_id: Option<String>,
     pub position: Option<f64>,
     pub duration: Option<f64>,
     /// Unix timestamp in seconds.
     pub last_played: i64,
+    pub is_personal: bool,
 }
 
 enum Command {
@@ -51,7 +57,26 @@ enum Command {
     },
     RecentHistory {
         limit: usize,
+        personal: bool,
         reply: Sender<Option<Vec<HistoryEntry>>>,
+    },
+    AllHistory {
+        include_personal: bool,
+        reply: Sender<Option<Vec<HistoryEntry>>>,
+    },
+    HistoryEntryByPath {
+        path: String,
+        reply: Sender<Option<Option<HistoryEntry>>>,
+    },
+    UpdateHistoryItem {
+        path: String,
+        title: Option<String>,
+        channel: Option<String>,
+        custom_title: bool,
+    },
+    SetHistoryPersonal {
+        path: String,
+        personal: bool,
     },
     RemoveHistory {
         path: String,
@@ -110,10 +135,66 @@ impl Storage {
         })
     }
 
-    /// Most recently played items, newest first.
+    /// Most recently played non-personal items, newest first.
     pub fn recent_history(&self, limit: usize) -> Vec<HistoryEntry> {
-        self.ask(|reply| Command::RecentHistory { limit, reply })
-            .unwrap_or_default()
+        self.ask(|reply| Command::RecentHistory {
+            limit,
+            personal: false,
+            reply,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Most recently played personal items, newest first.
+    pub fn recent_personal_history(&self, limit: usize) -> Vec<HistoryEntry> {
+        self.ask(|reply| Command::RecentHistory {
+            limit,
+            personal: true,
+            reply,
+        })
+        .unwrap_or_default()
+    }
+
+    /// All history rows for Smart Search (`Ctrl+F`).
+    pub fn all_history(&self, include_personal: bool) -> Vec<HistoryEntry> {
+        self.ask(|reply| Command::AllHistory {
+            include_personal,
+            reply,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Looks up a single history row by its path/URL.
+    pub fn history_entry(&self, path: &str) -> Option<HistoryEntry> {
+        self.ask(|reply| Command::HistoryEntryByPath {
+            path: path.to_owned(),
+            reply,
+        })
+        .flatten()
+    }
+
+    /// Updates a history item's title/channel metadata.
+    pub fn update_history_item(
+        &self,
+        path: &str,
+        title: Option<String>,
+        channel: Option<String>,
+        custom_title: bool,
+    ) {
+        self.send(Command::UpdateHistoryItem {
+            path: path.to_owned(),
+            title,
+            channel,
+            custom_title,
+        });
+    }
+
+    /// Moves a history item into or out of Personal History.
+    pub fn set_history_personal(&self, path: &str, personal: bool) {
+        self.send(Command::SetHistoryPersonal {
+            path: path.to_owned(),
+            personal,
+        });
     }
 
     /// Deletes one item from the watch history.
@@ -329,7 +410,48 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         db.pragma_update(None, "user_version", 3)?;
         info!("added title column to history");
     }
+    if version < 4 {
+        let existing: Vec<String> = db
+            .prepare("PRAGMA table_info(history)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        for (col, ddl) in [
+            ("channel", "ALTER TABLE history ADD COLUMN channel TEXT"),
+            (
+                "channel_id",
+                "ALTER TABLE history ADD COLUMN channel_id TEXT",
+            ),
+            (
+                "custom_title",
+                "ALTER TABLE history ADD COLUMN custom_title INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "is_personal",
+                "ALTER TABLE history ADD COLUMN is_personal INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !existing.iter().any(|name| name == col) {
+                db.execute(ddl, [])?;
+            }
+        }
+        db.pragma_update(None, "user_version", 4)?;
+        info!("upgraded history schema to version 4");
+    }
     Ok(())
+}
+
+fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
+    Ok(HistoryEntry {
+        path: row.get(0)?,
+        title: row.get(1)?,
+        channel: row.get(2)?,
+        channel_id: row.get(3)?,
+        position: row.get(4)?,
+        duration: row.get(5)?,
+        last_played: row.get(6)?,
+        is_personal: row.get::<_, i64>(7)? != 0,
+    })
 }
 
 fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
@@ -341,17 +463,39 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
+            let channel = progress
+                .channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            let channel_id = progress
+                .channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let personal = i64::from(progress.is_personal);
             debug!(path = progress.path, ?resume, "saving progress");
             db.prepare_cached(
-                "INSERT INTO history (path, title, position, duration, last_played)
-                 VALUES (?1, ?2, ?3, ?4, unixepoch())
+                "INSERT INTO history (path, title, channel, channel_id, position, duration, last_played, is_personal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7)
                  ON CONFLICT (path) DO UPDATE SET
-                     title = coalesce(excluded.title, title),
+                     title = CASE WHEN custom_title = 1 THEN title ELSE coalesce(excluded.title, title) END,
+                     channel = coalesce(excluded.channel, channel),
+                     channel_id = coalesce(excluded.channel_id, channel_id),
                      position = excluded.position,
                      duration = coalesce(excluded.duration, duration),
-                     last_played = excluded.last_played",
+                     last_played = excluded.last_played,
+                     is_personal = CASE WHEN excluded.is_personal = 1 THEN 1 ELSE is_personal END",
             )?
-            .execute(params![progress.path, title, resume, progress.duration])?;
+            .execute(params![
+                progress.path,
+                title,
+                channel,
+                channel_id,
+                resume,
+                progress.duration,
+                personal
+            ])?;
         }
         Command::ResumePoint { path, reply } => {
             let position = db
@@ -361,25 +505,74 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                 .flatten();
             let _ = reply.send(position);
         }
-        Command::RecentHistory { limit, reply } => {
+        Command::RecentHistory {
+            limit,
+            personal,
+            reply,
+        } => {
             let entries = db
                 .prepare_cached(
-                    "SELECT path, title, position, duration, last_played
+                    "SELECT path, title, channel, channel_id, position, duration, last_played, is_personal
                      FROM history
+                     WHERE is_personal = ?1
                      ORDER BY last_played DESC
-                     LIMIT ?1",
+                     LIMIT ?2",
                 )?
-                .query_map([limit as i64], |row| {
-                    Ok(HistoryEntry {
-                        path: row.get(0)?,
-                        title: row.get(1)?,
-                        position: row.get(2)?,
-                        duration: row.get(3)?,
-                        last_played: row.get(4)?,
-                    })
-                })?
+                .query_map(params![i64::from(personal), limit as i64], map_history_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let _ = reply.send(Some(entries));
+        }
+        Command::AllHistory {
+            include_personal,
+            reply,
+        } => {
+            let sql = if include_personal {
+                "SELECT path, title, channel, channel_id, position, duration, last_played, is_personal
+                 FROM history
+                 ORDER BY last_played DESC"
+            } else {
+                "SELECT path, title, channel, channel_id, position, duration, last_played, is_personal
+                 FROM history
+                 WHERE is_personal = 0
+                 ORDER BY last_played DESC"
+            };
+            let entries = db
+                .prepare_cached(sql)?
+                .query_map([], map_history_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let _ = reply.send(Some(entries));
+        }
+        Command::HistoryEntryByPath { path, reply } => {
+            let entry = db
+                .prepare_cached(
+                    "SELECT path, title, channel, channel_id, position, duration, last_played, is_personal
+                     FROM history
+                     WHERE path = ?1",
+                )?
+                .query_row([&path], map_history_row)
+                .optional()?;
+            let _ = reply.send(Some(entry));
+        }
+        Command::UpdateHistoryItem {
+            path,
+            title,
+            channel,
+            custom_title,
+        } => {
+            let title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+            let channel = channel.as_deref().map(str::trim).filter(|c| !c.is_empty());
+            db.prepare_cached(
+                "UPDATE history
+                 SET title = coalesce(?2, title),
+                     channel = coalesce(?3, channel),
+                     custom_title = ?4
+                 WHERE path = ?1",
+            )?
+            .execute(params![path, title, channel, i64::from(custom_title)])?;
+        }
+        Command::SetHistoryPersonal { path, personal } => {
+            db.prepare_cached("UPDATE history SET is_personal = ?2 WHERE path = ?1")?
+                .execute(params![path, i64::from(personal)])?;
         }
         Command::RemoveHistory { path } => {
             db.prepare_cached("DELETE FROM history WHERE path = ?1")?
@@ -476,10 +669,84 @@ mod tests {
         Progress {
             path: String::from("C:\\a.mkv"),
             title: Some(String::from("Example")),
+            channel: None,
+            channel_id: None,
             position,
             duration,
             ended,
+            is_personal: false,
         }
+    }
+
+    #[test]
+    fn custom_title_and_personal_history_are_preserved_and_isolated() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        migrate(&db)?;
+
+        let mut p = progress(10.0, Some(100.0), false);
+        p.path = "https://www.youtube.com/watch?v=abc123def45".into();
+        p.title = Some("Original Title".into());
+        p.channel = Some("Nihil".into());
+        p.channel_id = Some("UC123".into());
+        execute(&db, Command::Progress(p.clone()))?;
+
+        execute(
+            &db,
+            Command::UpdateHistoryItem {
+                path: p.path.clone(),
+                title: Some("Custom Title".into()),
+                channel: None,
+                custom_title: true,
+            },
+        )?;
+
+        // Subsequent playback progress must not overwrite custom_title = 1.
+        p.title = Some("Overwritten?".into());
+        p.position = 25.0;
+        execute(&db, Command::Progress(p.clone()))?;
+
+        let (reply, answer) = bounded(1);
+        execute(
+            &db,
+            Command::HistoryEntryByPath {
+                path: p.path.clone(),
+                reply,
+            },
+        )?;
+        let entry = answer.try_recv().ok().flatten().flatten();
+        assert_eq!(entry.as_ref().and_then(|e| e.title.as_deref()), Some("Custom Title"));
+        assert_eq!(entry.as_ref().and_then(|e| e.channel.as_deref()), Some("Nihil"));
+
+        // Move to personal history and verify isolation.
+        execute(
+            &db,
+            Command::SetHistoryPersonal {
+                path: p.path.clone(),
+                personal: true,
+            },
+        )?;
+        let (reply, ans_norm) = bounded(1);
+        execute(
+            &db,
+            Command::RecentHistory {
+                limit: 10,
+                personal: false,
+                reply,
+            },
+        )?;
+        assert_eq!(ans_norm.try_recv().ok().flatten().unwrap_or_default().len(), 0);
+
+        let (reply, ans_priv) = bounded(1);
+        execute(
+            &db,
+            Command::RecentHistory {
+                limit: 10,
+                personal: true,
+                reply,
+            },
+        )?;
+        assert_eq!(ans_priv.try_recv().ok().flatten().unwrap_or_default().len(), 1);
+        Ok(())
     }
 
     #[test]

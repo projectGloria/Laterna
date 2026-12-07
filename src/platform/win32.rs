@@ -42,7 +42,8 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P, VK_Q,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P,
+    VK_Q, VK_RETURN,
     VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
@@ -83,6 +84,17 @@ const MEDIA_FILTER: PCWSTR = w!(
     "Media files\0*.mkv;*.mp4;*.m4v;*.webm;*.avi;*.mov;*.wmv;*.flv;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.ogv;*.3gp;*.mp3;*.m4a;*.flac;*.wav;*.ogg;*.opus;*.aac;*.wma\0All files\0*.*\0"
 );
 
+const IMAGE_FILTER: PCWSTR = w!("Images\0*.jpg;*.jpeg;*.png;*.webp\0All files\0*.*\0");
+
+/// Controls how `win32` routes keyboard input when overlays/inputs are open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputMode {
+    #[default]
+    Normal,
+    PopupNav,
+    TextInput,
+}
+
 /// What the host window reports to the application.
 pub enum HostEvent {
     TogglePause,
@@ -103,6 +115,20 @@ pub enum HostEvent {
     Paste,
     /// Ctrl+H.
     ToggleHistory,
+    /// Ctrl+F.
+    ToggleSearch,
+    /// Ctrl+G.
+    ToggleChannelVideos,
+    /// Ctrl+N.
+    TogglePersonalHistory,
+    /// Up (-1) or Down (+1) inside a popup overlay.
+    NavMove(i32),
+    /// Enter inside a popup overlay or text input.
+    NavConfirm,
+    /// Printable character typed while in `InputMode::TextInput`.
+    TextChar(char),
+    /// Backspace pressed while in `InputMode::TextInput`.
+    TextBackspace,
     /// Esc (to close popups like watch history).
     ClosePopups,
     /// A key that a plugin has bound.
@@ -224,6 +250,8 @@ struct HostState {
     plugin_keys: RefCell<BTreeSet<KeyChord>>,
     /// A plugin handled an Alt key, so the character it makes isn't a menu shortcut.
     swallow_sys_char: Cell<bool>,
+    /// Current keyboard routing mode for overlays/text inputs.
+    input_mode: Cell<InputMode>,
     handler: EventHandler,
 }
 
@@ -264,6 +292,7 @@ impl HostWindow {
             dialog_open: Cell::new(false),
             plugin_keys: RefCell::new(BTreeSet::new()),
             swallow_sys_char: Cell::new(false),
+            input_mode: Cell::new(InputMode::Normal),
             handler,
         });
         // SAFETY: the class is registered. `state` outlives the window's use of the pointer, since
@@ -461,6 +490,16 @@ pub fn layout(host: HWND) -> Layout {
     Layout { window, pip }
 }
 
+pub fn set_input_mode(host: HWND, mode: InputMode) {
+    if let Some(state) = host_state(host) {
+        state.input_mode.set(mode);
+    }
+}
+
+pub fn pick_image_file(host: HWND) -> Option<String> {
+    let state = host_state(host)?;
+    pick_with_filter(host, state, IMAGE_FILTER, w!("Choose Thumbnail"))
+}
 /// Sets the aspect ratio that resizing by the edges keeps. Call on the window's own thread.
 pub fn set_video_aspect(host: HWND, aspect: Option<f64>) {
     if let Some(state) = host_state(host) {
@@ -900,6 +939,16 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         }
         // Otherwise DefWindowProcW looks for a menu shortcut, and beeps.
         WM_SYSCHAR => state.swallow_sys_char.replace(false).then_some(LRESULT(0)),
+        WM_CHAR if state.input_mode.get() == InputMode::TextInput => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if ch == '\u{08}' {
+                    (state.handler)(hwnd, HostEvent::TextBackspace);
+                } else if ch >= ' ' && ch != '\u{7f}' {
+                    (state.handler)(hwnd, HostEvent::TextChar(ch));
+                }
+            }
+            Some(LRESULT(0))
+        }
         // Only the resize borders get here, because the overlay covers the rest.
         WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
             // SAFETY: no preconditions.
@@ -1028,6 +1077,24 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         }
         return true;
     }
+    if chord == KeyChord::SEARCH {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::ToggleSearch);
+        }
+        return true;
+    }
+    if chord == KeyChord::CHANNEL_VIDEOS {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::ToggleChannelVideos);
+        }
+        return true;
+    }
+    if chord == KeyChord::PERSONAL_HISTORY {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::TogglePersonalHistory);
+        }
+        return true;
+    }
     if chord.has_modifiers() {
         let bound = state.plugin_keys.borrow().contains(&chord);
         if bound {
@@ -1041,9 +1108,43 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         }
         return bound;
     }
+    let mode = state.input_mode.get();
+    if mode != InputMode::Normal {
+        match key {
+            VK_ESCAPE => {
+                if !repeated {
+                    (state.handler)(hwnd, HostEvent::ClosePopups);
+                }
+                return true;
+            }
+            VK_UP => {
+                (state.handler)(hwnd, HostEvent::NavMove(-1));
+                return true;
+            }
+            VK_DOWN => {
+                (state.handler)(hwnd, HostEvent::NavMove(1));
+                return true;
+            }
+            VK_RETURN => {
+                if !repeated {
+                    (state.handler)(hwnd, HostEvent::NavConfirm);
+                }
+                return true;
+            }
+            VK_BACK if mode == InputMode::TextInput => {
+                // Handled by WM_CHAR.
+                return true;
+            }
+            _ => {
+                // In TextInput, return false so TranslateMessage -> WM_CHAR runs; in PopupNav,
+                // swallow playback keys while the popup is open.
+                return mode == InputMode::PopupNav;
+            }
+        }
+    }
     // Keep in step with `keys::BUILT_IN`.
     let event = match key {
-        VK_SPACE | VK_F | VK_P | VK_M if repeated => return true,
+        VK_SPACE | VK_F | VK_RETURN | VK_P | VK_M if repeated => return true,
         VK_UP => HostEvent::AdjustVolume(VOLUME_STEP),
         VK_DOWN => HostEvent::AdjustVolume(-VOLUME_STEP),
         VK_M => HostEvent::ToggleMute,
@@ -1051,7 +1152,7 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
         VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
         VK_Q => HostEvent::CloseRequested,
-        VK_F => {
+        VK_F | VK_RETURN => {
             toggle_fullscreen(hwnd, state);
             return true;
         }
@@ -1124,6 +1225,15 @@ fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
 
 /// Runs the system's file dialog, owned by the host. `None` if it was cancelled.
 fn pick_file(hwnd: HWND, state: &HostState) -> Option<String> {
+    pick_with_filter(hwnd, state, MEDIA_FILTER, w!("Open"))
+}
+
+fn pick_with_filter(
+    hwnd: HWND,
+    state: &HostState,
+    filter: PCWSTR,
+    title: PCWSTR,
+) -> Option<String> {
     // The dialog disables its owner, but the overlay is a window of its own.
     let overlay = state.overlay.get();
     state.dialog_open.set(true);
@@ -1142,11 +1252,11 @@ fn pick_file(hwnd: HWND, state: &HostState) -> Option<String> {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: MEDIA_FILTER,
+        lpstrFilter: filter,
         nFilterIndex: 1,
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
-        lpstrTitle: w!("Open"),
+        lpstrTitle: title,
         Flags: OFN_EXPLORER
             | OFN_FILEMUSTEXIST
             | OFN_PATHMUSTEXIST

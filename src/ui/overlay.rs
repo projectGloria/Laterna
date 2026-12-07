@@ -40,6 +40,38 @@ pub struct Callbacks {
     pub history_remove: Box<dyn Fn(usize)>,
     /// Hovers the history entry at this index (used for stream prefetching).
     pub history_hover: Box<dyn Fn(usize)>,
+    /// Opens the edit modal for the history entry at this index.
+    pub history_edit: Box<dyn Fn(usize)>,
+    /// Moves the history entry at this index to Personal History.
+    pub history_move_personal: Box<dyn Fn(usize)>,
+    /// Toggles Private Mode inside Personal History.
+    pub history_toggle_private_mode: Box<dyn Fn()>,
+    /// Clears cached segments for the history item at this index.
+    pub history_clear_cache: Box<dyn Fn(usize)>,
+    /// Clears all persisted video segment caches.
+    pub history_clear_all_cache: Box<dyn Fn()>,
+    /// Closes the History / Personal History overlay.
+    pub history_close: Box<dyn Fn()>,
+    /// Picks a Smart Search result.
+    pub search_pick: Box<dyn Fn(usize)>,
+    /// Closes Smart Search.
+    pub search_close: Box<dyn Fn()>,
+    /// Picks a Channel Videos result.
+    pub channel_pick: Box<dyn Fn(usize)>,
+    /// Hovers a Channel Videos result.
+    pub channel_hover: Box<dyn Fn(usize)>,
+    /// Closes Channel Videos.
+    pub channel_close: Box<dyn Fn()>,
+    /// Closes the Password prompt.
+    pub password_close: Box<dyn Fn()>,
+    /// Picks a custom thumbnail image for the item being edited.
+    pub edit_pick_thumb: Box<dyn Fn()>,
+    /// Resets the thumbnail for the item being edited.
+    pub edit_reset_thumb: Box<dyn Fn()>,
+    /// Saves edits to the history item.
+    pub edit_save: Box<dyn Fn()>,
+    /// Cancels editing the history item.
+    pub edit_cancel: Box<dyn Fn()>,
 }
 
 pub struct Overlay {
@@ -60,6 +92,22 @@ impl Overlay {
             history_pick,
             history_remove,
             history_hover,
+            history_edit,
+            history_move_personal,
+            history_toggle_private_mode,
+            history_clear_cache,
+            history_clear_all_cache,
+            history_close,
+            search_pick,
+            search_close,
+            channel_pick,
+            channel_hover,
+            channel_close,
+            password_close,
+            edit_pick_thumb,
+            edit_reset_thumb,
+            edit_save,
+            edit_cancel,
         } = callbacks;
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
@@ -131,6 +179,46 @@ impl Overlay {
                 history_hover(index);
             }
         });
+        component.on_history_edited(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_edit(index);
+            }
+        });
+        component.on_history_moved_personal(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_move_personal(index);
+            }
+        });
+        component.on_history_toggle_private_mode(move || history_toggle_private_mode());
+        component.on_history_clear_cache(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                history_clear_cache(index);
+            }
+        });
+        component.on_history_clear_all_cache(move || history_clear_all_cache());
+        component.on_history_closed(move || history_close());
+        component.on_search_picked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                search_pick(index);
+            }
+        });
+        component.on_search_closed(move || search_close());
+        component.on_channel_picked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                channel_pick(index);
+            }
+        });
+        component.on_channel_hovered(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                channel_hover(index);
+            }
+        });
+        component.on_channel_closed(move || channel_close());
+        component.on_password_closed(move || password_close());
+        component.on_edit_pick_thumb(move || edit_pick_thumb());
+        component.on_edit_reset_thumb(move || edit_reset_thumb());
+        component.on_edit_save(move || edit_save());
+        component.on_edit_cancel(move || edit_cancel());
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;

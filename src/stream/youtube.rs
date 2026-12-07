@@ -392,6 +392,18 @@ fn build_stream_info(
         .filter(|s| !s.is_empty())
         .unwrap_or(original_url)
         .to_owned();
+    let channel = vd
+        .and_then(|v| v.get("author"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let channel_id = vd
+        .and_then(|v| v.get("channelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let is_live = vd
         .and_then(|v| v.get("isLive"))
         .and_then(Value::as_bool)
@@ -412,6 +424,8 @@ fn build_stream_info(
     StreamInfo {
         page_url: canonical_url(video_id),
         title,
+        channel,
+        channel_id,
         is_live,
         qualities,
         audio,
@@ -655,6 +669,250 @@ pub(crate) fn hls_attr(line: &str, key: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelVideo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub thumbnail: String,
+    pub duration_text: String,
+    pub published_text: String,
+    pub views_text: String,
+}
+
+/// Fetches the latest videos from a YouTube channel via Innertube `browse` (Videos tab).
+pub fn fetch_channel_videos(channel_id: &str) -> Result<(String, Vec<ChannelVideo>), String> {
+    let body = json!({
+        "browseId": channel_id,
+        "params": "EgZ2aWRlb3PyBgQKAjoA",
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": WEB_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    let resp = http::post_json(
+        "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+        &body,
+        &[
+            ("X-YouTube-Client-Name", "1"),
+            ("X-YouTube-Client-Version", WEB_VERSION),
+            ("Origin", "https://www.youtube.com"),
+        ],
+    )?;
+    Ok(parse_channel_videos(&resp))
+}
+
+pub fn parse_channel_videos(resp: &Value) -> (String, Vec<ChannelVideo>) {
+    let channel_name = resp
+        .pointer("/metadata/channelMetadataRenderer/title")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            resp.pointer("/header/pageHeaderRenderer/pageTitle")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            resp.pointer("/header/c4TabbedHeaderRenderer/title")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("Channel")
+        .to_owned();
+
+    let mut videos = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(contents) = resp.get("contents") {
+        collect_channel_videos(contents, &mut videos, &mut seen);
+    }
+    (channel_name, videos)
+}
+
+fn collect_channel_videos(
+    value: &Value,
+    out: &mut Vec<ChannelVideo>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if out.len() >= 30 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if out.len() >= 30 {
+                    return;
+                }
+                if k == "videoRenderer" || k == "gridVideoRenderer" {
+                    if let Some(video) = parse_channel_video_renderer(v)
+                        && seen.insert(video.id.clone())
+                    {
+                        out.push(video);
+                    }
+                } else if k == "lockupViewModel" {
+                    if let Some(video) = parse_lockup_view_model(v)
+                        && seen.insert(video.id.clone())
+                    {
+                        out.push(video);
+                    }
+                } else if !matches!(
+                    k.as_str(),
+                    "frameworkUpdates" | "topbar" | "header" | "menu" | "onResponseReceivedCommands"
+                ) {
+                    collect_channel_videos(v, out, seen);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= 30 {
+                    return;
+                }
+                collect_channel_videos(item, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_channel_video_renderer(r: &Value) -> Option<ChannelVideo> {
+    let id = r.get("videoId").and_then(Value::as_str)?.to_owned();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
+    let title = extract_yt_text(r.get("title")?)?;
+    let duration_text = r
+        .get("lengthText")
+        .and_then(extract_yt_text)
+        .unwrap_or_default();
+    let published_text = r
+        .get("publishedTimeText")
+        .and_then(extract_yt_text)
+        .unwrap_or_default();
+    let views_text = r
+        .get("shortViewCountText")
+        .or_else(|| r.get("viewCountText"))
+        .and_then(extract_yt_text)
+        .unwrap_or_default();
+    Some(ChannelVideo {
+        url: canonical_url(&id),
+        thumbnail: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+        id,
+        title,
+        duration_text,
+        published_text,
+        views_text,
+    })
+}
+
+fn parse_lockup_view_model(v: &Value) -> Option<ChannelVideo> {
+    if let Some(ct) = v.get("contentType").and_then(Value::as_str)
+        && ct != "LOCKUP_CONTENT_TYPE_VIDEO"
+    {
+        return None;
+    }
+
+    let id = v.get("contentId").and_then(Value::as_str)?.to_owned();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
+
+    let title = v
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+
+    let duration_text = v
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+        .and_then(|overlays| {
+            overlays.iter().find_map(|overlay| {
+                overlay
+                    .pointer("/thumbnailBottomOverlayViewModel/badges")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find_map(|badge| {
+                        badge
+                            .pointer("/thumbnailBadgeViewModel/text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            })
+        })
+        .unwrap_or_default();
+
+    let mut views_text = String::new();
+    let mut published_text = String::new();
+    if let Some(rows) = v
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                let Some(text) = part
+                    .pointer("/text/content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("view") || lower.contains("watching") {
+                    if views_text.is_empty() {
+                        views_text = text.to_owned();
+                    }
+                } else if lower.contains("ago")
+                    || lower.contains("streamed")
+                    || lower.contains("premiered")
+                    || lower.contains("scheduled")
+                {
+                    if published_text.is_empty() {
+                        published_text = text.to_owned();
+                    }
+                } else if views_text.is_empty() {
+                    views_text = text.to_owned();
+                } else if published_text.is_empty() {
+                    published_text = text.to_owned();
+                }
+            }
+        }
+    }
+
+    Some(ChannelVideo {
+        url: canonical_url(&id),
+        thumbnail: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+        id,
+        title,
+        duration_text,
+        published_text,
+        views_text,
+    })
+}
+
+fn extract_yt_text(v: &Value) -> Option<String> {
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        return Some(s.to_owned());
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    v.as_str().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +978,129 @@ mod tests {
         assert_eq!(qualities[0].height, Some(2160));
         assert_eq!(qualities[1].label, "720p");
         assert_eq!(audio, vec!["English (original)", "Spanish"]);
+    }
+
+    #[test]
+    fn parses_channel_videos_browse_json() {
+        let json = serde_json::json!({
+            "metadata": { "channelMetadataRenderer": { "title": "Nihil" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [{
+                                        "richItemRenderer": {
+                                            "content": {
+                                                "videoRenderer": {
+                                                    "videoId": "dQw4w9WgXcQ",
+                                                    "title": { "runs": [{ "text": "Latest Video" }] },
+                                                    "lengthText": { "simpleText": "12:34" },
+                                                    "publishedTimeText": { "simpleText": "2 hours ago" },
+                                                    "shortViewCountText": { "simpleText": "42K views" }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let (name, vids) = parse_channel_videos(&json);
+        assert_eq!(name, "Nihil");
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].title, "Latest Video");
+        assert_eq!(vids[0].duration_text, "12:34");
+        assert_eq!(vids[0].published_text, "2 hours ago");
+        assert_eq!(vids[0].views_text, "42K views");
+    }
+
+    #[test]
+    fn parses_channel_videos_lockup_view_model_json() {
+        let json = serde_json::json!({
+            "metadata": { "channelMetadataRenderer": { "title": "King Takes King" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentId": "GaPpzKrdoLk",
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "overlays": [{
+                                                                    "thumbnailBottomOverlayViewModel": {
+                                                                        "badges": [{
+                                                                            "thumbnailBadgeViewModel": {
+                                                                                "text": "1:28"
+                                                                            }
+                                                                        }]
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "How doctors and developers are using MedGemma" },
+                                                                "metadata": {
+                                                                    "contentMetadataViewModel": {
+                                                                        "metadataRows": [{
+                                                                            "metadataParts": [
+                                                                                { "text": { "content": "12K views" } },
+                                                                                { "text": { "content": "3 days ago" } }
+                                                                            ]
+                                                                        }]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentId": "PL1234567890",
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Some Playlist" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let (name, vids) = parse_channel_videos(&json);
+        assert_eq!(name, "King Takes King");
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].id, "GaPpzKrdoLk");
+        assert_eq!(
+            vids[0].title,
+            "How doctors and developers are using MedGemma"
+        );
+        assert_eq!(vids[0].duration_text, "1:28");
+        assert_eq!(vids[0].views_text, "12K views");
+        assert_eq!(vids[0].published_text, "3 days ago");
     }
 }

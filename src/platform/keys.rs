@@ -34,6 +34,7 @@ const NAMED: &[(&str, u16)] = &[
 /// Laterna's own keys, which it handles when they're pressed without modifiers. Keep in step with
 /// `win32::on_key`.
 const BUILT_IN: &[u16] = &[
+    0x0D, // Enter
     0x20, // Space
     0x25, // Left
     0x26, // Up
@@ -64,6 +65,30 @@ impl KeyChord {
         alt: false,
         shift: false,
         key: b'H' as u16,
+    };
+
+    /// Toggles the smart search overlay.
+    pub const SEARCH: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'F' as u16,
+    };
+
+    /// Toggles the YouTube channel latest videos overlay.
+    pub const CHANNEL_VIDEOS: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'G' as u16,
+    };
+
+    /// Toggles the password-protected personal history overlay.
+    pub const PERSONAL_HISTORY: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'N' as u16,
     };
 
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
@@ -117,6 +142,9 @@ impl KeyChord {
         (!self.has_modifiers() && BUILT_IN.contains(&self.key))
             || *self == Self::PASTE
             || *self == Self::HISTORY
+            || *self == Self::SEARCH
+            || *self == Self::CHANNEL_VIDEOS
+            || *self == Self::PERSONAL_HISTORY
             // Alt+F4 closes the window, Alt+Space opens its menu.
             || (alt_only && (self.key == VK_F1 + 3 || self.key == 0x20))
     }

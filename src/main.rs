@@ -168,6 +168,7 @@ fn run(api: MpvApi) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    app.host_hwnd.set(Some(window.hwnd().0 as isize));
     // Weak, because the app owns the overlay.
     let weak = Rc::downgrade(&app);
     let callbacks = Callbacks {
@@ -207,7 +208,7 @@ fn run(api: MpvApi) -> ExitCode {
             let app = weak.clone();
             Box::new(move || {
                 if let Some(app) = app.upgrade() {
-                    app.toggle_history();
+                    app.toggle_history(false);
                 }
             })
         },
@@ -232,6 +233,134 @@ fn run(api: MpvApi) -> ExitCode {
             Box::new(move |index| {
                 if let Some(app) = app.upgrade() {
                     app.hover_history(index);
+                }
+            })
+        },
+        history_edit: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.open_edit_history(index);
+                }
+            })
+        },
+        history_move_personal: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.move_history_to_personal(index);
+                }
+            })
+        },
+        history_toggle_private_mode: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_private_mode();
+                }
+            })
+        },
+        history_clear_cache: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.clear_history_cache(index);
+                }
+            })
+        },
+        history_clear_all_cache: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.clear_all_cache();
+                }
+            })
+        },
+        history_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.close_modals();
+                }
+            })
+        },
+        search_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_search(index);
+                }
+            })
+        },
+        search_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.close_modals();
+                }
+            })
+        },
+        channel_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_channel_video(index);
+                }
+            })
+        },
+        channel_hover: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.hover_channel_video(index);
+                }
+            })
+        },
+        channel_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.close_modals();
+                }
+            })
+        },
+        password_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.close_modals();
+                }
+            })
+        },
+        edit_pick_thumb: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.edit_pick_thumb();
+                }
+            })
+        },
+        edit_reset_thumb: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.edit_reset_thumb();
+                }
+            })
+        },
+        edit_save: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.edit_save();
+                }
+            })
+        },
+        edit_cancel: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.edit_cancel();
                 }
             })
         },
@@ -341,6 +470,7 @@ const WINDOW_KEY: &str = "window";
 const PIP_KEY: &str = "pip";
 /// The height of the stream quality picked last.
 const STREAM_HEIGHT_KEY: &str = "stream_height";
+const PERSONAL_PW_KEY: &str = "personal_pw_hash";
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -421,11 +551,59 @@ struct App {
     history_thumb_timer: slint::Timer,
     /// Debounces Watch History hover prefetching.
     history_hover_timer: slint::Timer,
+    /// Host window handle for switching Win32 keyboard input modes and opening file dialogs.
+    host_hwnd: Cell<Option<isize>>,
+    /// Currently open modal overlay (at most one at a time).
+    modal: RefCell<ActiveModal>,
+    /// Whether Personal History private recording mode is active.
+    private_mode: Cell<bool>,
+    /// Keyboard-selected row in History / Personal History.
+    history_selected: Cell<usize>,
+    /// Smart Search (`Ctrl+F`) state.
+    search_query: RefCell<String>,
+    search_results: RefCell<Vec<HistoryEntry>>,
+    search_selected: Cell<usize>,
+    /// Channel Latest Videos (`Ctrl+G`) state.
+    channel_videos: RefCell<Vec<stream::youtube::ChannelVideo>>,
+    channel_thumbs: RefCell<HashMap<String, slint::Image>>,
+    channel_thumb_timer: slint::Timer,
+    channel_selected: Cell<usize>,
+    channel_request: Cell<u64>,
     /// When the current link started opening, for `LATERNA_PERF` timing.
     open_started: Cell<Option<Instant>>,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     preview: RefCell<Preview>,
+}
+
+#[derive(Default)]
+enum ActiveModal {
+    #[default]
+    None,
+    History {
+        personal: bool,
+    },
+    Search,
+    ChannelVideos,
+    Password(PasswordState),
+    EditItem(EditState),
+}
+
+enum PasswordMode {
+    SetupFirst,
+    SetupConfirm(String),
+    Unlock,
+}
+
+struct PasswordState {
+    mode: PasswordMode,
+    input: String,
+}
+
+struct EditState {
+    path: String,
+    personal: bool,
+    title: String,
 }
 
 enum PendingLink {
@@ -528,13 +706,19 @@ impl App {
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
             HostEvent::OpenFile(path) => self.open_file(path),
             HostEvent::Paste => self.paste(host),
-            HostEvent::ToggleHistory => self.toggle_history(),
-            HostEvent::ClosePopups => {
-                if let Some(overlay) = self.overlay.get() {
-                    overlay.hud().close_popups();
-                }
+            HostEvent::ToggleHistory => self.toggle_history(false),
+            HostEvent::ToggleSearch => self.toggle_search(),
+            HostEvent::ToggleChannelVideos => self.toggle_channel_videos(),
+            HostEvent::TogglePersonalHistory => self.toggle_personal_history(),
+            HostEvent::NavMove(delta) => self.nav_move(delta),
+            HostEvent::NavConfirm => self.nav_confirm(),
+            HostEvent::TextChar(ch) => self.text_char(ch),
+            HostEvent::TextBackspace => self.text_backspace(),
+            HostEvent::ClosePopups => self.close_modals(),
+            HostEvent::StreamOutcome => {
+                self.drain_resolved();
+                self.drain_channel_videos();
             }
-            HostEvent::StreamOutcome => self.drain_resolved(),
             HostEvent::Thumbnail => self.drain_thumbnails(),
             HostEvent::AdjustVolume(change) => {
                 self.send(PlayerCommand::AdjustVolume(change));
@@ -812,6 +996,11 @@ impl App {
                         overlay.hud().set_cache_duration(seconds);
                     }
                 }
+                PlayerEvent::CacheRanges(ranges) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_cache_ranges(&ranges);
+                    }
+                }
                 PlayerEvent::HasPlaylist(has) => {
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_has_playlist(has);
@@ -942,13 +1131,18 @@ impl App {
     }
 
     fn paste(&self, host: HWND) {
-        match win32::clipboard(host) {
-            Some(Clipboard::File(path)) => self.open(path),
-            Some(Clipboard::Text(text)) => {
-                debug!(length = text.len(), "pasted text");
-                self.open(text);
+        if let Some(Clipboard::Text(text)) = win32::clipboard(host) {
+            if self.paste_into_modal(&text) {
+                return;
             }
-            None => self.toast("Nothing to paste", ERROR_TOAST),
+            debug!(length = text.len(), "pasted text");
+            self.open(text);
+            return;
+        }
+        if let Some(Clipboard::File(path)) = win32::clipboard(host) {
+            self.open(path);
+        } else {
+            self.toast("Nothing to paste", ERROR_TOAST);
         }
     }
 
@@ -1017,6 +1211,11 @@ impl App {
         if let Some(thumb_url) = info.thumbnail.clone() {
             download_history_thumbnail(info.page_url.clone(), thumb_url);
         }
+        if let Some(channel_id) = info.channel_id.clone()
+            && let Some(resolver) = self.resolver.borrow().as_ref()
+        {
+            resolver.prefetch_channel_videos(channel_id);
+        }
         let quality = info.pick_quality(self.stream_height.get());
         self.pending_link.replace(Some(PendingLink::LoadingStream {
             site: stream::Site::from_url(&requested_url),
@@ -1037,13 +1236,19 @@ impl App {
                 return;
             };
             info!("stream quality: {} (via {})", chosen.label, info.source);
+            let yt_video_id = (!info.is_live)
+                .then(|| stream::youtube::extract_video_id(&info.page_url))
+                .flatten();
             let mut is_hls_vod = false;
             let mut audio_only = false;
             let (video_url, audio_url) = if let Some(master) = info.hls_master_url.as_deref() {
                 if chosen.kind == QualityKind::AudioOnly {
                     audio_only = true;
                     is_hls_vod = !info.is_live;
-                    (stream::proxy::local_hls(master, 360, None), None)
+                    (
+                        stream::proxy::local_hls(master, 360, None, yt_video_id.as_deref()),
+                        None,
+                    )
                 } else {
                     let max_height = chosen.height.unwrap_or(0);
                     is_hls_vod = !info.is_live;
@@ -1057,7 +1262,15 @@ impl App {
                             .unwrap_or(0.0);
                         stream::proxy::prefetch_opening(master, max_height, None, resume_at);
                     }
-                    (stream::proxy::local_hls(master, max_height, None), None)
+                    (
+                        stream::proxy::local_hls(
+                            master,
+                            max_height,
+                            None,
+                            yt_video_id.as_deref(),
+                        ),
+                        None,
+                    )
                 }
             } else if chosen.kind == QualityKind::VideoOnly
                 && let Some(audio) = info.audio.as_deref()
@@ -1094,12 +1307,19 @@ impl App {
                 video_url,
                 audio_url,
                 title: info.title.clone(),
+                channel: info.channel.clone(),
+                channel_id: info.channel_id.clone(),
                 user_agent: info.user_agent.clone(),
                 referer: info.referer.clone(),
                 start,
                 live: info.is_live,
                 is_hls_vod,
                 audio_only,
+                is_personal: self.private_mode.get(),
+                initial_cache_ranges: yt_video_id
+                    .as_deref()
+                    .map(stream::disk_cache::load_time_ranges)
+                    .unwrap_or_default(),
             }
         };
         self.send(PlayerCommand::LoadStream(load));
@@ -1364,32 +1584,591 @@ impl App {
         }
     }
 
-    fn toggle_history(self: &Rc<Self>) {
-        let Some(overlay) = self.overlay.get() else {
+    fn set_input_mode(&self, mode: win32::InputMode) {
+        if let Some(raw) = self.host_hwnd.get() {
+            win32::set_input_mode(HWND(raw as *mut std::ffi::c_void), mode);
+        }
+    }
+
+    fn close_modals(&self) {
+        self.history_thumb_timer.stop();
+        self.history_hover_timer.stop();
+        self.channel_thumb_timer.stop();
+        self.channel_request.set(self.channel_request.get().wrapping_add(1));
+        *self.modal.borrow_mut() = ActiveModal::None;
+        self.set_input_mode(win32::InputMode::Normal);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().close_popups();
+        }
+    }
+
+    fn toggle_history(self: &Rc<Self>, personal: bool) {
+        let already_same = matches!(
+            *self.modal.borrow(),
+            ActiveModal::History { personal: p } if p == personal
+        );
+        if already_same {
+            self.close_modals();
             return;
-        };
-        if overlay.hud().is_history_open() {
-            self.history_thumb_timer.stop();
-            self.history_hover_timer.stop();
-            overlay.hud().set_history_open(false);
-        } else {
-            self.refresh_history();
-            overlay.hud().set_history_open(true);
+        }
+        self.close_modals();
+        *self.modal.borrow_mut() = ActiveModal::History { personal };
+        self.set_input_mode(win32::InputMode::PopupNav);
+        self.history_selected.set(0);
+        self.refresh_history(personal);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_history_selected(0);
+            overlay
+                .hud()
+                .set_history_open(true, personal, self.private_mode.get());
             overlay.hud().wake();
         }
     }
 
-    fn refresh_history(self: &Rc<Self>) {
+    fn toggle_personal_history(self: &Rc<Self>) {
+        if matches!(*self.modal.borrow(), ActiveModal::History { personal: true }) {
+            self.close_modals();
+            return;
+        }
+        if matches!(*self.modal.borrow(), ActiveModal::Password(_)) {
+            self.close_modals();
+            return;
+        }
+        self.close_modals();
+        let has_pw = self
+            .storage
+            .get()
+            .and_then(|s| s.preference(PERSONAL_PW_KEY))
+            .is_some();
+        let mode = if has_pw {
+            PasswordMode::Unlock
+        } else {
+            PasswordMode::SetupFirst
+        };
+        let title = if has_pw {
+            "PERSONAL HISTORY"
+        } else {
+            "CREATE PASSWORD"
+        };
+        *self.modal.borrow_mut() = ActiveModal::Password(PasswordState {
+            mode,
+            input: String::new(),
+        });
+        self.set_input_mode(win32::InputMode::TextInput);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_password_prompt(true, title, "", "");
+        }
+    }
+
+    fn toggle_search(&self) {
+        if matches!(*self.modal.borrow(), ActiveModal::Search) {
+            self.close_modals();
+            return;
+        }
+        self.close_modals();
+        *self.modal.borrow_mut() = ActiveModal::Search;
+        self.set_input_mode(win32::InputMode::TextInput);
+        self.search_query.borrow_mut().clear();
+        self.search_selected.set(0);
+        self.refresh_search();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_search_query("");
+            overlay.hud().set_search_selected(0);
+            overlay.hud().set_search_open(true);
+        }
+    }
+
+    fn refresh_search(&self) {
+        let query = self.search_query.borrow().clone();
+        let all = self
+            .storage
+            .get()
+            .map(|s| s.all_history(self.private_mode.get()))
+            .unwrap_or_default();
+        let ranked = core::search::rank_history(&all, &query, 40);
+        let now = unix_now();
+        let mut thumb_cache = self.history_thumbs.borrow_mut();
+        let items: Vec<HistoryItem> = ranked
+            .iter()
+            .map(|entry| {
+                let thumb = thumb_cache.get(&entry.path).cloned().or_else(|| {
+                    storage::history_thumb_path(&entry.path)
+                        .filter(|p| p.is_file())
+                        .and_then(|p| slint::Image::load_from_path(&p).ok())
+                        .inspect(|img| {
+                            thumb_cache.insert(entry.path.clone(), img.clone());
+                        })
+                });
+                format_history_item(entry, now, thumb)
+            })
+            .collect();
+        drop(thumb_cache);
+        let count = items.len();
+        *self.search_results.borrow_mut() = ranked;
+        let sel = if count == 0 {
+            0
+        } else {
+            self.search_selected.get().min(count - 1)
+        };
+        self.search_selected.set(sel);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_search_items(items);
+            overlay.hud().set_search_selected(sel);
+        }
+    }
+
+    fn toggle_channel_videos(self: &Rc<Self>) {
+        if matches!(*self.modal.borrow(), ActiveModal::ChannelVideos) {
+            self.close_modals();
+            return;
+        }
+        let channel_id = self
+            .stream
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.info.channel_id.clone())
+            .or_else(|| {
+                let page_url = self
+                    .stream
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.info.page_url.clone())?;
+                self.storage
+                    .get()
+                    .and_then(|st| st.history_entry(&page_url))
+                    .and_then(|e| e.channel_id)
+            });
+        let Some(channel_id) = channel_id else {
+            self.toast("Open a YouTube video first", Duration::from_secs(3));
+            return;
+        };
+        let channel_name = self
+            .stream
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.info.channel.clone())
+            .unwrap_or_default();
+        self.close_modals();
+        *self.modal.borrow_mut() = ActiveModal::ChannelVideos;
+        self.set_input_mode(win32::InputMode::PopupNav);
+        self.channel_videos.borrow_mut().clear();
+        self.channel_selected.set(0);
+        if let Some((cached_name, cached_videos)) = stream::channel_cache_get(&channel_id) {
+            self.present_channel_videos(cached_name, cached_videos);
+            return;
+        }
+        let req = self
+            .resolver
+            .borrow()
+            .as_ref()
+            .and_then(|r| r.fetch_channel_videos(channel_id))
+            .unwrap_or(0);
+        self.channel_request.set(req);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_channel_items(Vec::new());
+            overlay.hud().set_channel_selected(0);
+            overlay.hud().set_channel_open(true, &channel_name, true, "");
+        }
+    }
+
+    fn present_channel_videos(
+        self: &Rc<Self>,
+        name: String,
+        videos: Vec<stream::youtube::ChannelVideo>,
+    ) {
+        self.channel_thumb_timer.stop();
+        let thumbs = self.channel_thumbs.borrow();
+        let mut pending = Vec::new();
+        let items: Vec<HistoryItem> = videos
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let thumb = thumbs.get(&v.id).cloned();
+                if thumb.is_none() {
+                    pending.push((idx, v.id.clone(), v.thumbnail.clone()));
+                }
+                format_channel_video_item(v, &name, thumb)
+            })
+            .collect();
+        drop(thumbs);
+        *self.channel_videos.borrow_mut() = videos;
+        self.channel_selected.set(0);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_channel_items(items);
+            overlay.hud().set_channel_selected(0);
+            overlay.hud().set_channel_open(true, &name, false, "");
+        }
+        self.start_channel_thumb_loader(pending, name);
+    }
+
+    fn drain_channel_videos(self: &Rc<Self>) {
+        let outcomes = match self.resolver.borrow().as_ref() {
+            Some(r) => r.drain_channel_videos(),
+            None => return,
+        };
+        let latest = self.channel_request.get();
+        for outcome in outcomes {
+            if outcome.request != latest
+                || !matches!(*self.modal.borrow(), ActiveModal::ChannelVideos)
+            {
+                continue;
+            }
+            match outcome.result {
+                Ok((name, videos)) => {
+                    self.present_channel_videos(name, videos);
+                }
+                Err(err) => {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_channel_open(
+                            true,
+                            "",
+                            false,
+                            &format!("Could not load channel videos: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_channel_thumb_loader(
+        self: &Rc<Self>,
+        pending: Vec<(usize, String, String)>,
+        channel_name: String,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let workers = pending.len().min(6);
+        let queue = std::sync::Arc::new(parking_lot::Mutex::new(
+            std::collections::VecDeque::from(pending),
+        ));
+        let (tx, rx) = crossbeam_channel::unbounded::<(usize, String, u32, u32, Vec<u8>)>();
+        for i in 0..workers {
+            let queue = std::sync::Arc::clone(&queue);
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("channel-thumbs-{i}"))
+                .spawn(move || {
+                    loop {
+                        let next = queue.lock().pop_front();
+                        let Some((idx, id, url)) = next else {
+                            break;
+                        };
+                        if let Ok(bytes) = stream::http::get_bytes(&url, &[])
+                            && let Ok(decoded) = image::load_from_memory(&bytes)
+                        {
+                            let rgba = decoded.to_rgba8();
+                            let w = rgba.width();
+                            let h = rgba.height();
+                            let _ = tx.send((idx, id, w, h, rgba.into_raw()));
+                        }
+                    }
+                });
+        }
+        drop(tx);
+        let weak = Rc::downgrade(self);
+        self.channel_thumb_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                if !matches!(*app.modal.borrow(), ActiveModal::ChannelVideos) {
+                    app.channel_thumb_timer.stop();
+                    return;
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok((idx, id, w, h, raw)) => {
+                            let pixels =
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    &raw, w, h,
+                                );
+                            let img = slint::Image::from_rgba8(pixels);
+                            app.channel_thumbs.borrow_mut().insert(id, img.clone());
+                            if let (Some(v), Some(overlay)) = (
+                                app.channel_videos.borrow().get(idx),
+                                app.overlay.get(),
+                            ) {
+                                overlay.hud().update_channel_item(
+                                    idx,
+                                    format_channel_video_item(v, &channel_name, Some(img)),
+                                );
+                            }
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            app.channel_thumb_timer.stop();
+                            break;
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn nav_move(&self, delta: i32) {
+        let (len, cell) = match *self.modal.borrow() {
+            ActiveModal::History { .. } => (self.history.borrow().len(), &self.history_selected),
+            ActiveModal::Search => (self.search_results.borrow().len(), &self.search_selected),
+            ActiveModal::ChannelVideos => (self.channel_videos.borrow().len(), &self.channel_selected),
+            _ => return,
+        };
+        if len == 0 {
+            return;
+        }
+        let next = (cell.get() as isize + delta as isize).clamp(0, len as isize - 1) as usize;
+        cell.set(next);
+        if let Some(overlay) = self.overlay.get() {
+            match *self.modal.borrow() {
+                ActiveModal::History { .. } => overlay.hud().set_history_selected(next),
+                ActiveModal::Search => overlay.hud().set_search_selected(next),
+                ActiveModal::ChannelVideos => overlay.hud().set_channel_selected(next),
+                _ => {}
+            }
+        }
+    }
+
+    fn nav_confirm(self: &Rc<Self>) {
+        enum ConfirmAction {
+            PickHistory(usize),
+            PickSearch(usize),
+            PickChannel(usize),
+            SubmitPassword,
+            SaveEdit,
+            None,
+        }
+        let action = match *self.modal.borrow() {
+            ActiveModal::History { .. } => ConfirmAction::PickHistory(self.history_selected.get()),
+            ActiveModal::Search => ConfirmAction::PickSearch(self.search_selected.get()),
+            ActiveModal::ChannelVideos => ConfirmAction::PickChannel(self.channel_selected.get()),
+            ActiveModal::Password(_) => ConfirmAction::SubmitPassword,
+            ActiveModal::EditItem(_) => ConfirmAction::SaveEdit,
+            ActiveModal::None => ConfirmAction::None,
+        };
+        match action {
+            ConfirmAction::PickHistory(idx) => self.pick_history(idx),
+            ConfirmAction::PickSearch(idx) => self.pick_search(idx),
+            ConfirmAction::PickChannel(idx) => self.pick_channel_video(idx),
+            ConfirmAction::SubmitPassword => self.submit_password(),
+            ConfirmAction::SaveEdit => self.edit_save(),
+            ConfirmAction::None => {}
+        }
+    }
+
+    fn text_char(&self, ch: char) {
+        let mut modal = self.modal.borrow_mut();
+        match &mut *modal {
+            ActiveModal::Search => {
+                self.search_query.borrow_mut().push(ch);
+                let q = self.search_query.borrow().clone();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_search_query(&q);
+                }
+                self.search_selected.set(0);
+                self.refresh_search();
+            }
+            ActiveModal::Password(pw) => {
+                if pw.input.chars().count() < 64 {
+                    pw.input.push(ch);
+                }
+                let masked = "•".repeat(pw.input.chars().count());
+                let title = password_title(&pw.mode);
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_password_prompt(true, title, &masked, "");
+                }
+            }
+            ActiveModal::EditItem(edit) => {
+                if edit.title.chars().count() < 200 {
+                    edit.title.push(ch);
+                }
+                let title = edit.title.clone();
+                let thumb = self.history_thumbs.borrow().get(&edit.path).cloned();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_edit_modal(true, &title, thumb);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_backspace(&self) {
+        let mut modal = self.modal.borrow_mut();
+        match &mut *modal {
+            ActiveModal::Search => {
+                self.search_query.borrow_mut().pop();
+                let q = self.search_query.borrow().clone();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_search_query(&q);
+                }
+                self.search_selected.set(0);
+                self.refresh_search();
+            }
+            ActiveModal::Password(pw) => {
+                pw.input.pop();
+                let masked = "•".repeat(pw.input.chars().count());
+                let title = password_title(&pw.mode);
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_password_prompt(true, title, &masked, "");
+                }
+            }
+            ActiveModal::EditItem(edit) => {
+                edit.title.pop();
+                let title = edit.title.clone();
+                let thumb = self.history_thumbs.borrow().get(&edit.path).cloned();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_edit_modal(true, &title, thumb);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paste_into_modal(&self, text: &str) -> bool {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let mut modal = self.modal.borrow_mut();
+        match &mut *modal {
+            ActiveModal::Search => {
+                self.search_query.borrow_mut().push_str(&clean);
+                let q = self.search_query.borrow().clone();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_search_query(&q);
+                }
+                self.search_selected.set(0);
+                self.refresh_search();
+                true
+            }
+            ActiveModal::Password(pw) => {
+                pw.input.push_str(&clean);
+                let masked = "•".repeat(pw.input.chars().count());
+                let title = password_title(&pw.mode);
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_password_prompt(true, title, &masked, "");
+                }
+                true
+            }
+            ActiveModal::EditItem(edit) => {
+                edit.title.push_str(&clean);
+                let title = edit.title.clone();
+                let thumb = self.history_thumbs.borrow().get(&edit.path).cloned();
+                drop(modal);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_edit_modal(true, &title, thumb);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn submit_password(self: &Rc<Self>) {
+        let mut modal = self.modal.borrow_mut();
+        let ActiveModal::Password(pw) = &mut *modal else {
+            return;
+        };
+        let input = std::mem::take(&mut pw.input);
+        match &pw.mode {
+            PasswordMode::SetupFirst => {
+                if input.is_empty() {
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_password_prompt(
+                            true,
+                            "CREATE PASSWORD",
+                            "",
+                            "Password cannot be empty",
+                        );
+                    }
+                    return;
+                }
+                pw.mode = PasswordMode::SetupConfirm(input);
+                if let Some(overlay) = self.overlay.get() {
+                    overlay
+                        .hud()
+                        .set_password_prompt(true, "CONFIRM PASSWORD", "", "");
+                }
+            }
+            PasswordMode::SetupConfirm(first) => {
+                if &input != first {
+                    pw.mode = PasswordMode::SetupFirst;
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_password_prompt(
+                            true,
+                            "CREATE PASSWORD",
+                            "",
+                            "Passwords did not match, try again",
+                        );
+                    }
+                    return;
+                }
+                let hashed = core::vault::hash_password(&input);
+                if let Some(storage) = self.storage.get() {
+                    storage.set_preference(PERSONAL_PW_KEY, hashed);
+                }
+                drop(modal);
+                self.toggle_history(true);
+            }
+            PasswordMode::Unlock => {
+                let stored = self
+                    .storage
+                    .get()
+                    .and_then(|s| s.preference(PERSONAL_PW_KEY))
+                    .unwrap_or_default();
+                if core::vault::verify_password(&input, &stored) {
+                    drop(modal);
+                    self.toggle_history(true);
+                } else if let Some(overlay) = self.overlay.get() {
+                    overlay.hud().set_password_prompt(
+                        true,
+                        "PERSONAL HISTORY",
+                        "",
+                        "Incorrect password",
+                    );
+                }
+            }
+        }
+    }
+
+    fn toggle_private_mode(&self) {
+        let next = !self.private_mode.get();
+        self.private_mode.set(next);
+        self.send(PlayerCommand::SetPersonalMode(next));
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_private_mode_active(next);
+        }
+        self.toast(
+            if next {
+                "Private Mode ON (saving to Personal History)"
+            } else {
+                "Private Mode OFF"
+            },
+            Duration::from_secs(2),
+        );
+    }
+
+    fn refresh_history(self: &Rc<Self>, personal: bool) {
         self.history_thumb_timer.stop();
         let entries = self
             .storage
             .get()
-            .map(|storage| storage.recent_history(50))
+            .map(|storage| {
+                if personal {
+                    storage.recent_personal_history(100)
+                } else {
+                    storage.recent_history(100)
+                }
+            })
             .unwrap_or_default();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = unix_now();
         let thumb_cache = self.history_thumbs.borrow();
         let mut pending: Vec<(usize, String)> = Vec::new();
         let items: Vec<HistoryItem> = entries
@@ -1407,7 +2186,14 @@ impl App {
             .collect();
         drop(thumb_cache);
         self.history.replace(entries);
+        let total_cache = stream::disk_cache::total_cache_bytes();
+        let total_cache_text = if total_cache > 0 {
+            format!("Clear cache ({})", stream::disk_cache::format_bytes(total_cache))
+        } else {
+            String::new()
+        };
         if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_total_cache_text(&total_cache_text);
             overlay.hud().set_history(items);
         }
         if !pending.is_empty() {
@@ -1483,21 +2269,108 @@ impl App {
     }
 
     fn pick_history(&self, index: usize) {
-        self.history_hover_timer.stop();
         let path = self
             .history
             .borrow()
             .get(index)
             .map(|entry| entry.path.clone());
-        if let Some(overlay) = self.overlay.get() {
-            overlay.hud().set_history_open(false);
-        }
+        self.close_modals();
         if let Some(path) = path {
             self.open(path);
         }
     }
 
+    fn pick_search(&self, index: usize) {
+        let path = self
+            .search_results
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone());
+        self.close_modals();
+        if let Some(path) = path {
+            self.open(path);
+        }
+    }
+
+    fn pick_channel_video(&self, index: usize) {
+        let url = self
+            .channel_videos
+            .borrow()
+            .get(index)
+            .map(|v| v.url.clone());
+        self.close_modals();
+        if let Some(url) = url {
+            self.open(url);
+        }
+    }
+
+    fn hover_channel_video(self: &Rc<Self>, index: usize) {
+        let Some(url) = self
+            .channel_videos
+            .borrow()
+            .get(index)
+            .map(|v| v.url.clone())
+        else {
+            return;
+        };
+        if stream::cache_get(&url).is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.history_hover_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(350),
+            move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(resolver) = app.resolver.borrow().as_ref() {
+                    resolver.prefetch(url.clone());
+                }
+            },
+        );
+    }
+
+    fn move_history_to_personal(self: &Rc<Self>, index: usize) {
+        let path = self
+            .history
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone());
+        if let (Some(path), Some(storage)) = (path, self.storage.get()) {
+            storage.set_history_personal(&path, true);
+            self.refresh_history(false);
+            self.toast("Moved to Personal History", Duration::from_secs(2));
+        }
+    }
+
+    fn clear_history_cache(self: &Rc<Self>, index: usize) {
+        let personal = matches!(*self.modal.borrow(), ActiveModal::History { personal: true });
+        let path = self
+            .history
+            .borrow()
+            .get(index)
+            .map(|entry| entry.path.clone());
+        if let Some(path) = path
+            && let Some(vid) = stream::youtube::extract_video_id(&path)
+        {
+            stream::disk_cache::clear_video_cache(&vid);
+            stream::proxy::clear_memory_cache();
+            self.refresh_history(personal);
+            self.toast("Cleared video cache", Duration::from_secs(2));
+        }
+    }
+
+    fn clear_all_cache(self: &Rc<Self>) {
+        let personal = matches!(*self.modal.borrow(), ActiveModal::History { personal: true });
+        stream::disk_cache::clear_all_cache();
+        stream::proxy::clear_memory_cache();
+        self.refresh_history(personal);
+        self.toast("Cleared all video cache", Duration::from_secs(2));
+    }
+
     fn remove_history(self: &Rc<Self>, index: usize) {
+        let personal = matches!(*self.modal.borrow(), ActiveModal::History { personal: true });
         let path = self
             .history
             .borrow()
@@ -1509,8 +2382,105 @@ impl App {
             if let Some(thumb) = storage::history_thumb_path(&path) {
                 let _ = std::fs::remove_file(thumb);
             }
-            self.refresh_history();
+            if let Some(vid) = stream::youtube::extract_video_id(&path) {
+                stream::disk_cache::clear_video_cache(&vid);
+                stream::proxy::clear_memory_cache();
+            }
+            self.refresh_history(personal);
         }
+    }
+
+    fn open_edit_history(&self, index: usize) {
+        let personal = matches!(*self.modal.borrow(), ActiveModal::History { personal: true });
+        let Some(entry) = self.history.borrow().get(index).cloned() else {
+            return;
+        };
+        let title = entry.title.clone().unwrap_or_default();
+        let thumb = self.history_thumbs.borrow().get(&entry.path).cloned();
+        *self.modal.borrow_mut() = ActiveModal::EditItem(EditState {
+            path: entry.path,
+            personal,
+            title: title.clone(),
+        });
+        self.set_input_mode(win32::InputMode::TextInput);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_edit_modal(true, &title, thumb);
+        }
+    }
+
+    fn edit_pick_thumb(&self) {
+        let (path, title) = match &*self.modal.borrow() {
+            ActiveModal::EditItem(edit) => (edit.path.clone(), edit.title.clone()),
+            _ => return,
+        };
+        let Some(raw) = self.host_hwnd.get() else {
+            return;
+        };
+        let Some(picked) = win32::pick_image_file(HWND(raw as *mut std::ffi::c_void)) else {
+            return;
+        };
+        let Some(dest) = storage::history_thumb_path(&path) else {
+            return;
+        };
+        let Ok(img) = image::open(&picked) else {
+            self.toast("Could not read that image", ERROR_TOAST);
+            return;
+        };
+        let resized = if img.width() > 480 || img.height() > 270 {
+            img.resize(480, 270, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if resized.to_rgb8().save_with_format(&dest, image::ImageFormat::Jpeg).is_err() {
+            self.toast("Could not save thumbnail", ERROR_TOAST);
+            return;
+        }
+        if let Ok(slint_img) = slint::Image::load_from_path(&dest) {
+            self.history_thumbs
+                .borrow_mut()
+                .insert(path, slint_img.clone());
+            if let Some(overlay) = self.overlay.get() {
+                overlay.hud().set_edit_modal(true, &title, Some(slint_img));
+            }
+        }
+    }
+
+    fn edit_reset_thumb(&self) {
+        let (path, title) = match &*self.modal.borrow() {
+            ActiveModal::EditItem(edit) => (edit.path.clone(), edit.title.clone()),
+            _ => return,
+        };
+        self.history_thumbs.borrow_mut().remove(&path);
+        if let Some(dest) = storage::history_thumb_path(&path) {
+            let _ = std::fs::remove_file(dest);
+        }
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_edit_modal(true, &title, None);
+        }
+    }
+
+    fn edit_save(self: &Rc<Self>) {
+        let (path, personal, title) = match &*self.modal.borrow() {
+            ActiveModal::EditItem(edit) => (edit.path.clone(), edit.personal, edit.title.clone()),
+            _ => return,
+        };
+        if let Some(storage) = self.storage.get() {
+            storage.update_history_item(&path, Some(title), None, true);
+        }
+        self.close_modals();
+        self.toggle_history(personal);
+    }
+
+    fn edit_cancel(self: &Rc<Self>) {
+        let personal = match &*self.modal.borrow() {
+            ActiveModal::EditItem(edit) => edit.personal,
+            _ => return,
+        };
+        self.close_modals();
+        self.toggle_history(personal);
     }
 
     fn update_awake(&self, playback: Playback) {
@@ -1520,6 +2490,49 @@ impl App {
             info!("staying awake for playback: {awake:?}");
             win32::keep_awake(awake);
         }
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn password_title(mode: &PasswordMode) -> &'static str {
+    match mode {
+        PasswordMode::SetupFirst => "CREATE PASSWORD",
+        PasswordMode::SetupConfirm(_) => "CONFIRM PASSWORD",
+        PasswordMode::Unlock => "PERSONAL HISTORY",
+    }
+}
+
+fn format_channel_video_item(
+    video: &stream::youtube::ChannelVideo,
+    channel_name: &str,
+    thumbnail: Option<slint::Image>,
+) -> HistoryItem {
+    let mut parts = vec!["YouTube".to_owned()];
+    if !channel_name.is_empty() {
+        parts.push(channel_name.to_owned());
+    }
+    if !video.views_text.is_empty() {
+        parts.push(video.views_text.clone());
+    }
+    if !video.published_text.is_empty() {
+        parts.push(video.published_text.clone());
+    }
+    let has_thumbnail = thumbnail.is_some();
+    HistoryItem {
+        title: video.title.as_str().into(),
+        subtitle: parts.join(" · ").into(),
+        time_text: video.duration_text.as_str().into(),
+        progress: 0.0,
+        site_id: stream::Site::YouTube.id(),
+        thumbnail: thumbnail.unwrap_or_default(),
+        has_thumbnail,
+        cache_size: "".into(),
     }
 }
 
@@ -1551,8 +2564,18 @@ fn format_history_item(
     } else {
         site.name(&entry.path)
     };
+    let channel = entry
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .or_else(|| stream::info::channel_from_live_url(&entry.path));
     let ago = format_relative_time(now_unix.saturating_sub(entry.last_played));
-    let subtitle = format!("{source} · {ago}");
+    let subtitle = match channel {
+        Some(ch) => format!("{source} · {ch} · {ago}"),
+        None => format!("{source} · {ago}"),
+    };
     let (time_text, progress) = match (entry.position, entry.duration.filter(|d| *d > 0.0)) {
         (Some(pos), Some(dur)) => (
             format!(
@@ -1567,6 +2590,9 @@ fn format_history_item(
         (None, None) => (String::new(), 0.0),
     };
     let has_thumbnail = thumbnail.is_some();
+    let cache_size = stream::youtube::extract_video_id(&entry.path)
+        .map(|vid| stream::disk_cache::format_bytes(stream::disk_cache::video_cache_bytes(&vid)))
+        .unwrap_or_default();
     HistoryItem {
         title: title.into(),
         subtitle: subtitle.into(),
@@ -1575,6 +2601,7 @@ fn format_history_item(
         site_id: site.id(),
         thumbnail: thumbnail.unwrap_or_default(),
         has_thumbnail,
+        cache_size: cache_size.into(),
     }
 }
 

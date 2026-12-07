@@ -1,5 +1,6 @@
 //! Turns links to web pages into URLs mpv can play, by asking yt-dlp on a thread of its own.
 
+pub mod disk_cache;
 pub mod http;
 pub mod info;
 pub mod proxy;
@@ -165,10 +166,17 @@ pub enum ResolveError {
     Failed(String),
 }
 
+pub struct ChannelVideosOutcome {
+    pub request: u64,
+    pub result: Result<(String, Vec<youtube::ChannelVideo>), String>,
+}
+
 enum Job {
     Resolve { request: u64, url: String },
     ResolveYtDlp { request: u64, url: String },
     Prefetch { url: String },
+    ChannelVideos { request: u64, channel_id: String },
+    PrefetchChannelVideos { channel_id: String },
     Cancel,
 }
 
@@ -176,22 +184,27 @@ enum Job {
 pub struct Resolver {
     jobs: Option<UnboundedSender<Job>>,
     inbox: Inbox<Resolved>,
+    channel_inbox: Inbox<ChannelVideosOutcome>,
     thread: Option<JoinHandle<()>>,
     next: std::cell::Cell<u64>,
+    next_channel: std::cell::Cell<u64>,
 }
 
 impl Resolver {
     pub fn spawn(notifier: HostNotifier) -> std::io::Result<Self> {
         let (jobs, receiver) = unbounded_channel();
         let (outbox, inbox) = mailbox(notifier, Notice::Stream);
+        let (ch_outbox, channel_inbox) = mailbox(notifier, Notice::Stream);
         let thread = thread::Builder::new()
             .name("net".into())
-            .spawn(move || net_thread(receiver, outbox))?;
+            .spawn(move || net_thread(receiver, outbox, ch_outbox))?;
         Ok(Self {
             jobs: Some(jobs),
             inbox,
+            channel_inbox,
             thread: Some(thread),
             next: std::cell::Cell::new(0),
+            next_channel: std::cell::Cell::new(0),
         })
     }
 
@@ -238,6 +251,31 @@ impl Resolver {
         self.next.get()
     }
 
+    /// Fetches a YouTube channel's latest videos in the background.
+    pub fn fetch_channel_videos(&self, channel_id: String) -> Option<u64> {
+        let request = self.next_channel.get() + 1;
+        self.next_channel.set(request);
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(Job::ChannelVideos { request, channel_id }).is_ok());
+        sent.then_some(request)
+    }
+
+    /// Low-priority background prefetch for a YouTube channel's latest videos.
+    pub fn prefetch_channel_videos(&self, channel_id: String) {
+        if channel_cache_get(&channel_id).is_some() {
+            return;
+        }
+        if let Some(jobs) = self.jobs.as_ref() {
+            let _ = jobs.send(Job::PrefetchChannelVideos { channel_id });
+        }
+    }
+
+    pub fn drain_channel_videos(&self) -> Vec<ChannelVideosOutcome> {
+        self.channel_inbox.drain()
+    }
+
     pub fn drain(&self) -> Vec<Resolved> {
         self.inbox.drain()
     }
@@ -253,7 +291,11 @@ impl Resolver {
     }
 }
 
-fn net_thread(jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
+fn net_thread(
+    jobs: UnboundedReceiver<Job>,
+    outbox: Outbox<Resolved>,
+    ch_outbox: Outbox<ChannelVideosOutcome>,
+) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -264,12 +306,17 @@ fn net_thread(jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
             return;
         }
     };
-    runtime.block_on(serve(jobs, outbox));
+    runtime.block_on(serve(jobs, outbox, ch_outbox));
     debug!("net thread finished");
 }
 
-async fn serve(mut jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
+async fn serve(
+    mut jobs: UnboundedReceiver<Job>,
+    outbox: Outbox<Resolved>,
+    ch_outbox: Outbox<ChannelVideosOutcome>,
+) {
     let outbox = std::rc::Rc::new(outbox);
+    let ch_outbox = std::rc::Rc::new(ch_outbox);
     let tasks = tokio::task::LocalSet::new();
     tasks
         .run_until(async move {
@@ -312,6 +359,49 @@ async fn serve(mut jobs: UnboundedReceiver<Job>, outbox: Outbox<Resolved>) {
                     Job::Prefetch { url } => {
                         tokio::task::spawn_local(async move {
                             let _ = resolve(&url, false).await;
+                        });
+                    }
+                    Job::ChannelVideos {
+                        request,
+                        channel_id,
+                    } => {
+                        if let Some(cached) = channel_cache_get(&channel_id) {
+                            ch_outbox.send(ChannelVideosOutcome {
+                                request,
+                                result: Ok(cached),
+                            });
+                            continue;
+                        }
+                        let ch_outbox = std::rc::Rc::clone(&ch_outbox);
+                        tokio::task::spawn_local(async move {
+                            let id_clone = channel_id.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                youtube::fetch_channel_videos(&id_clone)
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(format!("channel task failed: {err}")));
+                            if let Ok((ref name, ref videos)) = result {
+                                channel_cache_put(&channel_id, name.clone(), videos.clone());
+                            }
+                            ch_outbox.send(ChannelVideosOutcome {
+                                request,
+                                result,
+                            });
+                        });
+                    }
+                    Job::PrefetchChannelVideos { channel_id } => {
+                        if channel_cache_get(&channel_id).is_some() {
+                            continue;
+                        }
+                        tokio::task::spawn_local(async move {
+                            let id_clone = channel_id.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                youtube::fetch_channel_videos(&id_clone)
+                            })
+                            .await;
+                            if let Ok(Ok((name, videos))) = result {
+                                channel_cache_put(&channel_id, name, videos);
+                            }
                         });
                     }
                 }
@@ -364,6 +454,40 @@ pub fn cache_put(key: &str, info: &StreamInfo) {
 
 pub fn cache_invalidate(key: &str) {
     shared_cache().lock().remove(key);
+}
+
+const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CHANNEL_CACHE_MAX: usize = 32;
+
+type ChannelCacheMap =
+    std::collections::HashMap<String, (String, Vec<youtube::ChannelVideo>, Instant)>;
+
+fn shared_channel_cache() -> &'static parking_lot::Mutex<ChannelCacheMap> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<ChannelCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn channel_cache_get(channel_id: &str) -> Option<(String, Vec<youtube::ChannelVideo>)> {
+    let cache = shared_channel_cache().lock();
+    cache
+        .get(channel_id)
+        .filter(|(_, _, at)| at.elapsed() < CHANNEL_CACHE_TTL)
+        .map(|(name, videos, _)| (name.clone(), videos.clone()))
+}
+
+pub fn channel_cache_put(channel_id: &str, name: String, videos: Vec<youtube::ChannelVideo>) {
+    let mut cache = shared_channel_cache().lock();
+    cache.retain(|_, (_, _, at)| at.elapsed() < CHANNEL_CACHE_TTL);
+    if cache.len() >= CHANNEL_CACHE_MAX
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, _, at))| *at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(channel_id.to_owned(), (name, videos, Instant::now()));
 }
 
 fn force_ytdlp() -> bool {
