@@ -82,6 +82,28 @@ pub struct Callbacks {
     pub toggle_auto_claim: Box<dyn Fn()>,
     /// Closes the Accounts overlay.
     pub accounts_close: Box<dyn Fn()>,
+    /// Closes the Options overlay.
+    pub options_close: Box<dyn Fn()>,
+    /// Adjusts forward buffer duration by delta seconds.
+    pub options_buffer_forward: Box<dyn Fn(i32)>,
+    /// Adjusts backward buffer duration by delta seconds.
+    pub options_buffer_backward: Box<dyn Fn(i32)>,
+    /// Toggles Full vs Minimal profile badge banners.
+    pub options_toggle_minimal_badges: Box<dyn Fn()>,
+    /// Toggles the silent looping Laterna intro video on launch.
+    pub options_toggle_intro: Box<dyn Fn()>,
+    /// Focuses one of the channel input fields (1=Twitch, 2=Kick).
+    pub options_focus_input: Box<dyn Fn(i32)>,
+    /// Adds the typed channel to Twitch (0) or Kick (1) watch order.
+    pub options_add_channel: Box<dyn Fn(i32)>,
+    /// Reorders a channel from `from_index` to `to_index` in Twitch (0) or Kick (1) watch order.
+    pub options_reorder_channel: Box<dyn Fn(i32, usize, usize)>,
+    /// Removes a channel at `index` from Twitch (0) or Kick (1) watch order.
+    pub options_remove_channel: Box<dyn Fn(i32, usize)>,
+    /// Toggles the Points History view inside Options.
+    pub options_toggle_history: Box<dyn Fn()>,
+    /// Adds a channel from Points History back into its watch order.
+    pub options_add_from_history: Box<dyn Fn(i32, String)>,
 }
 
 pub struct Overlay {
@@ -123,6 +145,17 @@ impl Overlay {
             account_pin,
             toggle_auto_claim,
             accounts_close,
+            options_close,
+            options_buffer_forward,
+            options_buffer_backward,
+            options_toggle_minimal_badges,
+            options_toggle_intro,
+            options_focus_input,
+            options_add_channel,
+            options_reorder_channel,
+            options_remove_channel,
+            options_toggle_history,
+            options_add_from_history,
         } = callbacks;
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
@@ -247,6 +280,27 @@ impl Overlay {
         });
         component.on_toggle_auto_claim(toggle_auto_claim);
         component.on_accounts_closed(accounts_close);
+        component.on_options_closed(options_close);
+        component.on_options_buffer_forward(options_buffer_forward);
+        component.on_options_buffer_backward(options_buffer_backward);
+        component.on_options_toggle_minimal_badges(options_toggle_minimal_badges);
+        component.on_options_toggle_intro(options_toggle_intro);
+        component.on_options_focus_input(options_focus_input);
+        component.on_options_add_channel(options_add_channel);
+        component.on_options_reorder_channel(move |site, from, to| {
+            if let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) {
+                options_reorder_channel(site, from, to);
+            }
+        });
+        component.on_options_remove_channel(move |site, index| {
+            if let Ok(index) = usize::try_from(index) {
+                options_remove_channel(site, index);
+            }
+        });
+        component.on_options_toggle_history(options_toggle_history);
+        component.on_options_add_from_history(move |site, channel| {
+            options_add_from_history(site, channel.to_string());
+        });
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;

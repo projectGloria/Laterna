@@ -19,7 +19,25 @@ const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
 const FINISHED_MARGIN_MAX_SECONDS: f64 = 120.0;
 /// The schema version this build writes, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 6;
+
+/// Lifetime channel points & watch time earned via Laterna for one channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelPointsRecord {
+    pub site_id: i32,
+    pub channel: String,
+    pub total_points: u32,
+    pub watch_secs: u64,
+    pub last_updated: i64,
+}
+
+/// Decoded RGBA image persisted in SQLite `image_cache`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 /// Where playback of a file stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +119,34 @@ enum Command {
     },
     ClearPluginData {
         plugin: String,
+    },
+    AddChannelPoints {
+        site_id: i32,
+        channel: String,
+        delta: u32,
+    },
+    AddChannelWatchSecs {
+        site_id: i32,
+        channel: String,
+        delta_secs: u64,
+    },
+    ChannelStats {
+        site_id: i32,
+        channel: String,
+        reply: Sender<Option<(u32, u64)>>,
+    },
+    AllChannelPoints {
+        reply: Sender<Option<Vec<ChannelPointsRecord>>>,
+    },
+    CachedImage {
+        key: String,
+        reply: Sender<Option<Option<CachedImage>>>,
+    },
+    SaveCachedImage {
+        key: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
     Close,
 }
@@ -231,6 +277,62 @@ impl Storage {
     pub fn clear_plugin_data(&self, plugin: &str) {
         self.send(Command::ClearPluginData {
             plugin: plugin.to_owned(),
+        });
+    }
+
+    pub fn add_channel_points(&self, site_id: i32, channel: &str, delta: u32) {
+        if delta == 0 || channel.trim().is_empty() {
+            return;
+        }
+        self.send(Command::AddChannelPoints {
+            site_id,
+            channel: channel.trim().to_ascii_lowercase(),
+            delta,
+        });
+    }
+
+    pub fn add_channel_watch_secs(&self, site_id: i32, channel: &str, delta_secs: u64) {
+        if delta_secs == 0 || channel.trim().is_empty() {
+            return;
+        }
+        self.send(Command::AddChannelWatchSecs {
+            site_id,
+            channel: channel.trim().to_ascii_lowercase(),
+            delta_secs,
+        });
+    }
+
+    pub fn channel_stats(&self, site_id: i32, channel: &str) -> (u32, u64) {
+        self.ask(|reply| Command::ChannelStats {
+            site_id,
+            channel: channel.trim().to_ascii_lowercase(),
+            reply,
+        })
+        .unwrap_or((0, 0))
+    }
+
+    pub fn all_channel_points(&self) -> Vec<ChannelPointsRecord> {
+        self.ask(|reply| Command::AllChannelPoints { reply })
+            .unwrap_or_default()
+    }
+
+    pub fn cached_image(&self, key: &str) -> Option<CachedImage> {
+        self.ask(|reply| Command::CachedImage {
+            key: key.to_owned(),
+            reply,
+        })
+        .flatten()
+    }
+
+    pub fn save_cached_image(&self, key: &str, width: u32, height: u32, rgba: Vec<u8>) {
+        if width == 0 || height == 0 || rgba.is_empty() {
+            return;
+        }
+        self.send(Command::SaveCachedImage {
+            key: key.to_owned(),
+            width,
+            height,
+            rgba,
         });
     }
 
@@ -438,6 +540,42 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         db.pragma_update(None, "user_version", 4)?;
         info!("upgraded history schema to version 4");
     }
+    if version < 5 {
+        db.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS channel_points (
+                 site_id INTEGER NOT NULL,
+                 channel TEXT NOT NULL COLLATE NOCASE,
+                 total_points INTEGER NOT NULL DEFAULT 0,
+                 last_updated INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (site_id, channel)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS image_cache (
+                 cache_key TEXT PRIMARY KEY COLLATE NOCASE,
+                 width INTEGER NOT NULL,
+                 height INTEGER NOT NULL,
+                 rgba BLOB NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+        info!("upgraded storage schema to version 5");
+    }
+    if version < 6 {
+        let has_watch_secs = db
+            .prepare("PRAGMA table_info(channel_points)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.as_deref() == Ok("watch_secs"));
+        if !has_watch_secs {
+            db.execute(
+                "ALTER TABLE channel_points ADD COLUMN watch_secs INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        db.pragma_update(None, "user_version", 6)?;
+        info!("upgraded storage schema to version 6");
+    }
     Ok(())
 }
 
@@ -621,6 +759,112 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
         Command::ClearPluginData { plugin } => {
             db.prepare_cached("DELETE FROM plugin_data WHERE plugin = ?1")?
                 .execute([&plugin])?;
+        }
+        Command::AddChannelPoints {
+            site_id,
+            channel,
+            delta,
+        } => {
+            db.prepare_cached(
+                "INSERT INTO channel_points (site_id, channel, total_points, last_updated)
+                 VALUES (?1, ?2, ?3, unixepoch())
+                 ON CONFLICT (site_id, channel) DO UPDATE SET
+                     total_points = channel_points.total_points + excluded.total_points,
+                     last_updated = excluded.last_updated",
+            )?
+            .execute(params![site_id, channel, i64::from(delta)])?;
+        }
+        Command::AddChannelWatchSecs {
+            site_id,
+            channel,
+            delta_secs,
+        } => {
+            db.prepare_cached(
+                "INSERT INTO channel_points (site_id, channel, total_points, watch_secs, last_updated)
+                 VALUES (?1, ?2, 0, ?3, unixepoch())
+                 ON CONFLICT (site_id, channel) DO UPDATE SET
+                     watch_secs = channel_points.watch_secs + excluded.watch_secs,
+                     last_updated = excluded.last_updated",
+            )?
+            .execute(params![site_id, channel, delta_secs as i64])?;
+        }
+        Command::ChannelStats {
+            site_id,
+            channel,
+            reply,
+        } => {
+            let stats: Option<(i64, i64)> = db
+                .prepare_cached(
+                    "SELECT total_points, watch_secs FROM channel_points WHERE site_id = ?1 AND channel = ?2",
+                )?
+                .query_row(params![site_id, channel], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let out = stats
+                .map(|(p, w)| {
+                    (
+                        u32::try_from(p.max(0)).unwrap_or(0),
+                        u64::try_from(w.max(0)).unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let _ = reply.send(Some(out));
+        }
+        Command::AllChannelPoints { reply } => {
+            let mut stmt = db.prepare_cached(
+                "SELECT site_id, channel, total_points, watch_secs, last_updated
+                 FROM channel_points
+                 WHERE total_points > 0 OR watch_secs > 0
+                 ORDER BY total_points DESC, watch_secs DESC, last_updated DESC",
+            )?;
+            let rows: Vec<ChannelPointsRecord> = stmt
+                .query_map([], |row| {
+                    let pts: i64 = row.get(2)?;
+                    let watch: i64 = row.get(3)?;
+                    Ok(ChannelPointsRecord {
+                        site_id: row.get(0)?,
+                        channel: row.get(1)?,
+                        total_points: u32::try_from(pts.max(0)).unwrap_or(0),
+                        watch_secs: u64::try_from(watch.max(0)).unwrap_or(0),
+                        last_updated: row.get(4)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            let _ = reply.send(Some(rows));
+        }
+        Command::CachedImage { key, reply } => {
+            let img: Option<(i64, i64, Vec<u8>)> = db
+                .prepare_cached(
+                    "SELECT width, height, rgba FROM image_cache WHERE cache_key = ?1",
+                )?
+                .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .optional()?;
+            let out = img.and_then(|(w, h, rgba)| {
+                let width = u32::try_from(w).ok()?;
+                let height = u32::try_from(h).ok()?;
+                Some(CachedImage {
+                    width,
+                    height,
+                    rgba,
+                })
+            });
+            let _ = reply.send(Some(out));
+        }
+        Command::SaveCachedImage {
+            key,
+            width,
+            height,
+            rgba,
+        } => {
+            db.prepare_cached(
+                "INSERT INTO image_cache (cache_key, width, height, rgba, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, unixepoch())
+                 ON CONFLICT (cache_key) DO UPDATE SET
+                     width = excluded.width,
+                     height = excluded.height,
+                     rgba = excluded.rgba,
+                     updated_at = excluded.updated_at",
+            )?
+            .execute(params![key, i64::from(width), i64::from(height), rgba])?;
         }
         Command::Close => {}
     }
@@ -894,6 +1138,95 @@ mod tests {
         )?;
         assert_eq!(data("a.js")?, Some(vec![]));
         assert_eq!(data("b.js")?, Some(vec![("x".into(), "3".into())]));
+        Ok(())
+    }
+
+    #[test]
+    fn channel_points_and_image_cache_round_trip() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        migrate(&db)?;
+
+        execute(
+            &db,
+            Command::AddChannelPoints {
+                site_id: 2,
+                channel: "dkradd".into(),
+                delta: 20,
+            },
+        )?;
+        execute(
+            &db,
+            Command::AddChannelPoints {
+                site_id: 2,
+                channel: "Dkradd".into(),
+                delta: 50,
+            },
+        )?;
+        execute(
+            &db,
+            Command::AddChannelPoints {
+                site_id: 3,
+                channel: "hawkyshun".into(),
+                delta: 90,
+            },
+        )?;
+
+        execute(
+            &db,
+            Command::AddChannelWatchSecs {
+                site_id: 2,
+                channel: "dkradd".into(),
+                delta_secs: 185,
+            },
+        )?;
+
+        let (reply, answer) = bounded(1);
+        execute(
+            &db,
+            Command::ChannelStats {
+                site_id: 2,
+                channel: "dkradd".into(),
+                reply,
+            },
+        )?;
+        assert_eq!(answer.try_recv().ok().flatten(), Some((70, 185)));
+
+        let (reply, answer) = bounded(1);
+        execute(&db, Command::AllChannelPoints { reply })?;
+        let all = answer.try_recv().ok().flatten().unwrap_or_default();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].channel, "hawkyshun");
+        assert_eq!(all[0].total_points, 90);
+        assert_eq!(all[1].channel, "dkradd");
+        assert_eq!(all[1].total_points, 70);
+        assert_eq!(all[1].watch_secs, 185);
+
+        execute(
+            &db,
+            Command::SaveCachedImage {
+                key: "channel:twitch:dkradd".into(),
+                width: 2,
+                height: 2,
+                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            },
+        )?;
+        let (reply, answer) = bounded(1);
+        execute(
+            &db,
+            Command::CachedImage {
+                key: "channel:twitch:dkradd".into(),
+                reply,
+            },
+        )?;
+        let img = answer.try_recv().ok().flatten().flatten();
+        assert_eq!(
+            img,
+            Some(CachedImage {
+                width: 2,
+                height: 2,
+                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            })
+        );
         Ok(())
     }
 }

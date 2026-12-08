@@ -21,11 +21,22 @@ pub enum WatchHealth {
     Active,
     Reconnecting,
     AuthError,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchStopReason {
+    Offline,
+    AuthError,
 }
 
 /// Notification sent from the background points watcher to the main thread.
 #[derive(Debug)]
 pub enum PointsEvent {
+    AutoStarted {
+        site: Site,
+        channel: String,
+    },
     Balance {
         site: Site,
         channel: String,
@@ -60,12 +71,21 @@ enum Cmd {
     },
     SetEnabled(bool),
     RefreshAuth,
+    AutoWatch {
+        site: Site,
+        candidates: Vec<String>,
+    },
+    UpdateFallbackOrder {
+        site: Site,
+        candidates: Vec<String>,
+    },
 }
 
 struct WatchSlot {
     page_url: String,
     channel: String,
     pinned: bool,
+    auto_mode: bool,
     task: Option<TaskHandle<()>>,
 }
 
@@ -134,6 +154,18 @@ impl PointsWatcher {
         }
     }
 
+    pub fn auto_watch(&self, site: Site, candidates: Vec<String>) {
+        if let Some(cmds) = self.cmds.as_ref() {
+            let _ = cmds.send(Cmd::AutoWatch { site, candidates });
+        }
+    }
+
+    pub fn update_fallback_order(&self, site: Site, candidates: Vec<String>) {
+        if let Some(cmds) = self.cmds.as_ref() {
+            let _ = cmds.send(Cmd::UpdateFallbackOrder { site, candidates });
+        }
+    }
+
     pub fn drain(&self) -> Vec<PointsEvent> {
         self.inbox.drain()
     }
@@ -177,6 +209,7 @@ async fn serve(
     tasks
         .run_until(async move {
             let mut slots: HashMap<Site, WatchSlot> = HashMap::new();
+            let mut fallback_orders: HashMap<Site, Vec<String>> = HashMap::new();
 
             while let Some(cmd) = cmds.recv().await {
                 match cmd {
@@ -225,6 +258,7 @@ async fn serve(
                                 page_url,
                                 channel,
                                 pinned: keep_pinned,
+                                auto_mode: false,
                                 task,
                             },
                         );
@@ -274,12 +308,24 @@ async fn serve(
                                     task.abort();
                                 }
                             } else if slot.task.is_none() {
-                                slot.task = spawn_watch(
-                                    site,
-                                    slot.page_url.clone(),
-                                    slot.channel.clone(),
-                                    std::rc::Rc::clone(&outbox),
-                                );
+                                slot.task = if slot.auto_mode {
+                                    let candidates = fallback_orders
+                                        .get(&site)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    spawn_auto_watch(
+                                        site,
+                                        candidates,
+                                        std::rc::Rc::clone(&outbox),
+                                    )
+                                } else {
+                                    spawn_watch(
+                                        site,
+                                        slot.page_url.clone(),
+                                        slot.channel.clone(),
+                                        std::rc::Rc::clone(&outbox),
+                                    )
+                                };
                             }
                         }
                     }
@@ -289,12 +335,59 @@ async fn serve(
                                 task.abort();
                             }
                             if enabled {
-                                slot.task = spawn_watch(
-                                    site,
-                                    slot.page_url.clone(),
-                                    slot.channel.clone(),
-                                    std::rc::Rc::clone(&outbox),
-                                );
+                                slot.task = if slot.auto_mode {
+                                    let candidates = fallback_orders
+                                        .get(&site)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    spawn_auto_watch(
+                                        site,
+                                        candidates,
+                                        std::rc::Rc::clone(&outbox),
+                                    )
+                                } else {
+                                    spawn_watch(
+                                        site,
+                                        slot.page_url.clone(),
+                                        slot.channel.clone(),
+                                        std::rc::Rc::clone(&outbox),
+                                    )
+                                };
+                            }
+                        }
+                    }
+                    Cmd::AutoWatch { site, candidates } => {
+                        fallback_orders.insert(site, candidates.clone());
+                        if slots.contains_key(&site) || candidates.is_empty() {
+                            continue;
+                        }
+                        let task = if enabled {
+                            spawn_auto_watch(site, candidates, std::rc::Rc::clone(&outbox))
+                        } else {
+                            None
+                        };
+                        slots.insert(
+                            site,
+                            WatchSlot {
+                                page_url: String::new(),
+                                channel: String::new(),
+                                pinned: true,
+                                auto_mode: true,
+                                task,
+                            },
+                        );
+                    }
+                    Cmd::UpdateFallbackOrder { site, candidates } => {
+                        fallback_orders.insert(site, candidates.clone());
+                        if let Some(slot) = slots.get_mut(&site)
+                            && slot.auto_mode
+                        {
+                            if let Some(task) = slot.task.take() {
+                                task.abort();
+                            }
+                            if enabled && !candidates.is_empty() {
+                                slot.task =
+                                    spawn_auto_watch(site, candidates, std::rc::Rc::clone(&outbox));
                             }
                         }
                     }
@@ -317,11 +410,91 @@ fn spawn_watch(
 ) -> Option<TaskHandle<()>> {
     match site {
         Site::Twitch => Some(tokio::task::spawn_local(async move {
-            twitch::run_watch(channel, outbox).await;
+            let _ = twitch::run_watch(channel, outbox, false).await;
         })),
         Site::Kick => Some(tokio::task::spawn_local(async move {
-            kick::run_watch(page_url, channel, outbox).await;
+            let _ = kick::run_watch(page_url, channel, outbox, false).await;
         })),
         _ => None,
+    }
+}
+
+fn spawn_auto_watch(
+    site: Site,
+    candidates: Vec<String>,
+    outbox: std::rc::Rc<Outbox<PointsEvent>>,
+) -> Option<TaskHandle<()>> {
+    if !matches!(site, Site::Twitch | Site::Kick) || candidates.is_empty() {
+        return None;
+    }
+    Some(tokio::task::spawn_local(async move {
+        run_auto_watch(site, candidates, outbox).await;
+    }))
+}
+
+async fn run_auto_watch(
+    site: Site,
+    candidates: Vec<String>,
+    outbox: std::rc::Rc<Outbox<PointsEvent>>,
+) {
+    loop {
+        outbox.send(PointsEvent::Health {
+            site,
+            channel: String::new(),
+            health: WatchHealth::Connecting,
+            detail: Some("Checking channels...".to_owned()),
+        });
+
+        let mut picked: Option<String> = None;
+        for candidate in &candidates {
+            let ch = candidate.clone();
+            let live = tokio::task::spawn_blocking(move || match site {
+                Site::Twitch => twitch::is_channel_live(&ch),
+                Site::Kick => kick::is_channel_live(&ch),
+                _ => Ok(false),
+            })
+            .await
+            .unwrap_or_else(|err| Err(format!("probe task failed: {err}")));
+            match live {
+                Ok(true) => {
+                    picked = Some(candidate.clone());
+                    break;
+                }
+                Ok(false) => {
+                    debug!(?site, channel = %candidate, "auto-watch candidate is offline");
+                }
+                Err(err) => {
+                    debug!(?site, channel = %candidate, %err, "auto-watch probe failed");
+                }
+            }
+        }
+
+        if let Some(channel) = picked {
+            outbox.send(PointsEvent::AutoStarted {
+                site,
+                channel: channel.clone(),
+            });
+            let reason = match site {
+                Site::Twitch => twitch::run_watch(channel, std::rc::Rc::clone(&outbox), true).await,
+                Site::Kick => {
+                    let page_url = format!("https://kick.com/{channel}");
+                    kick::run_watch(page_url, channel, std::rc::Rc::clone(&outbox), true).await
+                }
+                _ => WatchStopReason::AuthError,
+            };
+            if reason == WatchStopReason::AuthError {
+                return;
+            }
+            // Stream went offline: immediately re-scan candidates in priority order.
+            continue;
+        }
+
+        outbox.send(PointsEvent::Health {
+            site,
+            channel: String::new(),
+            health: WatchHealth::Offline,
+            detail: Some("No live channels".to_owned()),
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
     }
 }

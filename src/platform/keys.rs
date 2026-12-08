@@ -122,6 +122,14 @@ impl KeyChord {
         key: b'U' as u16,
     };
 
+    /// Toggles the options overlay.
+    pub const OPTIONS: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'O' as u16,
+    };
+
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut chord = Self {
@@ -176,6 +184,8 @@ impl KeyChord {
             || *self == Self::SEARCH
             || *self == Self::CHANNEL_VIDEOS
             || *self == Self::PERSONAL_HISTORY
+            || *self == Self::ACCOUNTS
+            || *self == Self::OPTIONS
             // Alt+F4 closes the window, Alt+Space opens its menu.
             || (alt_only && (self.key == VK_F1 + 3 || self.key == 0x20))
     }
@@ -290,6 +300,8 @@ mod tests {
             "Alt+F4",
             "Alt+Space",
             "Ctrl+V",
+            "Ctrl+U",
+            "Ctrl+O",
             "0",
             "5",
             "9",

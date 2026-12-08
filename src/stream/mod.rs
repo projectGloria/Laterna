@@ -689,22 +689,25 @@ fn fetch_channel_owner_blocking(
             };
             let cache_key = format!("twitch:{login}");
             let avatar = channel_avatar_cache_get(&cache_key).or_else(|| {
-                let url = format!("https://www.twitch.tv/{login}");
-                let html = match http::get_text_with_fallback(&url, &[("Accept", "text/html")]) {
-                    Ok(html) => html,
-                    Err(err) => {
-                        debug!(%login, %err, "twitch channel page fetch failed");
+                let img_url = fetch_twitch_avatar_gql(&login).or_else(|| {
+                    let url = format!("https://www.twitch.tv/{login}");
+                    let html = match http::get_text_with_fallback(&url, &[("Accept", "text/html")]) {
+                        Ok(html) => html,
+                        Err(err) => {
+                            debug!(%login, %err, "twitch channel page fetch failed");
+                            return None;
+                        }
+                    };
+                    let Some(img_url) = extract_og_image(&html) else {
+                        debug!(%login, len = html.len(), "twitch og:image not found");
+                        return None;
+                    };
+                    if !img_url.contains("jtv_user_pictures") && !img_url.contains("profile_image") {
+                        debug!(%login, %img_url, "twitch og:image is not a user avatar");
                         return None;
                     }
-                };
-                let Some(img_url) = extract_og_image(&html) else {
-                    debug!(%login, len = html.len(), "twitch og:image not found");
-                    return None;
-                };
-                if !img_url.contains("jtv_user_pictures") && !img_url.contains("profile_image") {
-                    debug!(%login, %img_url, "twitch og:image is not a user avatar");
-                    return None;
-                }
+                    Some(img_url)
+                })?;
                 let pixels = download_and_decode_avatar(&img_url)?;
                 channel_avatar_cache_put(&cache_key, pixels.clone());
                 Some(pixels)
@@ -773,6 +776,23 @@ fn fetch_channel_owner_blocking(
             avatar: None,
         },
     }
+}
+
+fn fetch_twitch_avatar_gql(login: &str) -> Option<String> {
+    let body = serde_json::json!({
+        "query": "query($login: String!) { user(login: $login) { profileImageURL(width: 70) } }",
+        "variables": { "login": login }
+    });
+    let resp = http::post_json(
+        "https://gql.twitch.tv/gql",
+        &body,
+        &[("Client-Id", "kimne78kx3ncx6brgo4mv6wki5h1ko")],
+    )
+    .ok()?;
+    resp.pointer("/data/user/profileImageURL")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn force_ytdlp() -> bool {

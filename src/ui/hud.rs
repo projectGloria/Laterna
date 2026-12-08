@@ -12,7 +12,10 @@ use slint::{
 };
 use tracing::{debug, warn};
 
-use super::generated::{AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, UserBadgeItem};
+use super::generated::{
+    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SessionPointsItem, UserBadgeItem,
+    WatchChannelRow,
+};
 use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
 use crate::stream::Site;
@@ -52,6 +55,10 @@ pub struct Hud {
     loading_timer: Timer,
     /// Drives the centered Play/Pause and Speed indicator animation.
     indicator_timer: Rc<Timer>,
+    /// Drives the bottom-right auto-watch reveal & pulse animation.
+    badge_reveal_timer: Rc<Timer>,
+    /// Drives smooth pulsing for connecting minimal badges.
+    connecting_pulse_timer: Rc<Timer>,
     /// The last known cursor position on the screen.
     cursor: Cell<Option<(i32, i32)>>,
     position: Cell<Option<f64>>,
@@ -74,6 +81,8 @@ impl Hud {
             toast: Timer::default(),
             loading_timer: Timer::default(),
             indicator_timer: Rc::new(Timer::default()),
+            badge_reveal_timer: Rc::new(Timer::default()),
+            connecting_pulse_timer: Rc::new(Timer::default()),
             cursor: Cell::new(None),
             position: Cell::new(None),
             duration: Cell::new(None),
@@ -90,6 +99,7 @@ impl Hud {
                 hud.hide();
             }
         });
+        hud.idle.stop();
 
         // Called before Slint handles the event, so the cursor reappears with the first movement.
         let weak = Rc::downgrade(&hud);
@@ -526,16 +536,150 @@ impl Hud {
         }
     }
 
-    pub fn set_points_session_text(&self, text: &str) {
+    pub fn set_session_points(&self, items: Vec<SessionPointsItem>) {
         if let Some(component) = self.component.upgrade() {
-            component.set_points_session_text(text.into());
+            let model = Rc::new(VecModel::from(items));
+            component.set_session_points_items(ModelRc::from(model));
         }
     }
 
     pub fn set_user_badges(&self, items: Vec<UserBadgeItem>) {
         if let Some(component) = self.component.upgrade() {
+            let any_connecting = items.iter().any(|b| b.health == 2);
+            component.set_any_badge_connecting(any_connecting);
             let model = Rc::new(VecModel::from(items));
             component.set_user_badges(ModelRc::from(model));
+            if any_connecting {
+                if !self.connecting_pulse_timer.running() {
+                    let started = Instant::now();
+                    let weak = self.component.clone();
+                    let timer = Rc::clone(&self.connecting_pulse_timer);
+                    self.connecting_pulse_timer.start(
+                        TimerMode::Repeated,
+                        Duration::from_millis(33),
+                        move || {
+                            let Some(component) = weak.upgrade() else {
+                                timer.stop();
+                                return;
+                            };
+                            let pulse = 0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
+                            component.set_connecting_pulse(pulse);
+                        },
+                    );
+                }
+            } else {
+                self.connecting_pulse_timer.stop();
+                component.set_connecting_pulse(1.0);
+            }
+        }
+    }
+
+    pub fn set_badges_minimal(&self, minimal: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_badges_minimal(minimal);
+        }
+    }
+
+    pub fn trigger_badge_reveal(&self) {
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        let started = Instant::now();
+        component.set_badge_reveal_progress(0.01);
+        component.set_badge_pulse(0.0);
+        let weak = self.component.clone();
+        let timer = Rc::clone(&self.badge_reveal_timer);
+        self.badge_reveal_timer
+            .start(TimerMode::Repeated, INDICATOR_FRAME, move || {
+                let Some(component) = weak.upgrade() else {
+                    timer.stop();
+                    return;
+                };
+                let elapsed = started.elapsed().as_secs_f32();
+                // 0.0..0.30s slide/fade in, 0.30..4.50s hold + pulse, 4.50..5.00s fade out.
+                if elapsed >= 5.0 {
+                    component.set_badge_reveal_progress(0.0);
+                    component.set_badge_pulse(0.0);
+                    timer.stop();
+                    return;
+                }
+                let progress = if elapsed < 0.30 {
+                    let t = (elapsed / 0.30).clamp(0.0, 1.0);
+                    1.0 - (1.0 - t) * (1.0 - t)
+                } else if elapsed < 4.50 {
+                    1.0
+                } else {
+                    let t = ((elapsed - 4.50) / 0.50).clamp(0.0, 1.0);
+                    1.0 - t * t
+                };
+                // 3 gentle pulses over the hold window.
+                let pulse = if (0.25..=4.25).contains(&elapsed) {
+                    ((elapsed - 0.25) * 1.1).fract()
+                } else {
+                    0.0
+                };
+                component.set_badge_reveal_progress(progress);
+                component.set_badge_pulse(pulse);
+            });
+    }
+
+    pub fn set_options_open(&self, open: bool) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+            }
+            component.set_options_open(open);
+        }
+    }
+
+    pub fn set_options_buffer(&self, forward_secs: u32, backward_secs: u32) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_buffer_forward_secs(forward_secs as i32);
+            component.set_buffer_backward_secs(backward_secs as i32);
+        }
+    }
+
+    pub fn set_options_watch_orders(
+        &self,
+        twitch: Vec<WatchChannelRow>,
+        kick: Vec<WatchChannelRow>,
+    ) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_twitch_watch_order(ModelRc::from(Rc::new(VecModel::from(twitch))));
+            component.set_kick_watch_order(ModelRc::from(Rc::new(VecModel::from(kick))));
+        }
+    }
+
+    pub fn set_options_history(&self, open: bool, rows: Vec<WatchChannelRow>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_options_history_view(open);
+            component.set_points_history_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+        }
+    }
+
+    pub fn set_options_watch_summary(&self, text: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_options_watch_summary(text.into());
+        }
+    }
+
+    pub fn set_intro_mode(&self, active: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_intro_mode(active);
+        }
+    }
+
+    pub fn set_enable_intro(&self, enabled: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_enable_intro(enabled);
+        }
+    }
+
+    pub fn set_options_inputs(&self, target: i32, twitch_input: &str, kick_input: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_options_input_target(target);
+            component.set_options_twitch_input(twitch_input.into());
+            component.set_options_kick_input(kick_input.into());
         }
     }
 
@@ -638,6 +782,7 @@ impl Hud {
             component.set_password_open(false);
             component.set_edit_open(false);
             component.set_accounts_open(false);
+            component.set_options_open(false);
             component.set_menu_open(false);
         }
     }

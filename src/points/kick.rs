@@ -14,7 +14,7 @@ use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message};
 
-use super::{PointsEvent, WatchHealth};
+use super::{PointsEvent, WatchHealth, WatchStopReason};
 use crate::auth::{Platform, global};
 use crate::core::mailbox::Outbox;
 use crate::stream::{Site, http};
@@ -46,27 +46,60 @@ impl Drop for KickWsGuard {
     }
 }
 
-pub async fn run_watch(_page_url: String, channel: String, outbox: Rc<Outbox<PointsEvent>>) {
+pub fn is_channel_live(slug: &str) -> Result<bool, String> {
+    let slug = slug.to_ascii_lowercase();
+    if !global().is_signed_in(Platform::Kick) {
+        return Err("Kick not signed in".to_owned());
+    }
+    let cookie = global().cookie_header(Platform::Kick).unwrap_or_default();
+    let bearer = global()
+        .cookie_value(Platform::Kick, "session_token")
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("Bearer {}", http::urldecode(&v)))
+        .unwrap_or_default();
+    let meta = fetch_channel_meta(&slug, &cookie, &bearer)?;
+    Ok(meta.livestream_id.is_some())
+}
+
+pub async fn run_watch(
+    _page_url: String,
+    channel: String,
+    outbox: Rc<Outbox<PointsEvent>>,
+    stop_when_offline: bool,
+) -> WatchStopReason {
     let slug = channel.to_ascii_lowercase();
     if !global().is_signed_in(Platform::Kick) {
         debug!(channel = %slug, "Kick not signed in, skipping points watcher");
-        return;
+        return WatchStopReason::AuthError;
     }
 
     info!(channel = %slug, "started pure-Rust Kick watch-time & points watcher");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
     let outbox_worker = (*outbox).clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let thread = thread::Builder::new()
         .name(format!("kick-ws-{slug}"))
-        .spawn(move || run_ws_loop(&slug, outbox_worker, &stop_worker))
+        .spawn(move || {
+            let reason = run_ws_loop(&slug, outbox_worker, &stop_worker, stop_when_offline);
+            let _ = done_tx.send(reason);
+        })
         .ok();
     let _guard = KickWsGuard { stop, thread };
 
-    std::future::pending::<()>().await;
+    if stop_when_offline {
+        done_rx.await.unwrap_or(WatchStopReason::Offline)
+    } else {
+        std::future::pending::<WatchStopReason>().await
+    }
 }
 
-fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
+fn run_ws_loop(
+    slug: &str,
+    outbox: Outbox<PointsEvent>,
+    stop: &AtomicBool,
+    stop_when_offline: bool,
+) -> WatchStopReason {
     outbox.send(PointsEvent::Health {
         site: Site::Kick,
         channel: slug.to_owned(),
@@ -98,9 +131,13 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
                 health: WatchHealth::Reconnecting,
                 detail: Some(err),
             });
-            return;
+            return WatchStopReason::Offline;
         }
     };
+    if stop_when_offline && meta.livestream_id.is_none() {
+        info!(channel = %slug, "Kick stream is offline");
+        return WatchStopReason::Offline;
+    }
     let channel_id = meta.channel_id;
     let livestream_id = meta.livestream_id;
 
@@ -118,7 +155,7 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
                     health: WatchHealth::AuthError,
                     detail: Some(msg),
                 });
-                return;
+                return WatchStopReason::AuthError;
             }
             Err(TokenError::Transient(msg)) => {
                 debug!(channel = %slug, %msg, "Kick viewer token failed, retrying");
@@ -139,7 +176,7 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
             Ok(r) => r,
             Err(err) => {
                 warn!(channel = %slug, %err, "invalid Kick WebSocket URL");
-                return;
+                return WatchStopReason::Offline;
             }
         };
         if let Ok(val) = HeaderValue::from_str("https://kick.com") {
@@ -204,6 +241,8 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
         let mut last_handshake = Instant::now();
         let mut last_user_event = Instant::now();
         let mut last_points_poll: Option<Instant> = None;
+        let mut last_live_check = Instant::now();
+        let mut went_offline = false;
 
         while !stop.load(Ordering::Relaxed) {
             if last_ping.elapsed() >= PING_INTERVAL {
@@ -241,6 +280,16 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
                         channel: slug.to_owned(),
                         balance: bal,
                     });
+                }
+            }
+            if stop_when_offline && last_live_check.elapsed() >= Duration::from_secs(180) {
+                last_live_check = Instant::now();
+                if let Ok(m) = fetch_channel_meta(slug, &cookie, &bearer)
+                    && m.livestream_id.is_none()
+                {
+                    info!(channel = %slug, "Kick stream went offline, switching to fallback");
+                    went_offline = true;
+                    break;
                 }
             }
 
@@ -298,6 +347,10 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
             let _ = socket.close(None);
             break;
         }
+        if went_offline {
+            let _ = socket.close(None);
+            return WatchStopReason::Offline;
+        }
 
         outbox.send(PointsEvent::Health {
             site: Site::Kick,
@@ -308,6 +361,7 @@ fn run_ws_loop(slug: &str, outbox: Outbox<PointsEvent>, stop: &AtomicBool) {
         sleep_interruptible(Duration::from_secs(backoff_secs), stop);
         backoff_secs = (backoff_secs * 2).min(30);
     }
+    WatchStopReason::Offline
 }
 
 fn set_read_timeout<S>(stream: &mut MaybeTlsStream<S>, timeout: Option<Duration>)

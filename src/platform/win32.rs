@@ -134,6 +134,8 @@ pub enum HostEvent {
     TogglePersonalHistory,
     /// Ctrl+U.
     ToggleAccounts,
+    /// Ctrl+O.
+    ToggleOptions,
     /// Up (-1) or Down (+1) inside a popup overlay.
     NavMove(i32),
     /// Enter inside a popup overlay or text input.
@@ -1125,6 +1127,12 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
     if chord == KeyChord::ACCOUNTS {
         if !repeated {
             (state.handler)(hwnd, HostEvent::ToggleAccounts);
+        }
+        return true;
+    }
+    if chord == KeyChord::OPTIONS {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::ToggleOptions);
         }
         return true;
     }

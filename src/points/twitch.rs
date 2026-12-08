@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
-use super::{PointsEvent, WatchHealth};
+use super::{PointsEvent, WatchHealth, WatchStopReason};
 use crate::auth::{Platform, global};
 use crate::core::mailbox::Outbox;
 use crate::stream::{Site, http};
@@ -31,11 +31,24 @@ pub struct ChannelContext {
     pub available_claim_id: Option<String>,
 }
 
-pub async fn run_watch(channel: String, outbox: Rc<Outbox<PointsEvent>>) {
+pub fn is_channel_live(channel: &str) -> Result<bool, String> {
+    let channel_login = channel.to_ascii_lowercase();
+    let Some(auth_token) = global().cookie_value(Platform::Twitch, "auth-token") else {
+        return Err("Twitch not signed in".to_owned());
+    };
+    let ctx = fetch_channel_points_context(&channel_login, &auth_token)?;
+    Ok(ctx.broadcast_id.is_some())
+}
+
+pub async fn run_watch(
+    channel: String,
+    outbox: Rc<Outbox<PointsEvent>>,
+    stop_when_offline: bool,
+) -> WatchStopReason {
     let channel_login = channel.to_ascii_lowercase();
     let Some(auth_token) = global().cookie_value(Platform::Twitch, "auth-token") else {
         debug!(channel = %channel_login, "Twitch not signed in, skipping points watcher");
-        return;
+        return WatchStopReason::AuthError;
     };
 
     info!(channel = %channel_login, "started Twitch channel points watcher");
@@ -58,6 +71,8 @@ pub async fn run_watch(channel: String, outbox: Rc<Outbox<PointsEvent>>) {
     let mut last_heartbeat: Option<Instant> = None;
     let mut active_sent = false;
     let mut first_heartbeat_logged = false;
+    let mut offline_polls: u8 = 0;
+    let mut last_claimed_id: Option<String> = None;
 
     loop {
         let ch = channel_login.clone();
@@ -87,37 +102,39 @@ pub async fn run_watch(channel: String, outbox: Rc<Outbox<PointsEvent>>) {
                         balance: b,
                     });
                 }
-                if let Some(claim_id) = ctx.available_claim_id.clone() {
+                if let Some(claim_id) = ctx.available_claim_id.clone()
+                    && last_claimed_id.as_deref() != Some(claim_id.as_str())
+                {
                     let ch = channel_login.clone();
                     let cid = ctx.channel_id.clone();
                     let tok = auth_token.clone();
+                    let claim_id_for_call = claim_id.clone();
                     let claim_res = tokio::task::spawn_blocking(move || {
-                        claim_community_points(&cid, &claim_id, &tok)
+                        claim_community_points(&cid, &claim_id_for_call, &tok)
                     })
                     .await
                     .unwrap_or_else(|err| Err(format!("claim task failed: {err}")));
 
                     match claim_res {
                         Ok(new_balance) => {
-                            let amount = match (last_balance, new_balance) {
-                                (Some(prev), Some(now)) if now > prev => Some(now - prev),
-                                _ => Some(50),
+                            last_claimed_id = Some(claim_id);
+                            let amount = match last_balance {
+                                Some(prev) if new_balance > prev => Some(new_balance - prev),
+                                _ => None,
                             };
-                            if let Some(b) = new_balance {
-                                last_balance = Some(b);
-                                last_reported_balance = Some(b);
-                            }
+                            last_balance = Some(new_balance);
+                            last_reported_balance = Some(new_balance);
                             info!(
                                 channel = %ch,
                                 ?amount,
-                                ?new_balance,
+                                new_balance,
                                 "claimed Twitch channel points bonus"
                             );
                             outbox.send(PointsEvent::Claimed {
                                 site: Site::Twitch,
                                 channel: ch,
                                 amount,
-                                total_balance: new_balance,
+                                total_balance: Some(new_balance),
                             });
                         }
                         Err(err) => {
@@ -168,6 +185,17 @@ pub async fn run_watch(channel: String, outbox: Rc<Outbox<PointsEvent>>) {
                         );
                     }
                 }
+                if stop_when_offline {
+                    if ctx.broadcast_id.is_none() {
+                        offline_polls = offline_polls.saturating_add(1);
+                        if offline_polls >= 2 {
+                            info!(channel = %channel_login, "Twitch stream went offline, switching to fallback");
+                            return WatchStopReason::Offline;
+                        }
+                    } else {
+                        offline_polls = 0;
+                    }
+                }
             }
             Err(err) => {
                 debug!(channel = %channel_login, %err, "Twitch ChannelPointsContext failed");
@@ -178,7 +206,7 @@ pub async fn run_watch(channel: String, outbox: Rc<Outbox<PointsEvent>>) {
                         health: WatchHealth::AuthError,
                         detail: Some(err),
                     });
-                    return;
+                    return WatchStopReason::AuthError;
                 }
                 active_sent = false;
                 outbox.send(PointsEvent::Health {
@@ -290,13 +318,13 @@ fn claim_community_points(
     channel_id: &str,
     claim_id: &str,
     auth_token: &str,
-) -> Result<Option<u32>, String> {
+) -> Result<u32, String> {
     let auth_header = format!("OAuth {auth_token}");
     let headers = [
         ("Client-Id", TWITCH_CLIENT_ID),
         ("Authorization", auth_header.as_str()),
     ];
-    let body = json!({
+    let persisted_body = json!({
         "operationName": "ClaimCommunityPoints",
         "variables": {
             "input": {
@@ -311,15 +339,33 @@ fn claim_community_points(
             }
         }
     });
-    let resp = http::post_json(GQL_URL, &body, &headers)?;
-    if let Some(err) = resp.pointer("/data/claimCommunityPoints/error/code").and_then(Value::as_str) {
+    let mut resp = http::post_json(GQL_URL, &persisted_body, &headers)?;
+    let has_gql_error = resp
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| !errs.is_empty());
+    if has_gql_error || resp.pointer("/data/claimCommunityPoints").is_none() {
+        let raw_body = json!({
+            "query": "mutation($input: ClaimCommunityPointsInput!) { claimCommunityPoints(input: $input) { currentPoints error { code } } }",
+            "variables": {
+                "input": {
+                    "channelID": channel_id,
+                    "claimID": claim_id
+                }
+            }
+        });
+        resp = http::post_json(GQL_URL, &raw_body, &headers)?;
+    }
+    if let Some(err) = resp
+        .pointer("/data/claimCommunityPoints/error/code")
+        .and_then(Value::as_str)
+    {
         return Err(format!("Twitch claim error: {err}"));
     }
-    let balance = resp
-        .pointer("/data/claimCommunityPoints/currentPoints")
+    resp.pointer("/data/claimCommunityPoints/currentPoints")
         .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    Ok(balance)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "missing currentPoints in Twitch claim response".to_owned())
 }
 
 fn resolve_spade_url(channel: &str) -> String {

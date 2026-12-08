@@ -67,6 +67,8 @@ impl RepeatMode {
 
 pub enum PlayerCommand {
     LoadFile(String),
+    /// Plays the silent looping launch intro without recording it to history.
+    LoadIntro(String),
     /// A resolved link. Its page stands in for it in the watch history.
     LoadStream(StreamLoad),
     /// Stops the current playback immediately (e.g. before resolving the next video).
@@ -97,6 +99,10 @@ pub enum PlayerCommand {
     SetSpeed(f64),
     CycleRepeat,
     SetPersonalMode(bool),
+    SetBuffer {
+        forward_secs: u32,
+        backward_secs: u32,
+    },
     Quit,
 }
 
@@ -411,6 +417,22 @@ const ID_CACHE_STATE: u64 = 11;
 
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
+pub const BUFFER_FORWARD_KEY: &str = "buffer_forward_secs";
+pub const BUFFER_BACKWARD_KEY: &str = "buffer_backward_secs";
+pub const DEFAULT_BUFFER_FORWARD_SECS: u32 = 45;
+pub const DEFAULT_BUFFER_BACKWARD_SECS: u32 = 20;
+
+pub fn forward_max_bytes_mib(secs: u32) -> u32 {
+    secs.saturating_mul(2).clamp(32, 512)
+}
+
+pub fn backward_max_bytes_mib(secs: u32) -> u32 {
+    if secs == 0 {
+        0
+    } else {
+        (secs.saturating_mul(3) / 2).clamp(16, 384)
+    }
+}
 
 /// An `mpv_event` with everything we use copied out of mpv's memory.
 enum Event {
@@ -480,6 +502,9 @@ struct Mpv<'a> {
     cache_ranges_sent: Cell<Option<Instant>>,
     is_network_stream: Cell<bool>,
     is_live_stream: Cell<bool>,
+    intro_pending: Cell<bool>,
+    buffer_forward_secs: Cell<u32>,
+    buffer_backward_secs: Cell<u32>,
 }
 
 struct Current {
@@ -548,6 +573,9 @@ impl<'a> Mpv<'a> {
             cache_ranges_sent: Cell::new(None),
             is_network_stream: Cell::new(false),
             is_live_stream: Cell::new(false),
+            intro_pending: Cell::new(false),
+            buffer_forward_secs: Cell::new(DEFAULT_BUFFER_FORWARD_SECS),
+            buffer_backward_secs: Cell::new(DEFAULT_BUFFER_BACKWARD_SECS),
         };
         Ok((mpv, wake))
     }
@@ -612,9 +640,6 @@ impl<'a> Mpv<'a> {
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
             (c"cache", c"yes"),
-            (c"demuxer-max-bytes", c"96MiB"),
-            (c"demuxer-max-back-bytes", c"32MiB"),
-            (c"demuxer-readahead-secs", c"45"),
             (c"hr-seek", c"yes"),
             (c"force-seekable", c"yes"),
             (c"audio-client-name", c"Laterna"),
@@ -626,6 +651,36 @@ impl<'a> Mpv<'a> {
         ] {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
+        }
+        let forward_secs = self
+            .storage
+            .preference(BUFFER_FORWARD_KEY)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(DEFAULT_BUFFER_FORWARD_SECS)
+            .clamp(5, 300);
+        let backward_secs = self
+            .storage
+            .preference(BUFFER_BACKWARD_KEY)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(DEFAULT_BUFFER_BACKWARD_SECS)
+            .clamp(0, 300);
+        self.buffer_forward_secs.set(forward_secs);
+        self.buffer_backward_secs.set(backward_secs);
+        let fwd_mib = forward_max_bytes_mib(forward_secs);
+        let bwd_mib = backward_max_bytes_mib(backward_secs);
+        if let Ok(v) = CString::new(format!("{fwd_mib}MiB")) {
+            let _ = self.set_option(c"demuxer-max-bytes", &v);
+        }
+        let bwd_str = if bwd_mib == 0 {
+            "0".to_owned()
+        } else {
+            format!("{bwd_mib}MiB")
+        };
+        if let Ok(v) = CString::new(bwd_str) {
+            let _ = self.set_option(c"demuxer-max-back-bytes", &v);
+        }
+        if let Ok(v) = CString::new(forward_secs.to_string()) {
+            let _ = self.set_option(c"demuxer-readahead-secs", &v);
         }
         let cache_dir = playback_cache_dir();
         if let Some(cache_str) = cache_dir.to_str()
@@ -822,6 +877,7 @@ impl<'a> Mpv<'a> {
         match command {
             PlayerCommand::LoadFile(path) => {
                 // Reopening the same file picks up where it is now.
+                self.intro_pending.set(false);
                 self.save_progress();
                 self.reset_stream_cache_state(false, false);
                 let resume = self.storage.resume_point(&path);
@@ -834,7 +890,17 @@ impl<'a> Mpv<'a> {
                     self.pending_playlist.replace(None);
                 }
             }
+            PlayerCommand::LoadIntro(path) => {
+                self.pending_playlist.replace(None);
+                self.stream.replace(None);
+                self.current.replace(None);
+                self.intro_pending.set(true);
+                self.reset_stream_cache_state(false, false);
+                info!("loading intro {path}");
+                self.load(&path, "aid=no,loop-file=inf", None);
+            }
             PlayerCommand::LoadStream(stream) => {
+                self.intro_pending.set(false);
                 self.pending_playlist.replace(None);
                 self.save_progress();
                 self.reset_stream_cache_state(true, stream.live);
@@ -859,7 +925,7 @@ impl<'a> Mpv<'a> {
                     options.push(option("referrer", referer));
                 }
                 if !stream.live {
-                    options.push("cache-secs=45".to_owned());
+                    options.push(format!("cache-secs={}", self.buffer_forward_secs.get()));
                     options.push("cache-on-disk=yes".to_owned());
                 } else {
                     options.push("cache-on-disk=no".to_owned());
@@ -890,6 +956,7 @@ impl<'a> Mpv<'a> {
                 self.load(&stream.video_url, &options.join(","), announce);
             }
             PlayerCommand::Stop => {
+                self.intro_pending.set(false);
                 self.pending_playlist.replace(None);
                 self.save_progress();
                 self.reset_stream_cache_state(false, false);
@@ -996,6 +1063,26 @@ impl<'a> Mpv<'a> {
             }
             PlayerCommand::SetPersonalMode(on) => {
                 self.personal_mode.set(on);
+            }
+            PlayerCommand::SetBuffer {
+                forward_secs,
+                backward_secs,
+            } => {
+                let fwd = forward_secs.clamp(5, 300);
+                let bwd = backward_secs.clamp(0, 300);
+                self.buffer_forward_secs.set(fwd);
+                self.buffer_backward_secs.set(bwd);
+                let fwd_mib = forward_max_bytes_mib(fwd);
+                let bwd_mib = backward_max_bytes_mib(bwd);
+                let bwd_str = if bwd_mib == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("{bwd_mib}MiB")
+                };
+                let _ = self.command_async(&["set", "demuxer-readahead-secs", &fwd.to_string()]);
+                let _ = self.command_async(&["set", "cache-secs", &fwd.to_string()]);
+                let _ = self.command_async(&["set", "demuxer-max-bytes", &format!("{fwd_mib}MiB")]);
+                let _ = self.command_async(&["set", "demuxer-max-back-bytes", &bwd_str]);
             }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
@@ -1318,7 +1405,7 @@ impl<'a> Mpv<'a> {
                     None => (None, None, None, false),
                 };
                 match path {
-                    Some(path) => {
+                    Some(path) if !self.intro_pending.get() => {
                         let title = self.get_string(c"media-title");
                         self.events.send(PlayerEvent::Path(path.clone()));
                         self.current.replace(Some(Current {
@@ -1342,6 +1429,10 @@ impl<'a> Mpv<'a> {
                             ended: false,
                             is_personal,
                         });
+                    }
+                    Some(path) => {
+                        self.current.replace(None);
+                        self.events.send(PlayerEvent::Path(path));
                     }
                     None => error!("could not read the path of the loaded file"),
                 }
@@ -1726,7 +1817,10 @@ fn coalesce_commands(commands: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
         .rposition(|c| {
             matches!(
                 c,
-                PlayerCommand::LoadFile(_) | PlayerCommand::LoadStream(_) | PlayerCommand::Stop
+                PlayerCommand::LoadFile(_)
+                | PlayerCommand::LoadIntro(_)
+                | PlayerCommand::LoadStream(_)
+                | PlayerCommand::Stop
             )
         })
         .unwrap_or(0);
@@ -1931,5 +2025,16 @@ mod tests {
         let incoming = vec![(45.5, 90.0), (150.0, 180.0), (300.0, 320.0)];
         let merged = merge_cache_ranges(&existing, &incoming);
         assert_eq!(merged, vec![(0.0, 90.0), (120.0, 180.0), (300.0, 320.0)]);
+    }
+
+    #[test]
+    fn buffer_byte_limits_scale_and_clamp() {
+        assert_eq!(forward_max_bytes_mib(5), 32);
+        assert_eq!(forward_max_bytes_mib(45), 90);
+        assert_eq!(forward_max_bytes_mib(300), 512);
+        assert_eq!(backward_max_bytes_mib(0), 0);
+        assert_eq!(backward_max_bytes_mib(5), 16);
+        assert_eq!(backward_max_bytes_mib(20), 30);
+        assert_eq!(backward_max_bytes_mib(300), 384);
     }
 }

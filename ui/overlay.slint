@@ -17,6 +17,21 @@ component SiteIcon inherits Image {
         : @image-url("icons/link.svg");
 }
 
+// Monochrome vector glyph for minimal HUD profile badges.
+component MinimalSiteGlyph inherits Path {
+    in property <int> site-id;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill-rule: evenodd;
+    commands: site-id == 1
+        ? "M23.5 6.19a3.02 3.02 0 0 0-2.12-2.14C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.38.55A3.02 3.02 0 0 0 .5 6.19C0 8.07 0 12 0 12s0 3.93.5 5.81a3.02 3.02 0 0 0 2.12 2.14c1.88.55 9.38.55 9.38.55s7.5 0 9.38-.55a3.02 3.02 0 0 0 2.12-2.14C24 15.93 24 12 24 12s0-3.93-.5-5.81z M9.6 15.57V8.43L15.82 12 9.6 15.57z"
+        : site-id == 2
+        ? "M4.265 3 3 6.236v13.223h4.502V22l2.531-2.541h3.937L21 12.429V3H4.265zm14.907 8.59-3.094 3.094h-4.782l-2.671 2.671v-2.671H5.53V4.687h13.642v6.903z M15.656 7.5h1.688v4.781h-1.688V7.5zm-4.5 0h1.688v4.781h-1.688V7.5z"
+        : site-id == 3
+        ? "M3 2h5.5v5.5H11V5h2.5V2.5H21V8h-2.5v2.5H16v3h2.5V16H21v5.5h-7.5V19H11v-2.5H8.5V22H3V2z"
+        : "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z";
+}
+
 // A 16px (scaled) icon on a button of the bottom bar. An icon is a filled path, a stroked one, or both.
 component BarButton inherits TouchArea {
     in property <string> fill-commands;
@@ -118,11 +133,32 @@ export struct AccountRow {
     pin-label: string,
 }
 
+// Per-channel earned points & watch time shown in the Accounts footer.
+export struct SessionPointsItem {
+    site-id: int,
+    channel: string,
+    points-text: string,
+    watch-time-text: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
+// One channel row in Options watch orders or points history.
+export struct WatchChannelRow {
+    site-id: int,
+    channel: string,
+    points-text: string,
+    watch-time-text: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
 // One badge in the bottom-right stack.
 export struct UserBadgeItem {
     site-id: int,
     name: string,
     subtitle: string,
+    channel: string,
     avatar: image,
     has-avatar: bool,
     health: int,
@@ -503,7 +539,7 @@ export component OverlayWindow inherits Window {
     min-width: 0px;
     min-height: 0px;
 
-    in property <bool> hud-visible: true;
+    in property <bool> hud-visible: false;
     in property <bool> playing;
     // In seconds. The duration is 0 while it is unknown.
     in property <float> position;
@@ -578,9 +614,28 @@ export component OverlayWindow inherits Window {
     in property <[AccountRow]> account-rows;
     in property <bool> any-account-signed-in;
     in property <bool> auto-claim-points: true;
-    in property <string> points-session-text;
+    in property <[SessionPointsItem]> session-points-items;
     // Bottom-right stacked signed-in user badges (avatar, username, channel points).
     in property <[UserBadgeItem]> user-badges;
+    in property <bool> badges-minimal: false;
+    in property <float> badge-reveal-progress: 0.0;
+    in property <float> badge-pulse: 0.0;
+    in property <float> connecting-pulse: 1.0;
+    in property <bool> any-badge-connecting: false;
+    // Options modal (Ctrl+O).
+    in-out property <bool> options-open: false;
+    in property <int> buffer-forward-secs: 45;
+    in property <int> buffer-backward-secs: 20;
+    in property <[WatchChannelRow]> twitch-watch-order: [];
+    in property <[WatchChannelRow]> kick-watch-order: [];
+    in property <bool> options-history-view: false;
+    in property <[WatchChannelRow]> points-history-rows: [];
+    in property <string> options-watch-summary: "";
+    in property <bool> intro-mode: false;
+    in property <bool> enable-intro: true;
+    in property <int> options-input-target: 0;
+    in property <string> options-twitch-input: "";
+    in property <string> options-kick-input: "";
     // Active video resolution badge (e.g. "1080p", "4K"), empty when there is no video.
     in property <string> quality-label;
     // Active playback speed label (e.g. "1×", "1.5×") and whether it differs from 1×.
@@ -667,6 +722,17 @@ export component OverlayWindow inherits Window {
     callback account-pin(index: int);
     callback toggle-auto-claim();
     callback accounts-closed();
+    callback options-closed();
+    callback options-buffer-forward(delta: int);
+    callback options-buffer-backward(delta: int);
+    callback options-toggle-minimal-badges();
+    callback options-toggle-intro();
+    callback options-focus-input(target: int);
+    callback options-add-channel(site: int);
+    callback options-reorder-channel(site: int, from-index: int, to-index: int);
+    callback options-remove-channel(site: int, index: int);
+    callback options-toggle-history();
+    callback options-add-from-history(site: int, channel: string);
     // The pointer is over the seekbar, at this fraction of it.
     callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
@@ -713,7 +779,8 @@ export component OverlayWindow inherits Window {
             width: 100%;
             property <bool> has-owner: root.owner-name != "" || root.owner-has-avatar;
             height: (top.has-owner ? 92px : 60px) * root.ui-scale;
-            background: @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
+            background: root.intro-mode ? transparent
+                : @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
             // Only close in picture-in-picture, and none in fullscreen.
             property <length> buttons-width: root.fullscreen ? 0px : root.pip ? 46px : 138px;
             property <length> row-h: max(44px * root.ui-scale, 32px);
@@ -725,7 +792,7 @@ export component OverlayWindow inherits Window {
             property <length> owner-h: max(24px * root.ui-scale, 16px);
 
             SiteIcon {
-                visible: root.site-id > 0;
+                visible: !root.intro-mode && root.site-id > 0;
                 site-id: root.site-id;
                 x: top.pad-x;
                 y: (top.row-h - self.height) / 2;
@@ -734,6 +801,7 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
+                visible: !root.intro-mode;
                 x: top.title-x + 1px;
                 y: 1.5px;
                 width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
@@ -746,6 +814,7 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
+                visible: !root.intro-mode;
                 x: top.title-x;
                 y: 0;
                 width: max(parent.width - parent.buttons-width - self.x - top.pad-x, 0px);
@@ -758,7 +827,7 @@ export component OverlayWindow inherits Window {
             }
 
             Rectangle {
-                visible: root.owner-has-avatar;
+                visible: !root.intro-mode && root.owner-has-avatar;
                 x: top.pad-x;
                 y: top.owner-y + (top.owner-h - top.avatar-sz) / 2;
                 width: top.avatar-sz;
@@ -1125,7 +1194,7 @@ export component OverlayWindow inherits Window {
         }
 
         bar := Rectangle {
-            visible: root.hud-opacity > 0.001;
+            visible: !root.intro-mode && root.hud-opacity > 0.001;
             opacity: root.hud-opacity;
             property <float> s: root.ui-scale;
             y: parent.height - self.height;
@@ -1655,12 +1724,13 @@ export component OverlayWindow inherits Window {
 
         // Bottom-right stacked signed-in user badges (avatar, username, channel points).
         user-badges-stack := VerticalLayout {
-            visible: root.user-badges.length > 0 && root.hud-opacity > 0.001 && !root.menu-open && !root.accounts-open;
-            opacity: root.hud-opacity;
+            property <float> eff-op: max(root.hud-opacity, root.badge-reveal-progress);
+            visible: !root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.accounts-open && !root.options-open;
+            opacity: self.eff-op;
             property <float> s: root.ui-scale;
             width: min(max(self.preferred-width, 160px * self.s), 340px * self.s);
             height: self.preferred-height;
-            x: parent.width - self.width - 14px * self.s;
+            x: parent.width - self.width - 14px * self.s + (1.0 - self.eff-op) * 18px * self.s;
             y: parent.height - bar.height - self.height - 10px * self.s;
             spacing: 6px * self.s;
 
@@ -1738,6 +1808,18 @@ export component OverlayWindow inherits Window {
                     }
 
                     Rectangle {
+                        visible: badge.subtitle != "" && badge.health == 1 && root.badge-pulse > 0.001;
+                        x: b-name.x - (3px * root.badge-pulse) * badge-card.s;
+                        y: 25px * badge-card.s - (3px * root.badge-pulse) * badge-card.s;
+                        width: (6px + 6px * root.badge-pulse) * badge-card.s;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        border-width: 1px;
+                        border-color: #2ecc87;
+                        opacity: (1.0 - root.badge-pulse) * 0.85;
+                    }
+
+                    Rectangle {
                         visible: badge.subtitle != "";
                         x: b-name.x;
                         y: 25px * badge-card.s;
@@ -1763,6 +1845,90 @@ export component OverlayWindow inherits Window {
                         font-size: max(10.5px * badge-card.s, 9px);
                         font-weight: 600;
                     }
+                }
+            }
+        }
+
+        // Minimal bottom-right profile badges (borderless whiteish monochrome glyphs; pulse while connecting).
+        user-badges-minimal := HorizontalLayout {
+            property <float> eff-op: max(max(root.hud-opacity, root.badge-reveal-progress), root.any-badge-connecting ? 1.0 : 0.0);
+            visible: root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.accounts-open && !root.options-open;
+            opacity: self.eff-op;
+            property <float> s: root.ui-scale;
+            width: self.preferred-width;
+            height: 26px * self.s;
+            x: parent.width - self.width - 14px * self.s + (1.0 - self.eff-op) * 14px * self.s;
+            y: parent.height - bar.height - self.height - 10px * self.s;
+            spacing: 8px * self.s;
+
+            for badge in root.user-badges: min-badge := TouchArea {
+                property <float> s: user-badges-minimal.s;
+                width: 26px * self.s;
+                height: 26px * self.s;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle-accounts();
+                }
+
+                // Centered streamer name above the glyph on hover, with drop shadow for readability.
+                Rectangle {
+                    visible: min-badge.has-hover && badge.channel != "";
+                    width: hover-fg.preferred-width + 4px;
+                    height: 16px * min-badge.s;
+                    x: min((parent.width - self.width) / 2, parent.width - self.width + 6px);
+                    y: -20px * min-badge.s;
+
+                    Text {
+                        x: 0;
+                        y: 1px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: badge.channel;
+                        color: #000000e0;
+                        font-size: max(11px * min-badge.s, 9.5px);
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: 1px;
+                        y: 1.5px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: badge.channel;
+                        color: #000000b0;
+                        font-size: max(11px * min-badge.s, 9.5px);
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    hover-fg := Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        text: badge.channel;
+                        color: #ffffff;
+                        font-size: max(11px * min-badge.s, 9.5px);
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 4px * min-badge.s;
+                    background: min-badge.has-hover ? #ffffff18 : transparent;
+                }
+
+                MinimalSiteGlyph {
+                    site-id: badge.site-id;
+                    width: 18px * min-badge.s;
+                    height: 18px * min-badge.s;
+                    fill: min-badge.has-hover ? #ffffff : #ffffffc8;
+                    opacity: badge.health == 2 ? root.connecting-pulse : 1.0;
                 }
             }
         }
@@ -2602,7 +2768,9 @@ export component OverlayWindow inherits Window {
                 property <length> stroke: 2px;
 
                 width: min(460px * self.s, root.width - 32px);
-                height: min(350px * self.s, root.height - 32px);
+                height: root.session-points-items.length > 0
+                    ? min(408px * self.s, root.height - 32px)
+                    : min(344px * self.s, root.height - 32px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 clicked => { }
@@ -2818,10 +2986,12 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                // Footer: Auto-claim channel points toggle + session counter
+                // Footer: Auto-claim channel points toggle + per-channel streamer mini-cards
+                property <length> footer-top: accounts-card.header-h + 216px * accounts-card.s;
+
                 Rectangle {
                     x: accounts-card.pad;
-                    y: parent.height - 62px * accounts-card.s;
+                    y: accounts-card.footer-top;
                     width: parent.width - 2 * accounts-card.pad;
                     height: 1px;
                     background: #ffffff14;
@@ -2829,28 +2999,19 @@ export component OverlayWindow inherits Window {
 
                 Text {
                     x: accounts-card.pad;
-                    y: parent.height - 50px * accounts-card.s;
+                    y: accounts-card.footer-top + 12px * accounts-card.s;
                     width: parent.width - 2 * accounts-card.pad - 68px * accounts-card.s;
+                    height: 24px * accounts-card.s;
+                    vertical-alignment: center;
                     text: "Auto-claim channel points (Twitch & Kick)";
                     overflow: elide;
                     color: #ffffffd0;
                     font-size: max(11.5px * accounts-card.s, 10px);
                 }
 
-                Text {
-                    visible: root.points-session-text != "";
-                    x: accounts-card.pad;
-                    y: parent.height - 30px * accounts-card.s;
-                    width: parent.width - 2 * accounts-card.pad - 68px * accounts-card.s;
-                    text: root.points-session-text;
-                    overflow: elide;
-                    color: #2ecc87;
-                    font-size: max(10.5px * accounts-card.s, 9px);
-                }
-
                 auto-claim-btn := TouchArea {
                     x: parent.width - accounts-card.pad - 54px * accounts-card.s;
-                    y: parent.height - 46px * accounts-card.s;
+                    y: accounts-card.footer-top + 12px * accounts-card.s;
                     width: 54px * accounts-card.s;
                     height: 24px * accounts-card.s;
                     mouse-cursor: pointer;
@@ -2872,6 +3033,1002 @@ export component OverlayWindow inherits Window {
                             font-weight: 700;
                             vertical-alignment: center;
                             horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    visible: root.session-points-items.length > 0;
+                    x: accounts-card.pad;
+                    y: accounts-card.footer-top + 46px * accounts-card.s;
+                    width: parent.width - 2 * accounts-card.pad;
+                    height: 42px * accounts-card.s;
+                    spacing: 8px * accounts-card.s;
+
+                    for item in root.session-points-items: Rectangle {
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff18;
+                        clip: true;
+
+                        property <color> accent: item.site-id == 2 ? #9146ff
+                            : item.site-id == 3 ? #53fc18
+                            : #2ecc87;
+
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: 2.5px;
+                            height: parent.height;
+                            background: parent.accent;
+                        }
+
+                        SiteIcon {
+                            site-id: item.site-id;
+                            x: 10px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px * accounts-card.s;
+                            height: 12px * accounts-card.s;
+                        }
+
+                        Rectangle {
+                            x: 27px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 24px * accounts-card.s;
+                            height: 24px * accounts-card.s;
+                            border-radius: self.width / 2;
+                            background: #ffffff14;
+                            clip: true;
+
+                            Image {
+                                visible: item.has-avatar;
+                                width: 100%;
+                                height: 100%;
+                                source: item.avatar;
+                                image-fit: cover;
+                            }
+
+                            SiteIcon {
+                                visible: !item.has-avatar;
+                                site-id: item.site-id;
+                                width: 12px * accounts-card.s;
+                                height: 12px * accounts-card.s;
+                            }
+                        }
+
+                        Text {
+                            x: 58px * accounts-card.s;
+                            y: 6px * accounts-card.s;
+                            width: max(parent.width - 66px * accounts-card.s, 0px);
+                            overflow: elide;
+                            text: item.channel;
+                            color: #ffffff;
+                            font-size: max(11.5px * accounts-card.s, 10px);
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            x: 58px * accounts-card.s;
+                            y: 22px * accounts-card.s;
+                            width: max(parent.width - 66px * accounts-card.s, 0px);
+                            overflow: elide;
+                            text: item.watch-time-text + " · " + item.points-text;
+                            color: #2ecc87;
+                            font-size: max(10px * accounts-card.s, 9px);
+                            font-weight: 600;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Options overlay (Ctrl+O).
+        options-backdrop := TouchArea {
+            visible: root.options-open;
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => {
+                root.options-closed();
+            }
+
+            Rectangle {
+                background: #00000090;
+            }
+
+            options-card := TouchArea {
+                property <float> s: clamp(min(root.width / 1280px, root.height / 720px), 0.72, 1.15);
+                property <length> pad: 20px * self.s;
+                property <length> header-h: 46px * self.s;
+                property <length> arm: 14px * self.s;
+                property <length> stroke: 2px;
+
+                width: min(580px * self.s, root.width - 32px);
+                height: min(604px * self.s, root.height - 32px);
+                property <int> drag-site: -1;
+                property <int> drag-from: -1;
+                property <int> drag-to: -1;
+                property <length> drag-start-y: 0px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                clicked => { }
+
+                Rectangle {
+                    background: #0d0e11f7;
+                    border-width: 1px;
+                    border-color: #ffffff18;
+                }
+
+                // Corner brackets
+                Rectangle { x: 0; y: 0; width: options-card.arm; height: options-card.stroke; background: #ffffff60; }
+                Rectangle { x: 0; y: 0; width: options-card.stroke; height: options-card.arm; background: #ffffff60; }
+                Rectangle { x: parent.width - options-card.arm; y: 0; width: options-card.arm; height: options-card.stroke; background: #ffffff60; }
+                Rectangle { x: parent.width - options-card.stroke; y: 0; width: options-card.stroke; height: options-card.arm; background: #ffffff60; }
+                Rectangle { x: 0; y: parent.height - options-card.stroke; width: options-card.arm; height: options-card.stroke; background: #ffffff60; }
+                Rectangle { x: 0; y: parent.height - options-card.arm; width: options-card.stroke; height: options-card.arm; background: #ffffff60; }
+                Rectangle { x: parent.width - options-card.arm; y: parent.height - options-card.stroke; width: options-card.arm; height: options-card.stroke; background: #ffffff60; }
+                Rectangle { x: parent.width - options-card.stroke; y: parent.height - options-card.arm; width: options-card.stroke; height: options-card.arm; background: #ffffff60; }
+
+                Text {
+                    x: options-card.pad;
+                    y: 0;
+                    height: options-card.header-h;
+                    vertical-alignment: center;
+                    text: "OPTIONS";
+                    color: #ffffff;
+                    font-size: max(13px * options-card.s, 11px);
+                    letter-spacing: 0.8px;
+                }
+
+                Rectangle {
+                    x: parent.width - 96px * options-card.s;
+                    y: (options-card.header-h - self.height) / 2;
+                    width: 48px * options-card.s;
+                    height: 20px * options-card.s;
+                    border-width: 1px;
+                    border-color: #ffffff24;
+                    background: #ffffff0c;
+
+                    Text {
+                        text: "Ctrl+O";
+                        color: #ffffff80;
+                        font-size: max(9.5px * options-card.s, 8.5px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                options-close-btn := TouchArea {
+                    x: parent.width - 38px * options-card.s;
+                    y: (options-card.header-h - self.height) / 2;
+                    width: 28px * options-card.s;
+                    height: 28px * options-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.options-closed();
+                    }
+
+                    Rectangle {
+                        border-radius: 3px;
+                        background: options-close-btn.has-hover ? #ffffff20 : transparent;
+                    }
+
+                    Path {
+                        width: 10px * options-card.s;
+                        height: 10px * options-card.s;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        fill: transparent;
+                        stroke: options-close-btn.has-hover ? #ffffff : #ffffffa0;
+                        stroke-width: 1.5px;
+                        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                    }
+                }
+
+                Rectangle {
+                    x: options-card.pad;
+                    y: options-card.header-h;
+                    width: parent.width - 2 * options-card.pad;
+                    height: 1px;
+                    background: #ffffff18;
+                }
+
+                // Buffer & Badge settings
+                VerticalLayout {
+                    x: options-card.pad;
+                    y: options-card.header-h + 12px * options-card.s;
+                    width: parent.width - 2 * options-card.pad;
+                    spacing: 8px * options-card.s;
+
+                    // Row 1: Buffer time next (forward)
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Buffer time next (forward)";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        buf-fwd-minus := TouchArea {
+                            x: parent.width - 122px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-buffer-forward(-15); }
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff24;
+                                background: buf-fwd-minus.has-hover ? #ffffff22 : #ffffff0e;
+                                Text { text: "−"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+
+                        Text {
+                            x: parent.width - 90px * options-card.s;
+                            width: 48px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            text: root.buffer-forward-secs + "s";
+                            color: #5cb8ff;
+                            font-size: max(12px * options-card.s, 10px);
+                            font-weight: 700;
+                        }
+
+                        buf-fwd-plus := TouchArea {
+                            x: parent.width - 38px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-buffer-forward(15); }
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff24;
+                                background: buf-fwd-plus.has-hover ? #ffffff22 : #ffffff0e;
+                                Text { text: "+"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // Row 2: Buffer time previous (backward)
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Buffer time previous (backward)";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        buf-bwd-minus := TouchArea {
+                            x: parent.width - 122px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-buffer-backward(-10); }
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff24;
+                                background: buf-bwd-minus.has-hover ? #ffffff22 : #ffffff0e;
+                                Text { text: "−"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+
+                        Text {
+                            x: parent.width - 90px * options-card.s;
+                            width: 48px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            text: root.buffer-backward-secs + "s";
+                            color: #5cb8ff;
+                            font-size: max(12px * options-card.s, 10px);
+                            font-weight: 700;
+                        }
+
+                        buf-bwd-plus := TouchArea {
+                            x: parent.width - 38px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-buffer-backward(10); }
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff24;
+                                background: buf-bwd-plus.has-hover ? #ffffff22 : #ffffff0e;
+                                Text { text: "+"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // Row 3: Signed-in profile badge banners style
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Signed-in profile badges";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        badge-style-btn := TouchArea {
+                            x: parent.width - 122px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 112px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-toggle-minimal-badges(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: root.badges-minimal ? #2ecc8780 : #ffffff28;
+                                background: root.badges-minimal
+                                    ? (badge-style-btn.has-hover ? #2ecc8738 : #2ecc8720)
+                                    : (badge-style-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                                Text {
+                                    text: root.badges-minimal ? "Minimal" : "Full Banner";
+                                    color: root.badges-minimal ? #2ecc87 : #ffffffe0;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 4: Enable Laterna launch intro video
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Enable Laterna intro";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        intro-toggle-btn := TouchArea {
+                            x: parent.width - 122px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 112px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-toggle-intro(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: root.enable-intro ? #2ecc8780 : #ffffff28;
+                                background: root.enable-intro
+                                    ? (intro-toggle-btn.has-hover ? #2ecc8738 : #2ecc8720)
+                                    : (intro-toggle-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                                Text {
+                                    text: root.enable-intro ? "ON" : "OFF";
+                                    color: root.enable-intro ? #2ecc87 : #ffffff90;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Watch Order / History header bar
+                Text {
+                    x: options-card.pad;
+                    y: options-card.header-h + 188px * options-card.s;
+                    height: 24px * options-card.s;
+                    vertical-alignment: center;
+                    text: root.options-history-view ? "POINTS & WATCH HISTORY" : "WATCH ORDERS (DRAG)";
+                    color: #ffffff88;
+                    font-size: max(10px * options-card.s, 9px);
+                    letter-spacing: 0.7px;
+                }
+
+                Text {
+                    visible: root.options-watch-summary != "";
+                    x: options-card.pad + 150px * options-card.s;
+                    y: options-card.header-h + 188px * options-card.s;
+                    width: parent.width - self.x - options-card.pad - 114px * options-card.s;
+                    height: 24px * options-card.s;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    text: root.options-watch-summary;
+                    color: #5cb8ff;
+                    font-size: max(10px * options-card.s, 9px);
+                    font-weight: 700;
+                }
+
+                see-history-btn := TouchArea {
+                    x: parent.width - options-card.pad - 108px * options-card.s;
+                    y: options-card.header-h + 188px * options-card.s;
+                    width: 108px * options-card.s;
+                    height: 24px * options-card.s;
+                    mouse-cursor: pointer;
+                    clicked => { root.options-toggle-history(); }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: root.options-history-view ? #5cb8ff80 : #ffffff28;
+                        background: root.options-history-view
+                            ? (see-history-btn.has-hover ? #5cb8ff38 : #5cb8ff20)
+                            : (see-history-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                        Text {
+                            text: root.options-history-view ? "← Watch orders" : "See history";
+                            color: root.options-history-view ? #8ad0ff : #ffffffe0;
+                            font-size: max(10.5px * options-card.s, 9px);
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                // Channel "To Watch" Orders (Twitch & Kick side-by-side)
+                HorizontalLayout {
+                    visible: !root.options-history-view;
+                    x: options-card.pad;
+                    y: options-card.header-h + 218px * options-card.s;
+                    width: parent.width - 2 * options-card.pad;
+                    height: parent.height - self.y - 16px * options-card.s;
+                    spacing: 10px * options-card.s;
+
+                    // Twitch watch order column
+                    Rectangle {
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Rectangle { x: 0; y: 0; width: parent.width; height: 2px; background: #9146ff; }
+
+                        SiteIcon {
+                            site-id: 2;
+                            x: 10px * options-card.s;
+                            y: 10px * options-card.s;
+                            width: 14px * options-card.s;
+                            height: 14px * options-card.s;
+                        }
+
+                        Text {
+                            x: 30px * options-card.s;
+                            y: 8px * options-card.s;
+                            text: "Twitch Watch Order";
+                            color: #ffffff;
+                            font-size: max(11.5px * options-card.s, 10px);
+                            font-weight: 700;
+                        }
+
+                        tw-input-area := TouchArea {
+                            x: 10px * options-card.s;
+                            y: 32px * options-card.s;
+                            width: parent.width - 54px * options-card.s;
+                            height: 26px * options-card.s;
+                            mouse-cursor: text;
+                            clicked => { root.options-focus-input(1); }
+
+                            Rectangle {
+                                background: #0a0b0e;
+                                border-width: 1px;
+                                border-color: root.options-input-target == 1 ? #9146ff : #ffffff24;
+
+                                Text {
+                                    x: 8px * options-card.s;
+                                    width: parent.width - 14px * options-card.s;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    text: root.options-twitch-input != "" ? root.options-twitch-input
+                                        : (root.options-input-target == 1 ? "Type channel..." : "Add channel...");
+                                    color: root.options-twitch-input != "" ? #ffffff : #ffffff50;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                }
+                            }
+                        }
+
+                        tw-add-btn := TouchArea {
+                            x: parent.width - 38px * options-card.s;
+                            y: 32px * options-card.s;
+                            width: 28px * options-card.s;
+                            height: 26px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-add-channel(0); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #9146ff80;
+                                background: tw-add-btn.has-hover ? #9146ff40 : #9146ff22;
+                                Text { text: "+"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+
+                        Flickable {
+                            x: 10px * options-card.s;
+                            y: 66px * options-card.s;
+                            width: parent.width - 20px * options-card.s;
+                            height: max(parent.height - 74px * options-card.s, 0px);
+                            content-height: tw-list.preferred-height;
+
+                            tw-list := VerticalLayout {
+                                width: parent.width;
+                                spacing: 4px * options-card.s;
+
+                                for ch[idx] in root.twitch-watch-order: tw-row := TouchArea {
+                                    property <bool> is-dragging: options-card.drag-site == 0 && options-card.drag-from == idx;
+                                    property <bool> is-target: options-card.drag-site == 0 && options-card.drag-to == idx && options-card.drag-from != idx;
+                                    height: 36px * options-card.s;
+                                    mouse-cursor: self.pressed ? grabbing : grab;
+                                    pointer-event(ev) => {
+                                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                            options-card.drag-site = 0;
+                                            options-card.drag-from = idx;
+                                            options-card.drag-to = idx;
+                                            options-card.drag-start-y = self.mouse-y;
+                                        } else if (ev.kind == PointerEventKind.up && options-card.drag-site == 0) {
+                                            if (options-card.drag-from >= 0 && options-card.drag-to >= 0 && options-card.drag-from != options-card.drag-to) {
+                                                root.options-reorder-channel(0, options-card.drag-from, options-card.drag-to);
+                                            }
+                                            options-card.drag-site = -1;
+                                            options-card.drag-from = -1;
+                                            options-card.drag-to = -1;
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && options-card.drag-site == 0 && options-card.drag-from == idx) {
+                                            options-card.drag-to = clamp(
+                                                options-card.drag-from + round((self.mouse-y - options-card.drag-start-y) / (40px * options-card.s)),
+                                                0,
+                                                max(root.twitch-watch-order.length - 1, 0)
+                                            );
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        background: tw-row.is-dragging ? #252b3b : (tw-row.has-hover ? #202533 : #1b1f2a);
+                                        border-width: 1px;
+                                        border-color: tw-row.is-dragging ? #9146ff : #ffffff14;
+                                    }
+
+                                    // Drop insertion indicator bar
+                                    Rectangle {
+                                        visible: tw-row.is-target;
+                                        x: 0;
+                                        y: options-card.drag-to < options-card.drag-from ? 0 : parent.height - 2px;
+                                        width: parent.width;
+                                        height: 2px;
+                                        background: #9146ff;
+                                    }
+
+                                    Path {
+                                        x: 5px * options-card.s;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 8px * options-card.s;
+                                        height: 12px * options-card.s;
+                                        viewbox-width: 10;
+                                        viewbox-height: 14;
+                                        fill: #ffffff45;
+                                        commands: "M 2 2 h 2 v 2 h -2 Z M 6 2 h 2 v 2 h -2 Z M 2 6 h 2 v 2 h -2 Z M 6 6 h 2 v 2 h -2 Z M 2 10 h 2 v 2 h -2 Z M 6 10 h 2 v 2 h -2 Z";
+                                    }
+
+                                    Rectangle {
+                                        x: 18px * options-card.s;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 22px * options-card.s;
+                                        height: 22px * options-card.s;
+                                        border-radius: self.width / 2;
+                                        background: #ffffff12;
+                                        clip: true;
+
+                                        Image {
+                                            visible: ch.has-avatar;
+                                            width: 100%;
+                                            height: 100%;
+                                            source: ch.avatar;
+                                            image-fit: cover;
+                                        }
+
+                                        SiteIcon {
+                                            visible: !ch.has-avatar;
+                                            site-id: 2;
+                                            width: 13px * options-card.s;
+                                            height: 13px * options-card.s;
+                                        }
+                                    }
+
+                                    Text {
+                                        x: 46px * options-card.s;
+                                        y: 4px * options-card.s;
+                                        width: parent.width - 72px * options-card.s;
+                                        overflow: elide;
+                                        text: (idx + 1) + ". " + ch.channel;
+                                        color: #ffffffe8;
+                                        font-size: max(11px * options-card.s, 9.5px);
+                                        font-weight: 700;
+                                    }
+
+                                    Text {
+                                        x: 46px * options-card.s;
+                                        y: 19px * options-card.s;
+                                        width: parent.width - 72px * options-card.s;
+                                        overflow: elide;
+                                        text: ch.watch-time-text != ""
+                                            ? ch.points-text + " · " + ch.watch-time-text
+                                            : ch.points-text;
+                                        color: ch.points-text == "0 pts" && ch.watch-time-text == "" ? #ffffff55 : #2ecc87;
+                                        font-size: max(9.5px * options-card.s, 8.5px);
+                                        font-weight: 600;
+                                    }
+
+                                    tw-rm := TouchArea {
+                                        x: parent.width - 24px * options-card.s;
+                                        width: 22px * options-card.s;
+                                        height: parent.height;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.options-remove-channel(0, idx); }
+                                        Text { text: "×"; color: tw-rm.has-hover ? #e06c6c : #ffffff80; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Kick watch order column
+                    Rectangle {
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Rectangle { x: 0; y: 0; width: parent.width; height: 2px; background: #53fc18; }
+
+                        SiteIcon {
+                            site-id: 3;
+                            x: 10px * options-card.s;
+                            y: 10px * options-card.s;
+                            width: 14px * options-card.s;
+                            height: 14px * options-card.s;
+                        }
+
+                        Text {
+                            x: 30px * options-card.s;
+                            y: 8px * options-card.s;
+                            text: "Kick Watch Order";
+                            color: #ffffff;
+                            font-size: max(11.5px * options-card.s, 10px);
+                            font-weight: 700;
+                        }
+
+                        kk-input-area := TouchArea {
+                            x: 10px * options-card.s;
+                            y: 32px * options-card.s;
+                            width: parent.width - 54px * options-card.s;
+                            height: 26px * options-card.s;
+                            mouse-cursor: text;
+                            clicked => { root.options-focus-input(2); }
+
+                            Rectangle {
+                                background: #0a0b0e;
+                                border-width: 1px;
+                                border-color: root.options-input-target == 2 ? #53fc18 : #ffffff24;
+
+                                Text {
+                                    x: 8px * options-card.s;
+                                    width: parent.width - 14px * options-card.s;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    text: root.options-kick-input != "" ? root.options-kick-input
+                                        : (root.options-input-target == 2 ? "Type channel..." : "Add channel...");
+                                    color: root.options-kick-input != "" ? #ffffff : #ffffff50;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                }
+                            }
+                        }
+
+                        kk-add-btn := TouchArea {
+                            x: parent.width - 38px * options-card.s;
+                            y: 32px * options-card.s;
+                            width: 28px * options-card.s;
+                            height: 26px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.options-add-channel(1); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #53fc1880;
+                                background: kk-add-btn.has-hover ? #53fc1840 : #53fc1822;
+                                Text { text: "+"; color: #ffffff; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                            }
+                        }
+
+                        Flickable {
+                            x: 10px * options-card.s;
+                            y: 66px * options-card.s;
+                            width: parent.width - 20px * options-card.s;
+                            height: max(parent.height - 74px * options-card.s, 0px);
+                            content-height: kk-list.preferred-height;
+
+                            kk-list := VerticalLayout {
+                                width: parent.width;
+                                spacing: 4px * options-card.s;
+
+                                for ch[idx] in root.kick-watch-order: kk-row := TouchArea {
+                                    property <bool> is-dragging: options-card.drag-site == 1 && options-card.drag-from == idx;
+                                    property <bool> is-target: options-card.drag-site == 1 && options-card.drag-to == idx && options-card.drag-from != idx;
+                                    height: 36px * options-card.s;
+                                    mouse-cursor: self.pressed ? grabbing : grab;
+                                    pointer-event(ev) => {
+                                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                            options-card.drag-site = 1;
+                                            options-card.drag-from = idx;
+                                            options-card.drag-to = idx;
+                                            options-card.drag-start-y = self.mouse-y;
+                                        } else if (ev.kind == PointerEventKind.up && options-card.drag-site == 1) {
+                                            if (options-card.drag-from >= 0 && options-card.drag-to >= 0 && options-card.drag-from != options-card.drag-to) {
+                                                root.options-reorder-channel(1, options-card.drag-from, options-card.drag-to);
+                                            }
+                                            options-card.drag-site = -1;
+                                            options-card.drag-from = -1;
+                                            options-card.drag-to = -1;
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && options-card.drag-site == 1 && options-card.drag-from == idx) {
+                                            options-card.drag-to = clamp(
+                                                options-card.drag-from + round((self.mouse-y - options-card.drag-start-y) / (40px * options-card.s)),
+                                                0,
+                                                max(root.kick-watch-order.length - 1, 0)
+                                            );
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        background: kk-row.is-dragging ? #252b3b : (kk-row.has-hover ? #202533 : #1b1f2a);
+                                        border-width: 1px;
+                                        border-color: kk-row.is-dragging ? #53fc18 : #ffffff14;
+                                    }
+
+                                    Rectangle {
+                                        visible: kk-row.is-target;
+                                        x: 0;
+                                        y: options-card.drag-to < options-card.drag-from ? 0 : parent.height - 2px;
+                                        width: parent.width;
+                                        height: 2px;
+                                        background: #53fc18;
+                                    }
+
+                                    Path {
+                                        x: 5px * options-card.s;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 8px * options-card.s;
+                                        height: 12px * options-card.s;
+                                        viewbox-width: 10;
+                                        viewbox-height: 14;
+                                        fill: #ffffff45;
+                                        commands: "M 2 2 h 2 v 2 h -2 Z M 6 2 h 2 v 2 h -2 Z M 2 6 h 2 v 2 h -2 Z M 6 6 h 2 v 2 h -2 Z M 2 10 h 2 v 2 h -2 Z M 6 10 h 2 v 2 h -2 Z";
+                                    }
+
+                                    Rectangle {
+                                        x: 18px * options-card.s;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 22px * options-card.s;
+                                        height: 22px * options-card.s;
+                                        border-radius: self.width / 2;
+                                        background: #ffffff12;
+                                        clip: true;
+
+                                        Image {
+                                            visible: ch.has-avatar;
+                                            width: 100%;
+                                            height: 100%;
+                                            source: ch.avatar;
+                                            image-fit: cover;
+                                        }
+
+                                        SiteIcon {
+                                            visible: !ch.has-avatar;
+                                            site-id: 3;
+                                            width: 13px * options-card.s;
+                                            height: 13px * options-card.s;
+                                        }
+                                    }
+
+                                    Text {
+                                        x: 46px * options-card.s;
+                                        y: 4px * options-card.s;
+                                        width: parent.width - 72px * options-card.s;
+                                        overflow: elide;
+                                        text: (idx + 1) + ". " + ch.channel;
+                                        color: #ffffffe8;
+                                        font-size: max(11px * options-card.s, 9.5px);
+                                        font-weight: 700;
+                                    }
+
+                                    Text {
+                                        x: 46px * options-card.s;
+                                        y: 19px * options-card.s;
+                                        width: parent.width - 72px * options-card.s;
+                                        overflow: elide;
+                                        text: ch.watch-time-text != ""
+                                            ? ch.points-text + " · " + ch.watch-time-text
+                                            : ch.points-text;
+                                        color: ch.points-text == "0 pts" && ch.watch-time-text == "" ? #ffffff55 : #2ecc87;
+                                        font-size: max(9.5px * options-card.s, 8.5px);
+                                        font-weight: 600;
+                                    }
+
+                                    kk-rm := TouchArea {
+                                        x: parent.width - 24px * options-card.s;
+                                        width: 22px * options-card.s;
+                                        height: parent.height;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.options-remove-channel(1, idx); }
+                                        Text { text: "×"; color: kk-rm.has-hover ? #e06c6c : #ffffff80; font-size: 13px * options-card.s; vertical-alignment: center; horizontal-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Points History View ("See history" — every channel with points gained via Laterna)
+                Rectangle {
+                    visible: root.options-history-view;
+                    x: options-card.pad;
+                    y: options-card.header-h + 218px * options-card.s;
+                    width: parent.width - 2 * options-card.pad;
+                    height: parent.height - self.y - 16px * options-card.s;
+                    background: #14171f;
+                    border-width: 1px;
+                    border-color: #ffffff14;
+
+                    Text {
+                        visible: root.points-history-rows.length == 0;
+                        text: "No channel points gained via Laterna yet.";
+                        color: #ffffff68;
+                        font-size: max(12px * options-card.s, 10px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+
+                    Flickable {
+                        visible: root.points-history-rows.length > 0;
+                        x: 10px * options-card.s;
+                        y: 10px * options-card.s;
+                        width: parent.width - 20px * options-card.s;
+                        height: max(parent.height - 20px * options-card.s, 0px);
+                        content-height: hist-pts-list.preferred-height;
+
+                        hist-pts-list := VerticalLayout {
+                            width: parent.width;
+                            spacing: 6px * options-card.s;
+
+                            for item in root.points-history-rows: Rectangle {
+                                height: 44px * options-card.s;
+                                background: #1b1f2a;
+                                border-width: 1px;
+                                border-color: #ffffff14;
+
+                                property <color> accent: item.site-id == 2 ? #9146ff
+                                    : item.site-id == 3 ? #53fc18
+                                    : #ffffff80;
+
+                                Rectangle { x: 0; y: 0; width: 3px; height: parent.height; background: parent.accent; }
+
+                                SiteIcon {
+                                    site-id: item.site-id;
+                                    x: 12px * options-card.s;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 15px * options-card.s;
+                                    height: 15px * options-card.s;
+                                }
+
+                                Rectangle {
+                                    x: 34px * options-card.s;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 26px * options-card.s;
+                                    height: 26px * options-card.s;
+                                    border-radius: self.width / 2;
+                                    background: #ffffff14;
+                                    clip: true;
+
+                                    Image {
+                                        visible: item.has-avatar;
+                                        width: 100%;
+                                        height: 100%;
+                                        source: item.avatar;
+                                        image-fit: cover;
+                                    }
+
+                                    SiteIcon {
+                                        visible: !item.has-avatar;
+                                        site-id: item.site-id;
+                                        width: 14px * options-card.s;
+                                        height: 14px * options-card.s;
+                                    }
+                                }
+
+                                Text {
+                                    x: 68px * options-card.s;
+                                    y: 6px * options-card.s;
+                                    width: parent.width - 148px * options-card.s;
+                                    overflow: elide;
+                                    text: item.channel;
+                                    color: #ffffff;
+                                    font-size: max(12px * options-card.s, 10px);
+                                    font-weight: 700;
+                                }
+
+                                Text {
+                                    x: 68px * options-card.s;
+                                    y: 23px * options-card.s;
+                                    width: parent.width - 148px * options-card.s;
+                                    overflow: elide;
+                                    text: item.watch-time-text != ""
+                                        ? item.points-text + " · " + item.watch-time-text
+                                        : item.points-text;
+                                    color: #2ecc87;
+                                    font-size: max(10.5px * options-card.s, 9px);
+                                    font-weight: 700;
+                                }
+
+                                add-hist-btn := TouchArea {
+                                    x: parent.width - 74px * options-card.s;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 64px * options-card.s;
+                                    height: 26px * options-card.s;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.options-add-from-history(item.site-id, item.channel); }
+
+                                    Rectangle {
+                                        border-width: 1px;
+                                        border-color: #ffffff28;
+                                        background: add-hist-btn.has-hover ? #ffffff20 : #ffffff0e;
+
+                                        Text {
+                                            text: "+ Watch";
+                                            color: #ffffffe8;
+                                            font-size: max(10px * options-card.s, 9px);
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
