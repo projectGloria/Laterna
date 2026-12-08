@@ -137,6 +137,23 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
     serde_json::from_str(&text).map_err(|err| format!("invalid JSON from {url}: {err}"))
 }
 
+/// Posts raw bytes with custom `Content-Type` and headers, returning the HTTP status code.
+pub fn post_raw_with_headers(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    headers: &[(&str, &str)],
+) -> Result<u16, String> {
+    let mut req = api_agent().post(url).header("Content-Type", content_type);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .send(body)
+        .map_err(|err| format!("POST {url}: {err}"))?;
+    Ok(resp.status().as_u16())
+}
+
 pub fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }

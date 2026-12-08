@@ -12,7 +12,7 @@ use slint::{
 };
 use tracing::{debug, warn};
 
-use super::generated::{CacheRange, HistoryItem, MenuRow, OverlayWindow};
+use super::generated::{AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, UserBadgeItem};
 use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
 use crate::stream::Site;
@@ -503,6 +503,42 @@ impl Hud {
         }
     }
 
+    pub fn set_accounts_open(&self, open: bool) {
+        if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+            }
+            component.set_accounts_open(open);
+        }
+    }
+
+    pub fn set_accounts(&self, rows: Vec<AccountRow>, any_signed_in: bool) {
+        if let Some(component) = self.component.upgrade() {
+            let model = Rc::new(VecModel::from(rows));
+            component.set_account_rows(ModelRc::from(model));
+            component.set_any_account_signed_in(any_signed_in);
+        }
+    }
+
+    pub fn set_auto_claim_points(&self, enabled: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_auto_claim_points(enabled);
+        }
+    }
+
+    pub fn set_points_session_text(&self, text: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_points_session_text(text.into());
+        }
+    }
+
+    pub fn set_user_badges(&self, items: Vec<UserBadgeItem>) {
+        if let Some(component) = self.component.upgrade() {
+            let model = Rc::new(VecModel::from(items));
+            component.set_user_badges(ModelRc::from(model));
+        }
+    }
+
     pub fn set_search_query(&self, query: &str) {
         if let Some(component) = self.component.upgrade() {
             component.set_search_query(query.into());
@@ -601,6 +637,7 @@ impl Hud {
             component.set_channel_open(false);
             component.set_password_open(false);
             component.set_edit_open(false);
+            component.set_accounts_open(false);
             component.set_menu_open(false);
         }
     }
@@ -681,7 +718,11 @@ impl Hud {
             return;
         };
         // Not in the middle of dragging the seekbar or the window, nor while a popup is open.
-        if component.get_pressed() || component.get_menu_open() || component.get_history_open() {
+        if component.get_pressed()
+            || component.get_menu_open()
+            || component.get_history_open()
+            || component.get_accounts_open()
+        {
             return;
         }
         self.idle.stop();
@@ -799,6 +840,29 @@ fn format_cache(seconds: f64) -> String {
     }
 }
 
+pub fn format_points(balance: u32) -> String {
+    let digits = balance.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 4);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" pts");
+    out
+}
+
+pub fn format_watch_duration(secs: u64) -> String {
+    if secs < 60 {
+        "<1m".to_owned()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 pub fn format_time(seconds: f32) -> String {
     let seconds = seconds.max(0.0) as u32;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -847,5 +911,14 @@ mod tests {
         assert_eq!(format_cache(0.0), "Cache: 0s");
         assert_eq!(format_cache(45.9), "Cache: 45s");
         assert_eq!(format_cache(125.4), "Cache: 2m 05s");
+        assert_eq!(format_points(0), "0 pts");
+        assert_eq!(format_points(450), "450 pts");
+        assert_eq!(format_points(1450), "1,450 pts");
+        assert_eq!(format_points(1_234_567), "1,234,567 pts");
+        assert_eq!(format_watch_duration(0), "<1m");
+        assert_eq!(format_watch_duration(59), "<1m");
+        assert_eq!(format_watch_duration(60), "1m");
+        assert_eq!(format_watch_duration(840), "14m");
+        assert_eq!(format_watch_duration(3665), "1h 01m");
     }
 }

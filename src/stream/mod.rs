@@ -34,7 +34,7 @@ pub fn is_link(text: &str) -> bool {
 }
 
 /// Known streaming sites that get a branded icon in the title bar and loading overlay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Site {
     #[default]
     None,
@@ -501,6 +501,10 @@ pub fn cache_invalidate(key: &str) {
     shared_cache().lock().remove(key);
 }
 
+pub fn clear_cache() {
+    shared_cache().lock().clear();
+}
+
 const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const CHANNEL_CACHE_MAX: usize = 32;
 const AVATAR_CACHE_MAX: usize = 64;
@@ -833,6 +837,13 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     };
     info!("resolving {url} with {}", program.display());
     let started = Instant::now();
+    let site = Site::from_url(url);
+    let _cookie_guard =
+        crate::auth::Platform::from_site(site).and_then(|p| crate::auth::global().temp_cookie_file(p));
+    let kick_ua = (site == Site::Kick)
+        .then(|| crate::auth::global().user_agent(crate::auth::Platform::Kick))
+        .flatten();
+
     let mut command = Command::new(&program);
     command.args([
         "-J",
@@ -843,8 +854,14 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
         "--socket-timeout",
         "10",
     ]);
-    if Site::from_url(url) == Site::YouTube {
+    if site == Site::YouTube {
         command.args(["--extractor-args", "youtube:skip=translated_subs"]);
+    }
+    if let Some(ref jar) = _cookie_guard {
+        command.arg("--cookies").arg(jar.path());
+    }
+    if let Some(ref ua) = kick_ua {
+        command.arg("--user-agent").arg(ua);
     }
     let child = command
         .arg("--")

@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auth;
 mod core;
 mod platform;
 mod plugins;
+mod points;
 mod stream;
 mod ui;
 
@@ -21,15 +23,17 @@ use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, trace, warn};
 use windows::Win32::Foundation::{HWND, RECT};
 
+use crate::auth::{AuthController, AuthEvent, Platform};
 use crate::core::ffi::{self, MpvApi};
 use crate::core::mpv::{PlayerClient, PlayerCommand, PlayerEvent, StreamLoad, Track, TrackKind};
 use crate::core::storage::{self, HistoryEntry, Storage};
 use crate::core::thumbs::{Source, Thumbnailer};
 use crate::platform::win32::{self, Awake, Clipboard, HostEvent, HostWindow, Layout};
 use crate::plugins::{PluginButton, PluginEvent, PluginHost, Request};
+use crate::points::{PointsEvent, PointsWatcher, WatchHealth};
 use crate::stream::info::{QualityKind, StreamInfo};
 use crate::stream::{ResolveError, Resolver};
-use crate::ui::{HistoryItem, MenuRow};
+use crate::ui::{AccountRow, HistoryItem, MenuRow, UserBadgeItem};
 use crate::ui::overlay::{Callbacks, Overlay};
 
 fn main() -> ExitCode {
@@ -148,6 +152,7 @@ fn run(api: MpvApi) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    auth::global().load_all();
     let layout = load_layout(&storage);
     let app = Rc::new(App::default());
     app.storage.get_or_init(|| storage.clone());
@@ -156,6 +161,10 @@ fn run(api: MpvApi) -> ExitCode {
             .preference(STREAM_HEIGHT_KEY)
             .and_then(|text| text.parse().ok()),
     );
+    let auto_claim = storage
+        .preference(AUTO_CLAIM_POINTS_KEY)
+        .is_none_or(|val| val != "0");
+    app.auto_claim_points.set(auto_claim);
     let handler = {
         let app = Rc::clone(&app);
         Box::new(move |host, event| app.handle(host, event))
@@ -364,6 +373,46 @@ fn run(api: MpvApi) -> ExitCode {
                 }
             })
         },
+        accounts_toggle: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_accounts();
+                }
+            })
+        },
+        account_action: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.account_action(index);
+                }
+            })
+        },
+        account_pin: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_account_pin(index);
+                }
+            })
+        },
+        toggle_auto_claim: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_auto_claim();
+                }
+            })
+        },
+        accounts_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.close_modals();
+                }
+            })
+        },
     };
     let overlay = match Overlay::create(window.hwnd(), callbacks) {
         Ok(overlay) => overlay,
@@ -373,6 +422,30 @@ fn run(api: MpvApi) -> ExitCode {
         }
     };
     app.overlay.get_or_init(|| overlay);
+    app.auth.replace(Some(AuthController::new(window.notifier())));
+    app.refresh_accounts_hud();
+    if let Some(overlay) = app.overlay.get() {
+        overlay.hud().set_auto_claim_points(auto_claim);
+    }
+    for platform in Platform::ALL {
+        if auth::global().is_signed_in(platform) {
+            app.request_user_profile(platform);
+        }
+    }
+    {
+        let app_tick = Rc::downgrade(&app);
+        app.watch_tick_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(30),
+            move || {
+                if let Some(app) = app_tick.upgrade()
+                    && !app.watch_states.borrow().is_empty()
+                {
+                    app.update_user_badges();
+                }
+            },
+        );
+    }
     let player =
         match PlayerClient::spawn(api, window.video_id(), window.notifier(), storage.clone()) {
             Ok(player) => app.player.get_or_init(|| player),
@@ -401,6 +474,12 @@ fn run(api: MpvApi) -> ExitCode {
         }
         Err(err) => error!(%err, "could not start the thumbnail thread"),
     }
+    match PointsWatcher::spawn(window.notifier(), auto_claim) {
+        Ok(points) => {
+            app.points.replace(Some(points));
+        }
+        Err(err) => error!(%err, "could not start the points watcher thread"),
+    }
     if let Some(target) = file_argument() {
         app.open(target);
     }
@@ -422,6 +501,9 @@ fn run(api: MpvApi) -> ExitCode {
     }
     if let Some(mut resolver) = app.resolver.take() {
         resolver.stop();
+    }
+    if let Some(mut points) = app.points.take() {
+        points.stop();
     }
     // Before mpv's library is unloaded, which happens after `run`.
     if let Some(mut thumbs) = app.thumbs.take() {
@@ -471,6 +553,7 @@ const PIP_KEY: &str = "pip";
 /// The height of the stream quality picked last.
 const STREAM_HEIGHT_KEY: &str = "stream_height";
 const PERSONAL_PW_KEY: &str = "personal_pw_hash";
+const AUTO_CLAIM_POINTS_KEY: &str = "auto_claim_points";
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -532,6 +615,14 @@ struct App {
     awake: Cell<Option<Awake>>,
     resolver: RefCell<Option<Resolver>>,
     thumbs: RefCell<Option<Thumbnailer>>,
+    auth: RefCell<Option<AuthController>>,
+    points: RefCell<Option<PointsWatcher>>,
+    auto_claim_points: Cell<bool>,
+    points_claimed_session: Cell<u32>,
+    user_avatars: RefCell<HashMap<Platform, slint::Image>>,
+    user_avatar_requested: RefCell<std::collections::HashSet<Platform>>,
+    watch_states: RefCell<HashMap<Platform, WatchTrackState>>,
+    watch_tick_timer: slint::Timer,
     /// The stream that is playing or being loaded.
     stream: RefCell<Option<Stream>>,
     /// Preferred stream height, cached in memory to avoid a storage round-trip per switch.
@@ -577,6 +668,16 @@ struct App {
     preview: RefCell<Preview>,
 }
 
+struct WatchTrackState {
+    channel: String,
+    balance: Option<u32>,
+    initial_balance: Option<u32>,
+    earned: u32,
+    health: Option<WatchHealth>,
+    pinned: bool,
+    started_at: Instant,
+}
+
 #[derive(Default)]
 enum ActiveModal {
     #[default]
@@ -588,6 +689,7 @@ enum ActiveModal {
     ChannelVideos,
     Password(PasswordState),
     EditItem(EditState),
+    Accounts,
 }
 
 enum PasswordMode {
@@ -712,6 +814,9 @@ impl App {
             HostEvent::ToggleSearch => self.toggle_search(),
             HostEvent::ToggleChannelVideos => self.toggle_channel_videos(),
             HostEvent::TogglePersonalHistory => self.toggle_personal_history(),
+            HostEvent::ToggleAccounts => self.toggle_accounts(),
+            HostEvent::AuthOutcome => self.drain_auth_events(),
+            HostEvent::PointsOutcome => self.drain_points_events(),
             HostEvent::NavMove(delta) => self.nav_move(delta),
             HostEvent::NavConfirm => self.nav_confirm(),
             HostEvent::TextChar(ch) => self.text_char(ch),
@@ -906,10 +1011,17 @@ impl App {
                                 overlay.hud().hide_loading();
                             }
                             self.start_owner_fetch();
+                            self.update_points_watcher();
+                            self.update_user_badges();
                         } else {
                             overlay.hud().hide_resumed();
                             overlay.hud().set_site(stream::Site::None);
                             overlay.hud().clear_owner();
+                            self.watch_states.borrow_mut().retain(|_, st| st.pinned);
+                            self.update_user_badges();
+                            if let Some(points) = self.points.borrow().as_ref() {
+                                points.stop_unpinned();
+                            }
                         }
                     }
                     if !loaded {
@@ -1386,6 +1498,13 @@ impl App {
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_site(stream::Site::from_url(path));
         }
+        if !stream::is_link(path) {
+            self.watch_states.borrow_mut().retain(|_, st| st.pinned);
+            if let Some(points) = self.points.borrow().as_ref() {
+                points.stop_unpinned();
+            }
+        }
+        self.update_user_badges();
         self.update_menu();
         let source = match board {
             Some(board) => Some(Source::Storyboard(board)),
@@ -1933,6 +2052,541 @@ impl App {
         }
     }
 
+    fn toggle_accounts(&self) {
+        if matches!(*self.modal.borrow(), ActiveModal::Accounts) {
+            self.close_modals();
+            return;
+        }
+        self.close_modals();
+        *self.modal.borrow_mut() = ActiveModal::Accounts;
+        self.set_input_mode(win32::InputMode::PopupNav);
+        for platform in Platform::ALL {
+            if auth::global().is_signed_in(platform)
+                && !self.user_avatars.borrow().contains_key(&platform)
+            {
+                self.request_user_profile(platform);
+            }
+        }
+        self.refresh_accounts_hud();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_accounts_open(true);
+            overlay.hud().wake();
+        }
+    }
+
+    fn account_action(&self, index: usize) {
+        let Some(&platform) = Platform::ALL.get(index) else {
+            return;
+        };
+        if auth::global().is_signed_in(platform) {
+            if let Some(points) = self.points.borrow().as_ref() {
+                points.stop_site(platform.site());
+            }
+            if let Err(err) = auth::global().sign_out(platform) {
+                self.toast(&err, ERROR_TOAST);
+            } else {
+                self.user_avatars.borrow_mut().remove(&platform);
+                self.user_avatar_requested.borrow_mut().remove(&platform);
+                self.watch_states.borrow_mut().remove(&platform);
+                stream::clear_cache();
+                if let Some(points) = self.points.borrow().as_ref() {
+                    points.refresh_auth();
+                }
+                self.toast(
+                    &format!("Signed out of {}", platform.display_name()),
+                    Duration::from_secs(3),
+                );
+            }
+            self.refresh_accounts_hud();
+            self.update_user_badges();
+            return;
+        }
+        if let Some(auth) = self.auth.borrow_mut().as_mut() {
+            auth.start_sign_in(platform, self.host_hwnd.get());
+        }
+        self.refresh_accounts_hud();
+    }
+
+    fn toggle_account_pin(&self, index: usize) {
+        let Some(&platform) = Platform::ALL.get(index) else {
+            return;
+        };
+        if !matches!(platform, Platform::Twitch | Platform::Kick) {
+            return;
+        }
+        let site = platform.site();
+        let currently_playing = self.active_live_target().is_some_and(|(p, _)| p == platform);
+        let next_pinned = {
+            let mut states = self.watch_states.borrow_mut();
+            let Some(st) = states.get_mut(&platform) else {
+                return;
+            };
+            st.pinned = !st.pinned;
+            let next = st.pinned;
+            if !next && !currently_playing {
+                states.remove(&platform);
+            }
+            next
+        };
+        if let Some(points) = self.points.borrow().as_ref() {
+            points.set_pinned(site, next_pinned, currently_playing);
+        }
+        self.refresh_accounts_hud();
+        self.update_user_badges();
+    }
+
+    fn toggle_auto_claim(&self) {
+        let next = !self.auto_claim_points.get();
+        self.auto_claim_points.set(next);
+        if let Some(storage) = self.storage.get() {
+            storage.set_preference(AUTO_CLAIM_POINTS_KEY, if next { "1" } else { "0" }.to_owned());
+        }
+        if let Some(points) = self.points.borrow().as_ref() {
+            points.set_enabled(next);
+        }
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_auto_claim_points(next);
+        }
+    }
+
+    fn refresh_accounts_hud(&self) {
+        let store = auth::global();
+        let auth_guard = self.auth.borrow();
+        let mut any_signed_in = false;
+        let rows: Vec<AccountRow> = Platform::ALL
+            .iter()
+            .map(|&platform| {
+                let signed_in = store.is_signed_in(platform);
+                let busy = auth_guard
+                    .as_ref()
+                    .is_some_and(|a| a.is_signing_in(platform));
+                if signed_in {
+                    any_signed_in = true;
+                }
+                let avatar = self.user_avatars.borrow().get(&platform).cloned();
+                let has_avatar = avatar.is_some();
+                let watch = self.watch_states.borrow().get(&platform).map(|w| (w.channel.clone(), w.pinned));
+                let can_pin = signed_in
+                    && matches!(platform, Platform::Twitch | Platform::Kick)
+                    && watch.is_some();
+                let pinned = watch.as_ref().is_some_and(|(_, p)| *p);
+                let status = if busy {
+                    "Signing in...".to_owned()
+                } else if signed_in {
+                    let base = match store.username(platform) {
+                        Some(user) => format!("Signed in as {user}"),
+                        None => "Signed in".to_owned(),
+                    };
+                    if let Some((ch, is_pinned)) = &watch
+                        && *is_pinned
+                    {
+                        format!("{base} · Pinned ({ch})")
+                    } else {
+                        base
+                    }
+                } else {
+                    "Not signed in".to_owned()
+                };
+                AccountRow {
+                    platform_id: platform.site_id(),
+                    name: platform.display_name().into(),
+                    status: status.into(),
+                    signed_in,
+                    busy,
+                    avatar: avatar.unwrap_or_default(),
+                    has_avatar,
+                    can_pin,
+                    pinned,
+                    pin_label: if pinned { "Pinned" } else { "Pin" }.into(),
+                }
+            })
+            .collect();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_accounts(rows, any_signed_in);
+        }
+    }
+
+    fn drain_auth_events(&self) {
+        let events = {
+            let mut auth = self.auth.borrow_mut();
+            auth.as_mut().map(AuthController::drain).unwrap_or_default()
+        };
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                AuthEvent::SignedIn { platform, username } => {
+                    stream::clear_cache();
+                    self.request_user_profile(platform);
+                    if let Some(points) = self.points.borrow().as_ref() {
+                        points.refresh_auth();
+                    }
+                    let msg = match username {
+                        Some(user) => {
+                            format!("Signed in to {} as {user}", platform.display_name())
+                        }
+                        None => format!("Signed in to {}", platform.display_name()),
+                    };
+                    self.toast(&msg, Duration::from_secs(4));
+                }
+                AuthEvent::Cancelled { platform } => {
+                    debug!(platform = platform.slug(), "sign-in cancelled");
+                }
+                AuthEvent::Failed { platform, error } => {
+                    self.toast(
+                        &format!("{} sign-in failed: {error}", platform.display_name()),
+                        ERROR_TOAST,
+                    );
+                }
+                AuthEvent::ProfileLoaded { platform, avatar } => {
+                    if let Some((w, h, raw)) = avatar {
+                        let img = rgba_to_slint_image(w, h, &raw);
+                        self.user_avatars.borrow_mut().insert(platform, img);
+                    }
+                }
+            }
+        }
+        self.refresh_accounts_hud();
+        self.update_user_badges();
+    }
+
+    fn drain_points_events(&self) {
+        let events = self
+            .points
+            .borrow()
+            .as_ref()
+            .map(PointsWatcher::drain)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                PointsEvent::Balance {
+                    site,
+                    channel,
+                    balance,
+                } => {
+                    if let Some(platform) = Platform::from_site(site) {
+                        let mut states = self.watch_states.borrow_mut();
+                        let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
+                            channel: channel.clone(),
+                            balance: None,
+                            initial_balance: None,
+                            earned: 0,
+                            health: None,
+                            pinned: false,
+                            started_at: Instant::now(),
+                        });
+                        if entry.initial_balance.is_none() {
+                            entry.initial_balance = Some(balance);
+                        }
+                        if let Some(init) = entry.initial_balance {
+                            entry.earned = entry.earned.max(balance.saturating_sub(init));
+                        }
+                        entry.balance = Some(balance);
+                    }
+                    self.update_user_badges();
+                }
+                PointsEvent::Health {
+                    site,
+                    channel,
+                    health,
+                    detail,
+                } => {
+                    let mut auth_error_new = false;
+                    if let Some(platform) = Platform::from_site(site) {
+                        let mut states = self.watch_states.borrow_mut();
+                        let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
+                            channel: channel.clone(),
+                            balance: None,
+                            initial_balance: None,
+                            earned: 0,
+                            health: None,
+                            pinned: false,
+                            started_at: Instant::now(),
+                        });
+                        let prev = entry.health.replace(health);
+                        auth_error_new =
+                            health == WatchHealth::AuthError && prev != Some(WatchHealth::AuthError);
+                    }
+                    self.update_user_badges();
+                    if auth_error_new {
+                        let site_name = match site {
+                            stream::Site::Twitch => "Twitch",
+                            stream::Site::Kick => "Kick",
+                            _ => "Stream",
+                        };
+                        let suffix = detail
+                            .as_deref()
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
+                        self.toast(
+                            &format!(
+                                "{site_name}: Session expired{suffix} — press Ctrl+U to sign in again"
+                            ),
+                            ERROR_TOAST,
+                        );
+                    }
+                }
+                PointsEvent::Claimed {
+                    site,
+                    channel,
+                    amount,
+                    total_balance,
+                } => {
+                    let added = amount.unwrap_or(50);
+                    if let Some(platform) = Platform::from_site(site) {
+                        let mut states = self.watch_states.borrow_mut();
+                        let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
+                            channel: channel.clone(),
+                            balance: None,
+                            initial_balance: None,
+                            earned: 0,
+                            health: None,
+                            pinned: false,
+                            started_at: Instant::now(),
+                        });
+                        if let Some(bal) = total_balance {
+                            entry.balance = Some(bal);
+                            if let Some(init) = entry.initial_balance {
+                                entry.earned = entry.earned.max(bal.saturating_sub(init));
+                            } else {
+                                entry.earned = entry.earned.saturating_add(added);
+                            }
+                        } else {
+                            entry.earned = entry.earned.saturating_add(added);
+                        }
+                        drop(states);
+                        self.update_user_badges();
+                    }
+                    let total = self.points_claimed_session.get().saturating_add(added);
+                    self.points_claimed_session.set(total);
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay
+                            .hud()
+                            .set_points_session_text(&format!("Session claimed: +{total} pts"));
+                    }
+                    let site_name = match site {
+                        stream::Site::Twitch => "Twitch",
+                        stream::Site::Kick => "Kick",
+                        _ => "Stream",
+                    };
+                    let msg = match total_balance {
+                        Some(bal) => format!(
+                            "{site_name} ({channel}): Claimed +{added} pts (Balance: {bal})"
+                        ),
+                        None => format!("{site_name} ({channel}): Claimed +{added} channel points"),
+                    };
+                    self.toast(&msg, Duration::from_secs(4));
+                }
+            }
+        }
+    }
+
+    fn request_user_profile(&self, platform: Platform) {
+        if !self.user_avatar_requested.borrow_mut().insert(platform) {
+            return;
+        }
+        if let Some(auth) = self.auth.borrow().as_ref() {
+            auth.fetch_profile(platform);
+        }
+    }
+
+    fn active_stream_platform(&self) -> Option<Platform> {
+        let stream = self.stream.borrow();
+        let s = stream.as_ref()?;
+        let site = stream::Site::from_url(&s.info.page_url);
+        Platform::from_site(site)
+    }
+
+    fn active_live_target(&self) -> Option<(Platform, String)> {
+        let stream = self.stream.borrow();
+        let s = stream.as_ref()?;
+        if !s.info.is_live {
+            return None;
+        }
+        let site = stream::Site::from_url(&s.info.page_url);
+        let platform = Platform::from_site(site)
+            .filter(|p| matches!(p, Platform::Twitch | Platform::Kick))?;
+        let handle = stream::info::channel_from_live_url(&s.info.page_url)
+            .or_else(|| s.info.channel.clone())?;
+        Some((platform, handle))
+    }
+
+    fn update_user_badges(&self) {
+        let Some(overlay) = self.overlay.get() else {
+            return;
+        };
+        if !self.playback.get().loaded {
+            overlay.hud().set_user_badges(Vec::new());
+            return;
+        }
+        let store = auth::global();
+        let active_platform = self.active_stream_platform();
+        let mut platforms: Vec<Platform> = Vec::new();
+        for p in [Platform::Twitch, Platform::Kick] {
+            if store.is_signed_in(p)
+                && (self.watch_states.borrow().contains_key(&p) || active_platform == Some(p))
+            {
+                platforms.push(p);
+            }
+        }
+        if let Some(active) = active_platform
+            && store.is_signed_in(active)
+            && !platforms.contains(&active)
+        {
+            platforms.push(active);
+        }
+
+        let mut items = Vec::with_capacity(platforms.len());
+        let states = self.watch_states.borrow();
+        for platform in platforms {
+            if !self.user_avatars.borrow().contains_key(&platform) {
+                self.request_user_profile(platform);
+            }
+            let name = store
+                .username(platform)
+                .unwrap_or_else(|| platform.display_name().to_owned());
+            let avatar = self.user_avatars.borrow().get(&platform).cloned();
+            let has_avatar = avatar.is_some();
+            let state = states.get(&platform);
+            let health = state.and_then(|s| s.health);
+            let health_code = match health {
+                Some(WatchHealth::Active) => 1,
+                Some(WatchHealth::Connecting | WatchHealth::Reconnecting) => 2,
+                Some(WatchHealth::AuthError) => 3,
+                None => 0,
+            };
+            let pts_text = state.and_then(|s| s.balance).map(|bal| {
+                let base = ui::hud::format_points(bal);
+                if state.is_some_and(|s| s.earned > 0) {
+                    let gained = state.map_or(0, |s| s.earned);
+                    format!("{base} (+{gained})")
+                } else {
+                    base
+                }
+            });
+            let elapsed = state.map(|s| ui::hud::format_watch_duration(s.started_at.elapsed().as_secs()));
+            let base_status = match health {
+                Some(WatchHealth::AuthError) => Some("Session expired".to_owned()),
+                Some(WatchHealth::Reconnecting) => Some(
+                    pts_text
+                        .or_else(|| elapsed.clone())
+                        .unwrap_or_else(|| "Reconnecting...".to_owned()),
+                ),
+                Some(WatchHealth::Connecting) => Some(
+                    pts_text.unwrap_or_else(|| "Connecting...".to_owned()),
+                ),
+                Some(WatchHealth::Active) => {
+                    match (pts_text, elapsed) {
+                        (Some(p), Some(t)) => Some(format!("{p} · {t}")),
+                        (Some(p), None) => Some(p),
+                        (None, Some(t)) => Some(format!("Active · {t}")),
+                        (None, None) => Some("Watch time active".to_owned()),
+                    }
+                }
+                None => pts_text,
+            };
+            let subtitle = match (base_status, state) {
+                (Some(st_text), Some(ws))
+                    if ws.pinned && active_platform != Some(platform) =>
+                {
+                    format!("{st_text} · {}", ws.channel)
+                }
+                (Some(st_text), _) => st_text,
+                (None, _) => String::new(),
+            };
+            items.push(UserBadgeItem {
+                site_id: platform.site_id(),
+                name: name.into(),
+                subtitle: subtitle.into(),
+                avatar: avatar.unwrap_or_default(),
+                has_avatar,
+                health: health_code,
+            });
+        }
+        overlay.hud().set_user_badges(items);
+    }
+
+    fn update_points_watcher(&self) {
+        let target = self.stream.borrow().as_ref().and_then(|s| {
+            if !s.info.is_live {
+                return None;
+            }
+            let site = stream::Site::from_url(&s.info.page_url);
+            if !matches!(site, stream::Site::Twitch | stream::Site::Kick) {
+                return None;
+            }
+            let handle = stream::info::channel_from_live_url(&s.info.page_url)
+                .or_else(|| s.info.channel.clone())?;
+            Some((site, s.info.page_url.clone(), handle))
+        });
+
+        match target {
+            Some((site, page_url, handle)) => {
+                if let Some(platform) = Platform::from_site(site) {
+                    let mut states = self.watch_states.borrow_mut();
+                    states.retain(|&p, st| p == platform || st.pinned);
+                    let keep_pinned = states
+                        .get(&platform)
+                        .is_some_and(|st| st.pinned && st.channel.eq_ignore_ascii_case(&handle));
+                    let same_channel = states
+                        .get(&platform)
+                        .is_some_and(|st| st.channel.eq_ignore_ascii_case(&handle));
+                    let prev_balance = if same_channel {
+                        states.get(&platform).and_then(|st| st.balance)
+                    } else {
+                        None
+                    };
+                    let prev_initial = if same_channel {
+                        states.get(&platform).and_then(|st| st.initial_balance)
+                    } else {
+                        None
+                    };
+                    let prev_earned = if same_channel {
+                        states.get(&platform).map_or(0, |st| st.earned)
+                    } else {
+                        0
+                    };
+                    let prev_health = if same_channel {
+                        states.get(&platform).and_then(|st| st.health)
+                    } else {
+                        None
+                    };
+                    let prev_started = if same_channel {
+                        states
+                            .get(&platform)
+                            .map_or_else(Instant::now, |st| st.started_at)
+                    } else {
+                        Instant::now()
+                    };
+                    states.insert(
+                        platform,
+                        WatchTrackState {
+                            channel: handle.clone(),
+                            balance: prev_balance,
+                            initial_balance: prev_initial,
+                            earned: prev_earned,
+                            health: prev_health,
+                            pinned: keep_pinned,
+                            started_at: prev_started,
+                        },
+                    );
+                }
+                if let Some(points) = self.points.borrow().as_ref() {
+                    points.watch_live(site, page_url, handle);
+                }
+            }
+            None => {
+                self.watch_states.borrow_mut().retain(|_, st| st.pinned);
+                if let Some(points) = self.points.borrow().as_ref() {
+                    points.stop_unpinned();
+                }
+            }
+        }
+        self.refresh_accounts_hud();
+        self.update_user_badges();
+    }
+
     fn drain_channel_owner(&self) {
         let outcomes = match self.resolver.borrow().as_ref() {
             Some(r) => r.drain_channel_owner(),
@@ -2078,7 +2732,7 @@ impl App {
             ActiveModal::ChannelVideos => ConfirmAction::PickChannel(self.channel_selected.get()),
             ActiveModal::Password(_) => ConfirmAction::SubmitPassword,
             ActiveModal::EditItem(_) => ConfirmAction::SaveEdit,
-            ActiveModal::None => ConfirmAction::None,
+            ActiveModal::Accounts | ActiveModal::None => ConfirmAction::None,
         };
         match action {
             ConfirmAction::PickHistory(idx) => self.pick_history(idx),

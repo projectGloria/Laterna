@@ -1,0 +1,213 @@
+//! Cookie formatting, Netscape cookie-jar export, RAII temp file, and YouTube SAPISIDHASH.
+
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha1::{Digest, Sha1};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A single HTTP cookie captured from WebView2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCookie {
+    pub domain: String,
+    pub include_subdomains: bool,
+    pub path: String,
+    pub secure: bool,
+    pub expires: i64,
+    pub name: String,
+    pub value: String,
+}
+
+/// Formats cookies as an HTTP `Cookie` request header value (`name=value; ...`).
+pub fn to_cookie_header(cookies: &[StoredCookie]) -> String {
+    let mut out = String::new();
+    for (idx, c) in cookies.iter().enumerate() {
+        if c.name.is_empty() {
+            continue;
+        }
+        if idx > 0 && !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&c.name);
+        out.push('=');
+        out.push_str(&c.value);
+    }
+    out
+}
+
+/// Formats cookies in Netscape HTTP Cookie File format for `yt-dlp --cookies`.
+pub fn to_netscape_jar(cookies: &[StoredCookie]) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for c in cookies {
+        if c.name.is_empty() || c.domain.is_empty() {
+            continue;
+        }
+        let domain = if c.include_subdomains && !c.domain.starts_with('.') {
+            format!(".{}", c.domain)
+        } else {
+            c.domain.clone()
+        };
+        let subdomains = if c.include_subdomains || domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        let path = if c.path.is_empty() { "/" } else { &c.path };
+        let secure = if c.secure { "TRUE" } else { "FALSE" };
+        let expires = if c.expires > 0 { c.expires } else { 0 };
+        let _ = writeln!(
+            out,
+            "{domain}\t{subdomains}\t{path}\t{secure}\t{expires}\t{}\t{}",
+            c.name, c.value
+        );
+    }
+    out
+}
+
+/// Computes YouTube's `SAPISIDHASH` authorization header value.
+#[cfg(test)]
+pub fn youtube_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> String {
+    youtube_scheme_hash("SAPISIDHASH", sapisid, origin, timestamp_secs)
+}
+
+/// Builds the full space-separated YouTube `Authorization` header across available SAPISID cookies.
+pub fn youtube_auth_header(
+    sapisid: Option<&str>,
+    sapisid1p: Option<&str>,
+    sapisid3p: Option<&str>,
+    origin: &str,
+    timestamp_secs: u64,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(s) = sapisid.filter(|v| !v.is_empty()) {
+        parts.push(youtube_scheme_hash("SAPISIDHASH", s, origin, timestamp_secs));
+    }
+    if let Some(s) = sapisid1p.filter(|v| !v.is_empty()) {
+        parts.push(youtube_scheme_hash("SAPISID1PHASH", s, origin, timestamp_secs));
+    }
+    if let Some(s) = sapisid3p.filter(|v| !v.is_empty()) {
+        parts.push(youtube_scheme_hash("SAPISID3PHASH", s, origin, timestamp_secs));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn youtube_scheme_hash(scheme: &str, sapisid: &str, origin: &str, timestamp_secs: u64) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(timestamp_secs.to_string().as_bytes());
+    hasher.update(b" ");
+    hasher.update(sapisid.as_bytes());
+    hasher.update(b" ");
+    hasher.update(origin.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(40);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!("{scheme} {timestamp_secs}_{hex}")
+}
+
+/// RAII temporary Netscape cookie jar file that removes itself on drop.
+pub struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl TempCookieFile {
+    /// Writes `cookies` to a unique temporary file in `%TEMP%`.
+    pub fn write(platform_tag: &str, cookies: &[StoredCookie]) -> Result<Self, String> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("laterna_cookies_{platform_tag}_{pid}_{seq}.txt"));
+        let content = to_netscape_jar(cookies);
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|err| format!("could not write temp cookie file: {err}"))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cookies() -> Vec<StoredCookie> {
+        vec![
+            StoredCookie {
+                domain: ".twitch.tv".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 1_900_000_000,
+                name: "auth-token".into(),
+                value: "tok123".into(),
+            },
+            StoredCookie {
+                domain: "www.twitch.tv".into(),
+                include_subdomains: false,
+                path: "/".into(),
+                secure: false,
+                expires: 0,
+                name: "login".into(),
+                value: "nihil".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn formats_cookie_header() {
+        let header = to_cookie_header(&sample_cookies());
+        assert_eq!(header, "auth-token=tok123; login=nihil");
+    }
+
+    #[test]
+    fn formats_netscape_jar() {
+        let jar = to_netscape_jar(&sample_cookies());
+        let lines: Vec<&str> = jar.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File");
+        assert_eq!(
+            lines[1],
+            ".twitch.tv\tTRUE\t/\tTRUE\t1900000000\tauth-token\ttok123"
+        );
+        assert_eq!(lines[2], "www.twitch.tv\tFALSE\t/\tFALSE\t0\tlogin\tnihil");
+    }
+
+    #[test]
+    fn computes_youtube_sapisidhash() {
+        // Known vector: sha1("1700000000 abc https://www.youtube.com")
+        let h = youtube_sapisidhash("abc", "https://www.youtube.com", 1_700_000_000);
+        assert!(h.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(h.len(), "SAPISIDHASH 1700000000_".len() + 40);
+
+        let multi = youtube_auth_header(
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            "https://www.youtube.com",
+            1_700_000_000,
+        )
+        .expect("should build multi-scheme header");
+        assert!(multi.contains("SAPISIDHASH "));
+        assert!(multi.contains("SAPISID1PHASH "));
+        assert!(multi.contains("SAPISID3PHASH "));
+    }
+
+    #[test]
+    fn temp_cookie_file_cleans_up_on_drop() {
+        let path = {
+            let guard = TempCookieFile::write("test", &sample_cookies()).expect("write temp jar");
+            assert!(guard.path().is_file());
+            guard.path().to_path_buf()
+        };
+        assert!(!path.exists());
+    }
+}

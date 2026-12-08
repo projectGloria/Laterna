@@ -25,7 +25,7 @@ const FRESH_URL_WAIT: Duration = Duration::from_secs(6);
 const MAX_PROXY_CONNS: usize = 64;
 const OPENING_SEGMENTS: usize = 3;
 const OPENING_LIMIT: usize = 32 << 20;
-const SEGMENT_CACHE_MAX_BYTES: usize = 256 << 20;
+const SEGMENT_CACHE_MAX_BYTES: usize = 48 << 20;
 const SEGMENT_CACHE_MAX_ITEM: usize = 16 << 20;
 
 const HLS: &str = "#hls";

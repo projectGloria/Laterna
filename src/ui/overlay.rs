@@ -72,6 +72,16 @@ pub struct Callbacks {
     pub edit_save: Box<dyn Fn()>,
     /// Cancels editing the history item.
     pub edit_cancel: Box<dyn Fn()>,
+    /// Toggles the Accounts overlay.
+    pub accounts_toggle: Box<dyn Fn()>,
+    /// Signs in or out of a platform row (0=YouTube, 1=Twitch, 2=Kick).
+    pub account_action: Box<dyn Fn(usize)>,
+    /// Pins or unpins a platform's background watch-time tracker (0=YouTube, 1=Twitch, 2=Kick).
+    pub account_pin: Box<dyn Fn(usize)>,
+    /// Toggles auto-claiming channel points.
+    pub toggle_auto_claim: Box<dyn Fn()>,
+    /// Closes the Accounts overlay.
+    pub accounts_close: Box<dyn Fn()>,
 }
 
 pub struct Overlay {
@@ -108,6 +118,11 @@ impl Overlay {
             edit_reset_thumb,
             edit_save,
             edit_cancel,
+            accounts_toggle,
+            account_action,
+            account_pin,
+            toggle_auto_claim,
+            accounts_close,
         } = callbacks;
         let bounds = win32::overlay_bounds(host);
         let owner = host.0 as isize;
@@ -219,6 +234,19 @@ impl Overlay {
         component.on_edit_reset_thumb(move || edit_reset_thumb());
         component.on_edit_save(move || edit_save());
         component.on_edit_cancel(move || edit_cancel());
+        component.on_toggle_accounts(accounts_toggle);
+        component.on_account_action(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                account_action(index);
+            }
+        });
+        component.on_account_pin(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                account_pin(index);
+            }
+        });
+        component.on_toggle_auto_claim(toggle_auto_claim);
+        component.on_accounts_closed(accounts_close);
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
         attach_when_created(&component, host)?;

@@ -612,9 +612,9 @@ impl<'a> Mpv<'a> {
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
             (c"cache", c"yes"),
-            (c"demuxer-max-bytes", c"512MiB"),
-            (c"demuxer-max-back-bytes", c"512MiB"),
-            (c"demuxer-readahead-secs", c"120"),
+            (c"demuxer-max-bytes", c"96MiB"),
+            (c"demuxer-max-back-bytes", c"32MiB"),
+            (c"demuxer-readahead-secs", c"45"),
             (c"hr-seek", c"yes"),
             (c"force-seekable", c"yes"),
             (c"audio-client-name", c"Laterna"),
@@ -859,7 +859,7 @@ impl<'a> Mpv<'a> {
                     options.push(option("referrer", referer));
                 }
                 if !stream.live {
-                    options.push("cache-secs=120".to_owned());
+                    options.push("cache-secs=45".to_owned());
                     options.push("cache-on-disk=yes".to_owned());
                 } else {
                     options.push("cache-on-disk=no".to_owned());

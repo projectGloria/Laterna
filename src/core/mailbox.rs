@@ -17,6 +17,17 @@ pub struct Outbox<T> {
     notice: Notice,
 }
 
+impl<T> Clone for Outbox<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            pending: Arc::clone(&self.pending),
+            notifier: self.notifier,
+            notice: self.notice,
+        }
+    }
+}
+
 /// The main thread's side.
 pub struct Inbox<T> {
     receiver: Receiver<T>,

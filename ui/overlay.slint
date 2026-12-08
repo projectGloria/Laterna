@@ -104,6 +104,30 @@ export struct HistoryItem {
     cache-size: string,
 }
 
+// One platform row in the Accounts overlay.
+export struct AccountRow {
+    platform-id: int,
+    name: string,
+    status: string,
+    signed-in: bool,
+    busy: bool,
+    avatar: image,
+    has-avatar: bool,
+    can-pin: bool,
+    pinned: bool,
+    pin-label: string,
+}
+
+// One badge in the bottom-right stack.
+export struct UserBadgeItem {
+    site-id: int,
+    name: string,
+    subtitle: string,
+    avatar: image,
+    has-avatar: bool,
+    health: int,
+}
+
 component HistoryRow inherits TouchArea {
     in property <HistoryItem> entry;
     in property <float> ui-scale: 1.0;
@@ -549,6 +573,14 @@ export component OverlayWindow inherits Window {
     in property <string> edit-title;
     in property <image> edit-thumb;
     in property <bool> edit-has-thumb;
+    // Accounts modal (Ctrl+U).
+    in-out property <bool> accounts-open;
+    in property <[AccountRow]> account-rows;
+    in property <bool> any-account-signed-in;
+    in property <bool> auto-claim-points: true;
+    in property <string> points-session-text;
+    // Bottom-right stacked signed-in user badges (avatar, username, channel points).
+    in property <[UserBadgeItem]> user-badges;
     // Active video resolution badge (e.g. "1080p", "4K"), empty when there is no video.
     in property <string> quality-label;
     // Active playback speed label (e.g. "1×", "1.5×") and whether it differs from 1×.
@@ -630,6 +662,11 @@ export component OverlayWindow inherits Window {
     callback edit-reset-thumb();
     callback edit-save();
     callback edit-cancel();
+    callback toggle-accounts();
+    callback account-action(index: int);
+    callback account-pin(index: int);
+    callback toggle-auto-claim();
+    callback accounts-closed();
     // The pointer is over the seekbar, at this fraction of it.
     callback seek-hovered(fraction: float);
     pure callback format-time(seconds: float) -> string;
@@ -1616,6 +1653,120 @@ export component OverlayWindow inherits Window {
             }
         }
 
+        // Bottom-right stacked signed-in user badges (avatar, username, channel points).
+        user-badges-stack := VerticalLayout {
+            visible: root.user-badges.length > 0 && root.hud-opacity > 0.001 && !root.menu-open && !root.accounts-open;
+            opacity: root.hud-opacity;
+            property <float> s: root.ui-scale;
+            width: min(max(self.preferred-width, 160px * self.s), 340px * self.s);
+            height: self.preferred-height;
+            x: parent.width - self.width - 14px * self.s;
+            y: parent.height - bar.height - self.height - 10px * self.s;
+            spacing: 6px * self.s;
+
+            for badge in root.user-badges: badge-card := TouchArea {
+                property <float> s: user-badges-stack.s;
+                property <color> accent: badge.site-id == 1 ? #ff0033
+                    : badge.site-id == 2 ? #9146ff
+                    : badge.site-id == 3 ? #53fc18
+                    : #ffffff80;
+                property <length> avatar-sz: 28px * self.s;
+                property <length> pad-x: 10px * self.s;
+                property <length> pad-y: 7px * self.s;
+                property <length> text-w: max(b-name.preferred-width, b-sub.preferred-width + 12px * self.s);
+
+                preferred-width: self.pad-x + self.avatar-sz + 8px * self.s + self.text-w + self.pad-x + 3px;
+                height: self.avatar-sz + 2 * self.pad-y;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle-accounts();
+                }
+
+                Rectangle {
+                    border-radius: 5px * badge-card.s;
+                    background: badge-card.has-hover ? #181b24f0 : #0d0e11e4;
+                    border-width: 1px;
+                    border-color: badge-card.has-hover ? #ffffff36 : #ffffff1c;
+                    clip: true;
+
+                    // Left brand accent stripe
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: 3px;
+                        height: parent.height;
+                        background: badge-card.accent;
+                    }
+
+                    // Circular user avatar (or site icon fallback)
+                    Rectangle {
+                        x: 3px + badge-card.pad-x;
+                        y: (parent.height - self.height) / 2;
+                        width: badge-card.avatar-sz;
+                        height: badge-card.avatar-sz;
+                        border-radius: self.width / 2;
+                        background: #ffffff14;
+                        clip: true;
+
+                        Image {
+                            visible: badge.has-avatar;
+                            width: 100%;
+                            height: 100%;
+                            source: badge.avatar;
+                            image-fit: cover;
+                        }
+
+                        SiteIcon {
+                            visible: !badge.has-avatar;
+                            site-id: badge.site-id;
+                            width: 16px * badge-card.s;
+                            height: 16px * badge-card.s;
+                        }
+                    }
+
+                    b-name := Text {
+                        x: 3px + badge-card.pad-x + badge-card.avatar-sz + 8px * badge-card.s;
+                        y: badge.subtitle != "" ? 6px * badge-card.s : 0;
+                        width: max(parent.width - self.x - badge-card.pad-x, 0px);
+                        height: badge.subtitle != "" ? 16px * badge-card.s : parent.height;
+                        vertical-alignment: center;
+                        text: badge.name;
+                        overflow: elide;
+                        color: #ffffff;
+                        font-size: max(12px * badge-card.s, 10px);
+                        font-weight: 700;
+                    }
+
+                    Rectangle {
+                        visible: badge.subtitle != "";
+                        x: b-name.x;
+                        y: 25px * badge-card.s;
+                        width: 6px * badge-card.s;
+                        height: 6px * badge-card.s;
+                        border-radius: self.width / 2;
+                        background: badge.health == 1 ? #2ecc87
+                            : badge.health == 2 ? #f5b942
+                            : badge.health == 3 ? #e06c6c
+                            : badge-card.accent;
+                    }
+
+                    b-sub := Text {
+                        visible: badge.subtitle != "";
+                        x: b-name.x + 10px * badge-card.s;
+                        y: 21px * badge-card.s;
+                        width: max(parent.width - self.x - badge-card.pad-x, 0px);
+                        height: 14px * badge-card.s;
+                        vertical-alignment: center;
+                        text: badge.subtitle;
+                        overflow: elide;
+                        color: #ffffffc8;
+                        font-size: max(10.5px * badge-card.s, 9px);
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+
         // Above the menu button, right-aligned with it.
         menu := Rectangle {
             visible: root.menu-open && root.hud-visible && bar.has-menu && bar.right-width > 0;
@@ -2420,6 +2571,305 @@ export component OverlayWindow inherits Window {
                             text: "Save";
                             color: #ffffff;
                             font-size: max(12px * edit-card.s, 10px);
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Accounts overlay (Ctrl+U).
+        accounts-backdrop := TouchArea {
+            visible: root.accounts-open;
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            clicked => {
+                root.accounts-closed();
+            }
+
+            Rectangle {
+                background: #00000090;
+            }
+
+            accounts-card := TouchArea {
+                property <float> s: clamp(min(root.width / 1280px, root.height / 720px), 0.72, 1.15);
+                property <length> pad: 20px * self.s;
+                property <length> header-h: 48px * self.s;
+                property <length> arm: 14px * self.s;
+                property <length> stroke: 2px;
+
+                width: min(460px * self.s, root.width - 32px);
+                height: min(350px * self.s, root.height - 32px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                clicked => { }
+
+                Rectangle {
+                    background: #0d0e11f7;
+                    border-width: 1px;
+                    border-color: #ffffff18;
+                }
+
+                // Corner brackets
+                Rectangle { x: 0; y: 0; width: accounts-card.arm; height: accounts-card.stroke; background: #ffffff60; }
+                Rectangle { x: 0; y: 0; width: accounts-card.stroke; height: accounts-card.arm; background: #ffffff60; }
+                Rectangle { x: parent.width - accounts-card.arm; y: 0; width: accounts-card.arm; height: accounts-card.stroke; background: #ffffff60; }
+                Rectangle { x: parent.width - accounts-card.stroke; y: 0; width: accounts-card.stroke; height: accounts-card.arm; background: #ffffff60; }
+                Rectangle { x: 0; y: parent.height - accounts-card.stroke; width: accounts-card.arm; height: accounts-card.stroke; background: #ffffff60; }
+                Rectangle { x: 0; y: parent.height - accounts-card.arm; width: accounts-card.stroke; height: accounts-card.arm; background: #ffffff60; }
+                Rectangle { x: parent.width - accounts-card.arm; y: parent.height - accounts-card.stroke; width: accounts-card.arm; height: accounts-card.stroke; background: #ffffff60; }
+                Rectangle { x: parent.width - accounts-card.stroke; y: parent.height - accounts-card.arm; width: accounts-card.stroke; height: accounts-card.arm; background: #ffffff60; }
+
+                Text {
+                    x: accounts-card.pad;
+                    y: 0;
+                    height: accounts-card.header-h;
+                    vertical-alignment: center;
+                    text: "ACCOUNTS";
+                    color: #ffffff;
+                    font-size: max(13px * accounts-card.s, 11px);
+                    letter-spacing: 0.8px;
+                }
+
+                Rectangle {
+                    x: parent.width - 96px * accounts-card.s;
+                    y: (accounts-card.header-h - self.height) / 2;
+                    width: 48px * accounts-card.s;
+                    height: 20px * accounts-card.s;
+                    border-width: 1px;
+                    border-color: #ffffff24;
+                    background: #ffffff0c;
+
+                    Text {
+                        text: "Ctrl+U";
+                        color: #ffffff80;
+                        font-size: max(9.5px * accounts-card.s, 8.5px);
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                accounts-close-btn := TouchArea {
+                    x: parent.width - 38px * accounts-card.s;
+                    y: (accounts-card.header-h - self.height) / 2;
+                    width: 28px * accounts-card.s;
+                    height: 28px * accounts-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.accounts-closed();
+                    }
+
+                    Rectangle {
+                        border-radius: 3px;
+                        background: accounts-close-btn.has-hover ? #ffffff20 : transparent;
+                    }
+
+                    Path {
+                        width: 10px * accounts-card.s;
+                        height: 10px * accounts-card.s;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        fill: transparent;
+                        stroke: accounts-close-btn.has-hover ? #ffffff : #ffffffa0;
+                        stroke-width: 1.5px;
+                        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                    }
+                }
+
+                Rectangle {
+                    x: accounts-card.pad;
+                    y: accounts-card.header-h;
+                    width: parent.width - 2 * accounts-card.pad;
+                    height: 1px;
+                    background: #ffffff18;
+                }
+
+                VerticalLayout {
+                    x: accounts-card.pad;
+                    y: accounts-card.header-h + 14px * accounts-card.s;
+                    width: parent.width - 2 * accounts-card.pad;
+                    spacing: 8px * accounts-card.s;
+
+                    for row[index] in root.account-rows: Rectangle {
+                        height: 58px * accounts-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        property <color> accent: row.platform-id == 1 ? #ff0033
+                            : row.platform-id == 2 ? #9146ff
+                            : row.platform-id == 3 ? #53fc18
+                            : #ffffff80;
+
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: 3px;
+                            height: parent.height;
+                            background: parent.accent;
+                        }
+
+                        SiteIcon {
+                            site-id: row.platform-id;
+                            x: 14px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 22px * accounts-card.s;
+                            height: 22px * accounts-card.s;
+                        }
+
+                        Rectangle {
+                            visible: row.signed-in && row.has-avatar;
+                            x: 44px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 30px * accounts-card.s;
+                            height: 30px * accounts-card.s;
+                            border-radius: self.width / 2;
+                            background: #ffffff14;
+                            clip: true;
+
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: row.avatar;
+                                image-fit: cover;
+                            }
+                        }
+
+                        Text {
+                            x: (row.signed-in && row.has-avatar ? 84px : 46px) * accounts-card.s;
+                            y: 10px * accounts-card.s;
+                            text: row.name;
+                            color: #ffffff;
+                            font-size: max(13px * accounts-card.s, 11px);
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            x: (row.signed-in && row.has-avatar ? 84px : 46px) * accounts-card.s;
+                            y: 31px * accounts-card.s;
+                            width: parent.width - self.x - (row.can-pin ? 182px : 104px) * accounts-card.s;
+                            text: row.status;
+                            overflow: elide;
+                            color: row.signed-in ? #2ecc87 : #ffffff78;
+                            font-size: max(11px * accounts-card.s, 9.5px);
+                        }
+
+                        pin-btn := TouchArea {
+                            visible: row.can-pin;
+                            x: parent.width - 172px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 70px * accounts-card.s;
+                            height: 30px * accounts-card.s;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.account-pin(index);
+                            }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: row.pinned ? #5cb8ff90 : #ffffff28;
+                                background: row.pinned
+                                    ? (pin-btn.has-hover ? #5cb8ff38 : #5cb8ff22)
+                                    : (pin-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                                Text {
+                                    text: row.pin-label;
+                                    color: row.pinned ? #8ad0ff : #ffffffd8;
+                                    font-size: max(11px * accounts-card.s, 9.5px);
+                                    font-weight: row.pinned ? 700 : 500;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        acct-btn := TouchArea {
+                            x: parent.width - 94px * accounts-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 82px * accounts-card.s;
+                            height: 30px * accounts-card.s;
+                            enabled: !row.busy;
+                            mouse-cursor: row.busy ? default : pointer;
+                            clicked => {
+                                root.account-action(index);
+                            }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: row.busy ? #ffffff20
+                                    : row.signed-in ? #e06c6c60 : #2ecc8770;
+                                background: row.busy ? #ffffff0a
+                                    : row.signed-in
+                                        ? (acct-btn.has-hover ? #e06c6c30 : #e06c6c18)
+                                        : (acct-btn.has-hover ? #2ecc8738 : #2ecc8720);
+
+                                Text {
+                                    text: row.busy ? "..." : (row.signed-in ? "Sign out" : "Sign in");
+                                    color: row.busy ? #ffffff70 : #ffffff;
+                                    font-size: max(11.5px * accounts-card.s, 10px);
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Footer: Auto-claim channel points toggle + session counter
+                Rectangle {
+                    x: accounts-card.pad;
+                    y: parent.height - 62px * accounts-card.s;
+                    width: parent.width - 2 * accounts-card.pad;
+                    height: 1px;
+                    background: #ffffff14;
+                }
+
+                Text {
+                    x: accounts-card.pad;
+                    y: parent.height - 50px * accounts-card.s;
+                    width: parent.width - 2 * accounts-card.pad - 68px * accounts-card.s;
+                    text: "Auto-claim channel points (Twitch & Kick)";
+                    overflow: elide;
+                    color: #ffffffd0;
+                    font-size: max(11.5px * accounts-card.s, 10px);
+                }
+
+                Text {
+                    visible: root.points-session-text != "";
+                    x: accounts-card.pad;
+                    y: parent.height - 30px * accounts-card.s;
+                    width: parent.width - 2 * accounts-card.pad - 68px * accounts-card.s;
+                    text: root.points-session-text;
+                    overflow: elide;
+                    color: #2ecc87;
+                    font-size: max(10.5px * accounts-card.s, 9px);
+                }
+
+                auto-claim-btn := TouchArea {
+                    x: parent.width - accounts-card.pad - 54px * accounts-card.s;
+                    y: parent.height - 46px * accounts-card.s;
+                    width: 54px * accounts-card.s;
+                    height: 24px * accounts-card.s;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.toggle-auto-claim();
+                    }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: root.auto-claim-points ? #2ecc8780 : #ffffff24;
+                        background: root.auto-claim-points
+                            ? (auto-claim-btn.has-hover ? #2ecc8738 : #2ecc8720)
+                            : (auto-claim-btn.has-hover ? #ffffff18 : #ffffff0c);
+
+                        Text {
+                            text: root.auto-claim-points ? "ON" : "OFF";
+                            color: root.auto-claim-points ? #2ecc87 : #ffffff80;
+                            font-size: max(10.5px * accounts-card.s, 9px);
+                            font-weight: 700;
                             vertical-alignment: center;
                             horizontal-alignment: center;
                         }

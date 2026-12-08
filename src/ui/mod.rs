@@ -7,4 +7,4 @@ mod generated {
     slint::include_modules!();
 }
 
-pub use generated::{HistoryItem, MenuRow};
+pub use generated::{AccountRow, HistoryItem, MenuRow, UserBadgeItem};

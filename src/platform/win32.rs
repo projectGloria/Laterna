@@ -66,6 +66,10 @@ const WM_APP_PLUGIN_REQUEST: u32 = WM_APP + 5;
 const WM_APP_STREAM: u32 = WM_APP + 6;
 /// Seekbar previews are ready.
 const WM_APP_THUMBNAIL: u32 = WM_APP + 7;
+/// An account sign-in event arrived.
+const WM_APP_AUTH: u32 = WM_APP + 8;
+/// A channel points auto-claim event arrived.
+const WM_APP_POINTS: u32 = WM_APP + 9;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -114,6 +118,10 @@ pub enum HostEvent {
     StreamOutcome,
     /// Seekbar previews are waiting.
     Thumbnail,
+    /// Account sign-in events are waiting.
+    AuthOutcome,
+    /// Channel points events are waiting.
+    PointsOutcome,
     /// Ctrl+V.
     Paste,
     /// Ctrl+H.
@@ -124,6 +132,8 @@ pub enum HostEvent {
     ToggleChannelVideos,
     /// Ctrl+N.
     TogglePersonalHistory,
+    /// Ctrl+U.
+    ToggleAccounts,
     /// Up (-1) or Down (+1) inside a popup overlay.
     NavMove(i32),
     /// Enter inside a popup overlay or text input.
@@ -190,6 +200,8 @@ pub struct HostNotifier(isize);
 pub enum Notice {
     Stream,
     Thumbnail,
+    Auth,
+    Points,
 }
 
 impl HostNotifier {
@@ -209,6 +221,8 @@ impl HostNotifier {
         self.post(match notice {
             Notice::Stream => WM_APP_STREAM,
             Notice::Thumbnail => WM_APP_THUMBNAIL,
+            Notice::Auth => WM_APP_AUTH,
+            Notice::Points => WM_APP_POINTS,
         })
     }
 
@@ -995,6 +1009,14 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             (state.handler)(hwnd, HostEvent::Thumbnail);
             Some(LRESULT(0))
         }
+        WM_APP_AUTH => {
+            (state.handler)(hwnd, HostEvent::AuthOutcome);
+            Some(LRESULT(0))
+        }
+        WM_APP_POINTS => {
+            (state.handler)(hwnd, HostEvent::PointsOutcome);
+            Some(LRESULT(0))
+        }
         WM_APP_DRAG_MOVE => {
             if state.fullscreen.get().is_none() && is_primary_button_down() {
                 move_with_mouse(hwnd);
@@ -1097,6 +1119,12 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
     if chord == KeyChord::PERSONAL_HISTORY {
         if !repeated {
             (state.handler)(hwnd, HostEvent::TogglePersonalHistory);
+        }
+        return true;
+    }
+    if chord == KeyChord::ACCOUNTS {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::ToggleAccounts);
         }
         return true;
     }

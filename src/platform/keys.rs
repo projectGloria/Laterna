@@ -114,6 +114,14 @@ impl KeyChord {
         key: b'N' as u16,
     };
 
+    /// Toggles the accounts overlay.
+    pub const ACCOUNTS: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        key: b'U' as u16,
+    };
+
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut chord = Self {
