@@ -45,6 +45,29 @@ const BUILT_IN: &[u16] = &[
     b'M' as u16,
     b'P' as u16,
     b'Q' as u16,
+    b'0' as u16,
+    b'1' as u16,
+    b'2' as u16,
+    b'3' as u16,
+    b'4' as u16,
+    b'5' as u16,
+    b'6' as u16,
+    b'7' as u16,
+    b'8' as u16,
+    b'9' as u16,
+    VK_NUMPAD0,
+    VK_NUMPAD0 + 1,
+    VK_NUMPAD0 + 2,
+    VK_NUMPAD0 + 3,
+    VK_NUMPAD0 + 4,
+    VK_NUMPAD0 + 5,
+    VK_NUMPAD0 + 6,
+    VK_NUMPAD0 + 7,
+    VK_NUMPAD0 + 8,
+    VK_NUMPAD0 + 9,
+    VK_F1,
+    VK_F1 + 1,
+    VK_F1 + 2,
 ];
 
 const VK_F1: u16 = 0x70;
@@ -259,6 +282,14 @@ mod tests {
             "Alt+F4",
             "Alt+Space",
             "Ctrl+V",
+            "0",
+            "5",
+            "9",
+            "Num0",
+            "Num7",
+            "F1",
+            "F2",
+            "F3",
         ] {
             assert!(reserved(text), "{text}");
         }
@@ -271,6 +302,11 @@ mod tests {
             "Ctrl+Q",
             "Ctrl+Shift+V",
             "V",
+            "Ctrl+5",
+            "Shift+0",
+            "Alt+Num1",
+            "Ctrl+F1",
+            "Shift+F2",
         ] {
             assert!(!reserved(text), "{text}");
         }

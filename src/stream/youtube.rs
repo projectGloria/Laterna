@@ -680,8 +680,15 @@ pub struct ChannelVideo {
     pub views_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelPage {
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub videos: Vec<ChannelVideo>,
+}
+
 /// Fetches the latest videos from a YouTube channel via Innertube `browse` (Videos tab).
-pub fn fetch_channel_videos(channel_id: &str) -> Result<(String, Vec<ChannelVideo>), String> {
+pub fn fetch_channel_videos(channel_id: &str) -> Result<ChannelPage, String> {
     let body = json!({
         "browseId": channel_id,
         "params": "EgZ2aWRlb3PyBgQKAjoA",
@@ -706,8 +713,8 @@ pub fn fetch_channel_videos(channel_id: &str) -> Result<(String, Vec<ChannelVide
     Ok(parse_channel_videos(&resp))
 }
 
-pub fn parse_channel_videos(resp: &Value) -> (String, Vec<ChannelVideo>) {
-    let channel_name = resp
+pub fn parse_channel_videos(resp: &Value) -> ChannelPage {
+    let name = resp
         .pointer("/metadata/channelMetadataRenderer/title")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -721,12 +728,56 @@ pub fn parse_channel_videos(resp: &Value) -> (String, Vec<ChannelVideo>) {
         .unwrap_or("Channel")
         .to_owned();
 
+    let avatar_url = extract_avatar_url(resp);
+
     let mut videos = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if let Some(contents) = resp.get("contents") {
         collect_channel_videos(contents, &mut videos, &mut seen);
     }
-    (channel_name, videos)
+    ChannelPage {
+        name,
+        avatar_url,
+        videos,
+    }
+}
+
+fn extract_avatar_url(resp: &Value) -> Option<String> {
+    let sources = [
+        "/metadata/channelMetadataRenderer/avatar/thumbnails",
+        "/header/pageHeaderRenderer/content/pageHeaderViewModel/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
+        "/header/c4TabbedHeaderRenderer/avatar/thumbnails",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        resp.pointer(ptr)
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+    })?;
+
+    let mut best_ge_64: Option<(u64, &str)> = None;
+    let mut fallback: Option<&str> = None;
+    for entry in sources {
+        let Some(url) = entry.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        fallback = Some(url);
+        if let Some(w) = entry.get("width").and_then(Value::as_u64)
+            && w >= 64
+            && best_ge_64.is_none_or(|(best_w, _)| w < best_w)
+        {
+            best_ge_64 = Some((w, url));
+        }
+    }
+    let chosen = best_ge_64.map(|(_, url)| url).or(fallback)?;
+    Some(if chosen.starts_with("//") {
+        format!("https:{chosen}")
+    } else {
+        chosen.to_owned()
+    })
 }
 
 fn collect_channel_videos(
@@ -1010,13 +1061,13 @@ mod tests {
                 }
             }
         });
-        let (name, vids) = parse_channel_videos(&json);
-        assert_eq!(name, "Nihil");
-        assert_eq!(vids.len(), 1);
-        assert_eq!(vids[0].title, "Latest Video");
-        assert_eq!(vids[0].duration_text, "12:34");
-        assert_eq!(vids[0].published_text, "2 hours ago");
-        assert_eq!(vids[0].views_text, "42K views");
+        let page = parse_channel_videos(&json);
+        assert_eq!(page.name, "Nihil");
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].title, "Latest Video");
+        assert_eq!(page.videos[0].duration_text, "12:34");
+        assert_eq!(page.videos[0].published_text, "2 hours ago");
+        assert_eq!(page.videos[0].views_text, "42K views");
     }
 
     #[test]
@@ -1091,16 +1142,69 @@ mod tests {
                 }
             }
         });
-        let (name, vids) = parse_channel_videos(&json);
-        assert_eq!(name, "King Takes King");
-        assert_eq!(vids.len(), 1);
-        assert_eq!(vids[0].id, "GaPpzKrdoLk");
+        let page = parse_channel_videos(&json);
+        assert_eq!(page.name, "King Takes King");
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].id, "GaPpzKrdoLk");
         assert_eq!(
-            vids[0].title,
+            page.videos[0].title,
             "How doctors and developers are using MedGemma"
         );
-        assert_eq!(vids[0].duration_text, "1:28");
-        assert_eq!(vids[0].views_text, "12K views");
-        assert_eq!(vids[0].published_text, "3 days ago");
+        assert_eq!(page.videos[0].duration_text, "1:28");
+        assert_eq!(page.videos[0].views_text, "12K views");
+        assert_eq!(page.videos[0].published_text, "3 days ago");
+    }
+
+    #[test]
+    fn extracts_channel_avatar_url_smallest_ge_64_and_normalizes_scheme() {
+        let json = serde_json::json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "title": "Nihil",
+                    "avatar": {
+                        "thumbnails": [
+                            { "url": "//yt3.googleusercontent.com/tiny=s48", "width": 48 },
+                            { "url": "//yt3.googleusercontent.com/med=s88", "width": 88 },
+                            { "url": "//yt3.googleusercontent.com/big=s900", "width": 900 }
+                        ]
+                    }
+                }
+            }
+        });
+        let page = parse_channel_videos(&json);
+        assert_eq!(
+            page.avatar_url.as_deref(),
+            Some("https://yt3.googleusercontent.com/med=s88")
+        );
+
+        let fallback_json = serde_json::json!({
+            "header": {
+                "pageHeaderRenderer": {
+                    "pageTitle": "Channel",
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "image": {
+                                "decoratedAvatarViewModel": {
+                                    "avatar": {
+                                        "avatarViewModel": {
+                                            "image": {
+                                                "sources": [
+                                                    { "url": "https://yt3.googleusercontent.com/a=s48", "width": 48 }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let fallback_page = parse_channel_videos(&fallback_json);
+        assert_eq!(
+            fallback_page.avatar_url.as_deref(),
+            Some("https://yt3.googleusercontent.com/a=s48")
+        );
     }
 }

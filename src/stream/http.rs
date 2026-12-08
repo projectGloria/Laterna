@@ -77,6 +77,43 @@ pub fn get_text(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Fetches a URL using `ureq`, falling back to Windows' built-in `curl.exe` (Schannel TLS)
+/// when `ureq` (rustls) is rejected (e.g. Cloudflare 403 on Kick or TLS-fingerprinted sites).
+pub fn get_bytes_with_fallback(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let ureq_err = match get_bytes(url, headers) {
+        Ok(bytes) => return Ok(bytes),
+        Err(err) => err,
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW).args([
+        "-sS",
+        "-f",
+        "-L",
+        "--max-time",
+        "12",
+        "-A",
+        BROWSER_UA,
+    ]);
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    cmd.arg(url);
+    if let Ok(output) = cmd.output()
+        && output.status.success()
+        && !output.stdout.is_empty()
+    {
+        return Ok(output.stdout);
+    }
+    Err(ureq_err)
+}
+
+pub fn get_text_with_fallback(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    let bytes = get_bytes_with_fallback(url, headers)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value, String> {
     let payload = serde_json::to_vec(body).map_err(|err| format!("serialize JSON: {err}"))?;
     let mut req = api_agent()

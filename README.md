@@ -75,8 +75,10 @@ Open media by passing a file path or URL on the command line, dragging and dropp
 | --- | --- |
 | `Space` | Play / Pause |
 | `Left` / `Right` | Seek backward / forward |
+| `0`–`9` | Seek to 0%–90% of the video |
 | `Up` / `Down` | Adjust volume |
 | `M` | Toggle mute |
+| `F1` / `F2` / `F3` | Set playback speed to 1× / 1.5× / 2× |
 | `F` | Toggle fullscreen |
 | `P` | Toggle Picture-in-Picture |
 | `Ctrl+V` | Open URL or path from clipboard |

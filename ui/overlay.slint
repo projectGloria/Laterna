@@ -490,6 +490,14 @@ export component OverlayWindow inherits Window {
     in property <string> file-title;
     // Active site icon in the title bar (0 = none/local file, 1..10 = streaming site).
     in property <int> site-id;
+    in property <string> owner-name;
+    in property <image> owner-avatar;
+    in property <bool> owner-has-avatar;
+    // Centered animated event indicator:
+    // 0 = hidden, 1 = play, 2 = pause, 3 = speed faster, 4 = speed slower, 5 = speed 1x.
+    in property <int> indicator-kind;
+    in property <string> indicator-text;
+    in property <float> indicator-progress;
     in property <bool> fullscreen;
     in property <bool> pip;
     in property <bool> window-maximized;
@@ -666,13 +674,18 @@ export component OverlayWindow inherits Window {
             opacity: root.hud-opacity;
             y: 0;
             width: 100%;
-            height: 60px * root.ui-scale;
+            property <bool> has-owner: root.owner-name != "" || root.owner-has-avatar;
+            height: (top.has-owner ? 92px : 60px) * root.ui-scale;
             background: @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
             // Only close in picture-in-picture, and none in fullscreen.
             property <length> buttons-width: root.fullscreen ? 0px : root.pip ? 46px : 138px;
             property <length> row-h: max(44px * root.ui-scale, 32px);
             property <length> icon-sz: 22px * root.ui-scale;
             property <length> pad-x: 16px * root.ui-scale;
+            property <length> title-x: root.site-id > 0 ? top.pad-x + top.icon-sz + 8px * root.ui-scale : top.pad-x;
+            property <length> avatar-sz: top.icon-sz;
+            property <length> owner-y: top.row-h - 4px * root.ui-scale;
+            property <length> owner-h: max(24px * root.ui-scale, 16px);
 
             SiteIcon {
                 visible: root.site-id > 0;
@@ -684,7 +697,19 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
-                x: root.site-id > 0 ? top.pad-x + top.icon-sz + 8px * root.ui-scale : top.pad-x;
+                x: top.title-x + 1px;
+                y: 1.5px;
+                width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
+                height: top.row-h;
+                vertical-alignment: center;
+                text: root.file-title;
+                overflow: elide;
+                color: #00000078;
+                font-size: max(18px * root.ui-scale, 12px);
+            }
+
+            Text {
+                x: top.title-x;
                 y: 0;
                 width: max(parent.width - parent.buttons-width - self.x - top.pad-x, 0px);
                 height: top.row-h;
@@ -693,6 +718,61 @@ export component OverlayWindow inherits Window {
                 overflow: elide;
                 color: white;
                 font-size: max(18px * root.ui-scale, 12px);
+            }
+
+            Rectangle {
+                visible: root.owner-has-avatar;
+                x: top.pad-x;
+                y: top.owner-y + (top.owner-h - top.avatar-sz) / 2;
+                width: top.avatar-sz;
+                height: top.avatar-sz;
+                border-radius: top.avatar-sz / 2;
+                background: #ffffff18;
+                drop-shadow-blur: 4px;
+                drop-shadow-offset-y: 1px;
+                drop-shadow-color: #00000078;
+
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: top.avatar-sz / 2;
+                    clip: true;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.owner-avatar;
+                        image-fit: cover;
+                    }
+                }
+            }
+
+            Text {
+                visible: root.owner-name != "";
+                x: top.title-x + 1px;
+                y: top.owner-y + 1px;
+                width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
+                height: top.owner-h;
+                vertical-alignment: center;
+                text: root.owner-name;
+                overflow: elide;
+                color: #00000078;
+                font-size: max(12.5px * root.ui-scale, 10px);
+                font-weight: 600;
+            }
+
+            Text {
+                visible: root.owner-name != "";
+                x: top.title-x;
+                y: top.owner-y;
+                width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
+                height: top.owner-h;
+                vertical-alignment: center;
+                text: root.owner-name;
+                overflow: elide;
+                color: #ffffffd8;
+                font-size: max(12.5px * root.ui-scale, 10px);
+                font-weight: 600;
             }
 
             minimize := CaptionButton {
@@ -876,6 +956,68 @@ export component OverlayWindow inherits Window {
                         commands: "M 1.5 1.5 L 10.5 10.5 M 10.5 1.5 L 1.5 10.5";
                     }
                 }
+            }
+        }
+
+        // Centered animated indicator for Play/Pause and Speed changes.
+        center-indicator := Rectangle {
+            visible: root.indicator-kind > 0;
+            property <float> p: clamp(root.indicator-progress, 0.0, 1.0);
+            property <float> base-s: clamp(min(root.width / 1280px, root.height / 720px), 0.35, 2.0);
+            property <float> anim: 1.0 + self.p * 0.4;
+            property <float> s: self.base-s * self.anim;
+            property <length> icon-sz: 72px * self.s;
+            property <bool> has-label: root.indicator-text != "";
+            opacity: 1.0 - self.p * self.p;
+            width: self.has-label
+                ? self.icon-sz + 14px * self.base-s + ind-label.preferred-width
+                : self.icon-sz;
+            height: max(self.icon-sz, self.has-label ? ind-label.preferred-height : 0px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+
+            Path {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: center-indicator.icon-sz;
+                height: center-indicator.icon-sz;
+                viewbox-x: -4;
+                viewbox-y: -4;
+                viewbox-width: 108;
+                viewbox-height: 108;
+                fill: #ffffff;
+                stroke: #000000;
+                stroke-width: 2px * center-indicator.base-s;
+                commands: root.indicator-kind == 1
+                    ? "M 84.6 40 C 94.5 46.8 94.5 49.8 84.6 56.6 C 51.1 79.8 21.3 100 14.6 100 C 8 100 8 90 8 48.3 C 8 10 8 0 14.6 0 C 21.3 0 51.1 16.8 84.6 40 Z"
+                    : root.indicator-kind == 2
+                        ? "M 39.7 91.3 C 39.7 102.8 10.2 102.8 10.2 91.3 L 10.2 8.6 C 10.2 -2.8 39.7 -2.8 39.7 8.6 Z M 89.7 91.3 C 89.7 102.8 60.2 102.8 60.2 91.3 L 60.2 8.6 C 60.2 -2.8 89.7 -2.8 89.7 8.6 Z"
+                        : root.indicator-kind == 3
+                            ? "M 8 20 L 42 50 L 8 80 Z M 48 20 L 82 50 L 48 80 Z"
+                            : root.indicator-kind == 4
+                                ? "M 92 20 L 58 50 L 92 80 Z M 52 20 L 18 50 L 52 80 Z"
+                                : "M 28 18 L 82 50 L 28 82 Z";
+            }
+
+            // Drop shadow behind speed label.
+            Text {
+                visible: center-indicator.has-label;
+                x: center-indicator.icon-sz + 14px * center-indicator.base-s + 1.5px * center-indicator.base-s;
+                y: (parent.height - self.height) / 2 + 1.5px * center-indicator.base-s;
+                text: root.indicator-text;
+                color: #000000cc;
+                font-size: max(42px * center-indicator.s, 12px);
+                font-weight: 800;
+            }
+
+            ind-label := Text {
+                visible: center-indicator.has-label;
+                x: center-indicator.icon-sz + 14px * center-indicator.base-s;
+                y: (parent.height - self.height) / 2;
+                text: root.indicator-text;
+                color: #ffffff;
+                font-size: max(42px * center-indicator.s, 12px);
+                font-weight: 800;
             }
         }
 

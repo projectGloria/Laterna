@@ -573,6 +573,7 @@ struct App {
     open_started: Cell<Option<Instant>>,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
+    speed: Cell<Option<f64>>,
     preview: RefCell<Preview>,
 }
 
@@ -704,6 +705,7 @@ impl App {
             }
             HostEvent::TogglePause => self.send(PlayerCommand::TogglePause),
             HostEvent::SeekRelative(seconds) => self.send(PlayerCommand::SeekRelative(seconds)),
+            HostEvent::SeekPercent(percent) => self.seek_percent(percent),
             HostEvent::OpenFile(path) => self.open_file(path),
             HostEvent::Paste => self.paste(host),
             HostEvent::ToggleHistory => self.toggle_history(false),
@@ -718,6 +720,7 @@ impl App {
             HostEvent::StreamOutcome => {
                 self.drain_resolved();
                 self.drain_channel_videos();
+                self.drain_channel_owner();
             }
             HostEvent::Thumbnail => self.drain_thumbnails(),
             HostEvent::AdjustVolume(change) => {
@@ -726,6 +729,10 @@ impl App {
             }
             HostEvent::ToggleMute => {
                 self.send(PlayerCommand::ToggleMute);
+                self.wake_hud();
+            }
+            HostEvent::SetSpeed(speed) => {
+                self.send(PlayerCommand::SetSpeed(speed));
                 self.wake_hud();
             }
             HostEvent::WindowMode(mode) => {
@@ -837,6 +844,22 @@ impl App {
         }
     }
 
+    /// Seeks to `percent` (0–100) of the current media duration, if known.
+    fn seek_percent(&self, percent: u8) {
+        let Some(target) = self
+            .duration
+            .get()
+            .and_then(|d| percent_to_seconds(d, percent))
+        else {
+            return;
+        };
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_position(Some(target));
+            overlay.hud().wake();
+        }
+        self.send(PlayerCommand::SeekAbsolute(target));
+    }
+
     fn drain_player_events(&self, host: HWND) {
         let Some(player) = self.player.get() else {
             return;
@@ -882,9 +905,11 @@ impl App {
                             } else if self.pending_link.borrow().is_none() {
                                 overlay.hud().hide_loading();
                             }
+                            self.start_owner_fetch();
                         } else {
                             overlay.hud().hide_resumed();
                             overlay.hud().set_site(stream::Site::None);
+                            overlay.hud().clear_owner();
                         }
                     }
                     if !loaded {
@@ -923,9 +948,16 @@ impl App {
                 }
                 PlayerEvent::Paused(paused) => {
                     debug!(?paused);
+                    let prev_paused = playback.paused;
                     playback.paused = paused.unwrap_or(false);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_paused(paused.unwrap_or(false));
+                        if let Some(paused) = paused
+                            && playback.loaded
+                            && paused != prev_paused
+                        {
+                            overlay.hud().show_play_pause_indicator(paused);
+                        }
                     }
                     if let Some(paused) = paused {
                         self.forward(PluginEvent::Pause(paused));
@@ -980,8 +1012,20 @@ impl App {
                 }
                 PlayerEvent::Speed(speed) => {
                     debug!(?speed);
-                    if let Some(overlay) = self.overlay.get() {
-                        overlay.hud().set_speed(speed.unwrap_or(1.0));
+                    let prev_speed = self.speed.get();
+                    if let Some(speed) = speed {
+                        self.speed.set(Some(speed));
+                        if let Some(overlay) = self.overlay.get() {
+                            overlay.hud().set_speed(speed);
+                            if playback.loaded
+                                && let Some(prev) = prev_speed
+                                && (speed - prev).abs() > 0.005
+                            {
+                                overlay.hud().show_speed_indicator(speed, prev);
+                            }
+                        }
+                    } else if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_speed(1.0);
                     }
                 }
                 PlayerEvent::Repeat(mode) => {
@@ -1082,6 +1126,7 @@ impl App {
         self.pending_link.take();
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().hide_loading();
+            overlay.hud().clear_owner();
         }
         self.send(PlayerCommand::LoadFile(path));
     }
@@ -1089,6 +1134,9 @@ impl App {
     fn open_link(&self, url: String) {
         if self.playback.get().loaded {
             self.send(PlayerCommand::Stop);
+        }
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().clear_owner();
         }
         self.stream_fallback_tried.set(false);
         self.open_started.set(Some(Instant::now()));
@@ -1210,11 +1258,6 @@ impl App {
         }
         if let Some(thumb_url) = info.thumbnail.clone() {
             download_history_thumbnail(info.page_url.clone(), thumb_url);
-        }
-        if let Some(channel_id) = info.channel_id.clone()
-            && let Some(resolver) = self.resolver.borrow().as_ref()
-        {
-            resolver.prefetch_channel_videos(channel_id);
         }
         let quality = info.pick_quality(self.stream_height.get());
         self.pending_link.replace(Some(PendingLink::LoadingStream {
@@ -1753,8 +1796,8 @@ impl App {
         self.set_input_mode(win32::InputMode::PopupNav);
         self.channel_videos.borrow_mut().clear();
         self.channel_selected.set(0);
-        if let Some((cached_name, cached_videos)) = stream::channel_cache_get(&channel_id) {
-            self.present_channel_videos(cached_name, cached_videos);
+        if let Some(cached) = stream::channel_cache_get(&channel_id) {
+            self.present_channel_videos(cached.name, cached.videos);
             return;
         }
         let req = self
@@ -1827,6 +1870,95 @@ impl App {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Starts fetching the channel name and avatar picture after the video has started playing.
+    fn start_owner_fetch(&self) {
+        let Some((page_url, channel_name, channel_id)) = self
+            .stream
+            .borrow()
+            .as_ref()
+            .map(|s| (s.info.page_url.clone(), s.info.channel.clone(), s.info.channel_id.clone()))
+        else {
+            return;
+        };
+        let site = stream::Site::from_url(&page_url);
+        let avatar_cache_key = match site {
+            stream::Site::YouTube => channel_id.clone(),
+            stream::Site::Twitch => stream::info::channel_from_live_url(&page_url)
+                .or_else(|| channel_name.clone())
+                .map(|s| format!("twitch:{}", s.to_ascii_lowercase())),
+            stream::Site::Kick => stream::info::channel_from_live_url(&page_url)
+                .or_else(|| channel_name.clone())
+                .map(|s| format!("kick:{}", s.to_ascii_lowercase())),
+            _ => None,
+        };
+        let cached_page = (site == stream::Site::YouTube)
+            .then(|| channel_id.as_deref().and_then(stream::channel_cache_get))
+            .flatten();
+        let cached_avatar = avatar_cache_key
+            .as_deref()
+            .and_then(stream::channel_avatar_cache_get);
+        let display_name = cached_page
+            .as_ref()
+            .map(|p| p.name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| channel_name.clone());
+
+        if let Some(overlay) = self.overlay.get() {
+            let avatar_img = cached_avatar
+                .as_ref()
+                .map(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
+            if let Some(name) = display_name.as_deref() {
+                overlay.hud().set_owner(name, avatar_img);
+            } else if avatar_img.is_some() {
+                overlay.hud().set_owner("", avatar_img);
+            }
+        }
+
+        if avatar_cache_key.is_some()
+            && (cached_avatar.is_none()
+                || (site == stream::Site::YouTube && cached_page.is_none()))
+            && let Some(resolver) = self.resolver.borrow().as_ref()
+        {
+            resolver.fetch_channel_owner(
+                page_url,
+                site,
+                channel_id,
+                channel_name.clone(),
+                channel_name,
+            );
+        }
+    }
+
+    fn drain_channel_owner(&self) {
+        let outcomes = match self.resolver.borrow().as_ref() {
+            Some(r) => r.drain_channel_owner(),
+            None => return,
+        };
+        let current_url = self
+            .stream
+            .borrow()
+            .as_ref()
+            .map(|s| s.info.page_url.clone());
+        let Some(current_url) = current_url else {
+            return;
+        };
+        for outcome in outcomes {
+            if outcome.page_url != current_url {
+                continue;
+            }
+            let name = outcome.name.as_deref().unwrap_or("");
+            let avatar = outcome
+                .avatar
+                .as_ref()
+                .map(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
+            if (!name.is_empty() || avatar.is_some())
+                && let Some(overlay) = self.overlay.get()
+            {
+                overlay.hud().set_owner(name, avatar);
             }
         }
     }
@@ -2640,6 +2772,11 @@ fn download_history_thumbnail(page_url: String, thumb_url: String) {
         });
 }
 
+fn rgba_to_slint_image(width: u32, height: u32, raw: &[u8]) -> slint::Image {
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(raw, width, height);
+    slint::Image::from_rgba8(pixels)
+}
+
 fn format_relative_time(elapsed_secs: i64) -> String {
     let secs = elapsed_secs.max(0);
     if secs < 60 {
@@ -2652,5 +2789,29 @@ fn format_relative_time(elapsed_secs: i64) -> String {
         "Yesterday".into()
     } else {
         format!("{}d ago", secs / 86_400)
+    }
+}
+
+fn percent_to_seconds(duration: f64, percent: u8) -> Option<f64> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    Some(duration * (f64::from(percent.min(100)) / 100.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_to_seconds;
+
+    #[test]
+    fn percent_to_seconds_computes_targets() {
+        assert_eq!(percent_to_seconds(200.0, 0), Some(0.0));
+        assert_eq!(percent_to_seconds(200.0, 10), Some(20.0));
+        assert_eq!(percent_to_seconds(200.0, 50), Some(100.0));
+        assert_eq!(percent_to_seconds(200.0, 90), Some(180.0));
+        assert_eq!(percent_to_seconds(0.0, 50), None);
+        assert_eq!(percent_to_seconds(-1.0, 50), None);
+        assert_eq!(percent_to_seconds(f64::NAN, 50), None);
+        assert_eq!(percent_to_seconds(f64::INFINITY, 50), None);
     }
 }

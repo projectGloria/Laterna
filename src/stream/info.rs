@@ -117,8 +117,8 @@ impl StreamInfo {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         Ok(Self {
+            title: extract_title(video, &page_url, url),
             page_url,
-            title: text(video, "title").unwrap_or(url).to_owned(),
             channel,
             channel_id,
             is_live: video.get("is_live").and_then(Value::as_bool) == Some(true),
@@ -151,6 +151,80 @@ impl StreamInfo {
             .or_else(|| videos().next_back())
             .map_or(0, |(index, _)| index)
     }
+}
+
+/// Extracts the display title for a yt-dlp result.
+///
+/// Twitch live streams report a placeholder `"Channel (live) YYYY-MM-DD HH:MM"` in `title` and
+/// put the broadcaster's real stream title in `description`. Kick live streams append
+/// `" YYYY-MM-DD HH:MM"` to `title`, while `fulltitle` (or stripping that suffix) has the clean
+/// stream title.
+fn extract_title(video: &Map<String, Value>, page_url: &str, fallback_url: &str) -> String {
+    let is_live = video.get("is_live").and_then(Value::as_bool) == Some(true);
+    let extractor = text(video, "extractor_key").unwrap_or("");
+    let lower_url = page_url.to_ascii_lowercase();
+
+    if (extractor.eq_ignore_ascii_case("TwitchStream")
+        || (is_live && lower_url.contains("twitch.tv")))
+        && let Some(desc) = text(video, "description")
+        && let Some(first_line) = desc.lines().next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return first_line.to_owned();
+    }
+
+    if is_live && (extractor.eq_ignore_ascii_case("Kick") || lower_url.contains("kick.com")) {
+        if let Some(full) = text(video, "fulltitle").map(str::trim) {
+            let cleaned = strip_live_timestamp(full);
+            if !cleaned.is_empty() {
+                return cleaned.to_owned();
+            }
+        }
+        if let Some(raw) = text(video, "title").map(str::trim) {
+            let cleaned = strip_live_timestamp(raw);
+            if !cleaned.is_empty() {
+                return cleaned.to_owned();
+            }
+        }
+    }
+
+    if let Some(raw) = text(video, "title").map(str::trim) {
+        let cleaned = if is_live {
+            strip_live_timestamp(raw)
+        } else {
+            raw
+        };
+        if !cleaned.is_empty() {
+            return cleaned.to_owned();
+        }
+    }
+
+    fallback_url.to_owned()
+}
+
+/// Strips a trailing `" YYYY-MM-DD HH:MM"` timestamp appended by yt-dlp to live stream titles.
+fn strip_live_timestamp(title: &str) -> &str {
+    let bytes = title.as_bytes();
+    if bytes.len() > 17 {
+        let split = bytes.len() - 17;
+        let suffix = &bytes[split..];
+        let is_ts = suffix[0] == b' '
+            && suffix[1..5].iter().all(u8::is_ascii_digit)
+            && suffix[5] == b'-'
+            && suffix[6..8].iter().all(u8::is_ascii_digit)
+            && suffix[8] == b'-'
+            && suffix[9..11].iter().all(u8::is_ascii_digit)
+            && suffix[11] == b' '
+            && suffix[12..14].iter().all(u8::is_ascii_digit)
+            && suffix[14] == b':'
+            && suffix[15..17].iter().all(u8::is_ascii_digit);
+        if is_ts {
+            let trimmed = title[..split].trim_end();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    title
 }
 
 /// Extracts the streamer handle from `twitch.tv/<name>` or `kick.com/<name>` when metadata omits it.
@@ -537,5 +611,58 @@ mod tests {
 
         assert!(StreamInfo::parse("{}", "x").is_err());
         assert!(StreamInfo::parse("[]", "x").is_err());
+    }
+
+    #[test]
+    fn extracts_clean_titles_for_twitch_and_kick_live() {
+        let twitch = serde_json::json!({
+            "extractor_key": "TwitchStream",
+            "is_live": true,
+            "webpage_url": "https://www.twitch.tv/coopertv",
+            "title": "coopertv (live) 2026-12-08 06:56",
+            "description": "FACEIT 3500 ELO GRIND !discord\nSecond line",
+            "url": "https://stream.m3u8"
+        })
+        .to_string();
+        let info = StreamInfo::parse(&twitch, "https://www.twitch.tv/coopertv")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(info.title, "FACEIT 3500 ELO GRIND !discord");
+        assert_eq!(info.channel.as_deref(), Some("coopertv"));
+
+        let kick_full = serde_json::json!({
+            "extractor_key": "Kick",
+            "is_live": true,
+            "webpage_url": "https://kick.com/eslcs",
+            "title": "RERUN: IEM Beijing 2026 2026-12-08 06:57",
+            "fulltitle": "RERUN: IEM Beijing 2026",
+            "url": "https://stream.m3u8"
+        })
+        .to_string();
+        let info =
+            StreamInfo::parse(&kick_full, "https://kick.com/eslcs").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(info.title, "RERUN: IEM Beijing 2026");
+
+        let kick_no_full = serde_json::json!({
+            "extractor_key": "Kick",
+            "is_live": true,
+            "webpage_url": "https://kick.com/eslcs",
+            "title": "RERUN: IEM Beijing 2026 2026-12-08 06:57",
+            "url": "https://stream.m3u8"
+        })
+        .to_string();
+        let info = StreamInfo::parse(&kick_no_full, "https://kick.com/eslcs")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(info.title, "RERUN: IEM Beijing 2026");
+
+        let vod = serde_json::json!({
+            "is_live": false,
+            "webpage_url": "https://kick.com/eslcs/videos/123",
+            "title": "IEM Beijing 2026",
+            "url": "https://vod.mp4"
+        })
+        .to_string();
+        let info = StreamInfo::parse(&vod, "https://kick.com/eslcs/videos/123")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(info.title, "IEM Beijing 2026");
     }
 }

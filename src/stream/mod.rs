@@ -171,12 +171,24 @@ pub struct ChannelVideosOutcome {
     pub result: Result<(String, Vec<youtube::ChannelVideo>), String>,
 }
 
+pub struct ChannelOwnerOutcome {
+    pub page_url: String,
+    pub name: Option<String>,
+    pub avatar: Option<(u32, u32, Vec<u8>)>,
+}
+
 enum Job {
     Resolve { request: u64, url: String },
     ResolveYtDlp { request: u64, url: String },
     Prefetch { url: String },
     ChannelVideos { request: u64, channel_id: String },
-    PrefetchChannelVideos { channel_id: String },
+    FetchChannelOwner {
+        page_url: String,
+        site: Site,
+        channel_id: Option<String>,
+        channel_handle: Option<String>,
+        fallback_name: Option<String>,
+    },
     Cancel,
 }
 
@@ -185,6 +197,7 @@ pub struct Resolver {
     jobs: Option<UnboundedSender<Job>>,
     inbox: Inbox<Resolved>,
     channel_inbox: Inbox<ChannelVideosOutcome>,
+    owner_inbox: Inbox<ChannelOwnerOutcome>,
     thread: Option<JoinHandle<()>>,
     next: std::cell::Cell<u64>,
     next_channel: std::cell::Cell<u64>,
@@ -195,13 +208,15 @@ impl Resolver {
         let (jobs, receiver) = unbounded_channel();
         let (outbox, inbox) = mailbox(notifier, Notice::Stream);
         let (ch_outbox, channel_inbox) = mailbox(notifier, Notice::Stream);
+        let (owner_outbox, owner_inbox) = mailbox(notifier, Notice::Stream);
         let thread = thread::Builder::new()
             .name("net".into())
-            .spawn(move || net_thread(receiver, outbox, ch_outbox))?;
+            .spawn(move || net_thread(receiver, outbox, ch_outbox, owner_outbox))?;
         Ok(Self {
             jobs: Some(jobs),
             inbox,
             channel_inbox,
+            owner_inbox,
             thread: Some(thread),
             next: std::cell::Cell::new(0),
             next_channel: std::cell::Cell::new(0),
@@ -262,18 +277,32 @@ impl Resolver {
         sent.then_some(request)
     }
 
-    /// Low-priority background prefetch for a YouTube channel's latest videos.
-    pub fn prefetch_channel_videos(&self, channel_id: String) {
-        if channel_cache_get(&channel_id).is_some() {
-            return;
-        }
+    pub fn drain_channel_videos(&self) -> Vec<ChannelVideosOutcome> {
+        self.channel_inbox.drain()
+    }
+
+    /// Fetches channel name and avatar picture in the background after playback has started.
+    pub fn fetch_channel_owner(
+        &self,
+        page_url: String,
+        site: Site,
+        channel_id: Option<String>,
+        channel_handle: Option<String>,
+        fallback_name: Option<String>,
+    ) {
         if let Some(jobs) = self.jobs.as_ref() {
-            let _ = jobs.send(Job::PrefetchChannelVideos { channel_id });
+            let _ = jobs.send(Job::FetchChannelOwner {
+                page_url,
+                site,
+                channel_id,
+                channel_handle,
+                fallback_name,
+            });
         }
     }
 
-    pub fn drain_channel_videos(&self) -> Vec<ChannelVideosOutcome> {
-        self.channel_inbox.drain()
+    pub fn drain_channel_owner(&self) -> Vec<ChannelOwnerOutcome> {
+        self.owner_inbox.drain()
     }
 
     pub fn drain(&self) -> Vec<Resolved> {
@@ -295,6 +324,7 @@ fn net_thread(
     jobs: UnboundedReceiver<Job>,
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
+    owner_outbox: Outbox<ChannelOwnerOutcome>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -306,7 +336,7 @@ fn net_thread(
             return;
         }
     };
-    runtime.block_on(serve(jobs, outbox, ch_outbox));
+    runtime.block_on(serve(jobs, outbox, ch_outbox, owner_outbox));
     debug!("net thread finished");
 }
 
@@ -314,9 +344,11 @@ async fn serve(
     mut jobs: UnboundedReceiver<Job>,
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
+    owner_outbox: Outbox<ChannelOwnerOutcome>,
 ) {
     let outbox = std::rc::Rc::new(outbox);
     let ch_outbox = std::rc::Rc::new(ch_outbox);
+    let owner_outbox = std::rc::Rc::new(owner_outbox);
     let tasks = tokio::task::LocalSet::new();
     tasks
         .run_until(async move {
@@ -368,7 +400,7 @@ async fn serve(
                         if let Some(cached) = channel_cache_get(&channel_id) {
                             ch_outbox.send(ChannelVideosOutcome {
                                 request,
-                                result: Ok(cached),
+                                result: Ok((cached.name, cached.videos)),
                             });
                             continue;
                         }
@@ -380,27 +412,40 @@ async fn serve(
                             })
                             .await
                             .unwrap_or_else(|err| Err(format!("channel task failed: {err}")));
-                            if let Ok((ref name, ref videos)) = result {
-                                channel_cache_put(&channel_id, name.clone(), videos.clone());
-                            }
+                            let projected = match result {
+                                Ok(page) => {
+                                    channel_cache_put(&channel_id, page.clone());
+                                    Ok((page.name, page.videos))
+                                }
+                                Err(err) => Err(err),
+                            };
                             ch_outbox.send(ChannelVideosOutcome {
                                 request,
-                                result,
+                                result: projected,
                             });
                         });
                     }
-                    Job::PrefetchChannelVideos { channel_id } => {
-                        if channel_cache_get(&channel_id).is_some() {
-                            continue;
-                        }
+                    Job::FetchChannelOwner {
+                        page_url,
+                        site,
+                        channel_id,
+                        channel_handle,
+                        fallback_name,
+                    } => {
+                        let owner_outbox = std::rc::Rc::clone(&owner_outbox);
                         tokio::task::spawn_local(async move {
-                            let id_clone = channel_id.clone();
-                            let result = tokio::task::spawn_blocking(move || {
-                                youtube::fetch_channel_videos(&id_clone)
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                fetch_channel_owner_blocking(
+                                    page_url,
+                                    site,
+                                    channel_id.as_deref(),
+                                    channel_handle,
+                                    fallback_name,
+                                )
                             })
                             .await;
-                            if let Ok(Ok((name, videos))) = result {
-                                channel_cache_put(&channel_id, name, videos);
+                            if let Ok(outcome) = outcome {
+                                owner_outbox.send(outcome);
                             }
                         });
                     }
@@ -458,9 +503,12 @@ pub fn cache_invalidate(key: &str) {
 
 const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const CHANNEL_CACHE_MAX: usize = 32;
+const AVATAR_CACHE_MAX: usize = 64;
+const AVATAR_SIZE: u32 = 64;
 
-type ChannelCacheMap =
-    std::collections::HashMap<String, (String, Vec<youtube::ChannelVideo>, Instant)>;
+type ChannelCacheMap = std::collections::HashMap<String, (youtube::ChannelPage, Instant)>;
+type AvatarPixels = (u32, u32, Vec<u8>);
+type AvatarCacheMap = std::collections::HashMap<String, (AvatarPixels, Instant)>;
 
 fn shared_channel_cache() -> &'static parking_lot::Mutex<ChannelCacheMap> {
     static CACHE: std::sync::OnceLock<parking_lot::Mutex<ChannelCacheMap>> =
@@ -468,26 +516,259 @@ fn shared_channel_cache() -> &'static parking_lot::Mutex<ChannelCacheMap> {
     CACHE.get_or_init(Default::default)
 }
 
-pub fn channel_cache_get(channel_id: &str) -> Option<(String, Vec<youtube::ChannelVideo>)> {
+pub fn channel_cache_get(channel_id: &str) -> Option<youtube::ChannelPage> {
     let cache = shared_channel_cache().lock();
     cache
         .get(channel_id)
-        .filter(|(_, _, at)| at.elapsed() < CHANNEL_CACHE_TTL)
-        .map(|(name, videos, _)| (name.clone(), videos.clone()))
+        .filter(|(_, at)| at.elapsed() < CHANNEL_CACHE_TTL)
+        .map(|(page, _)| page.clone())
 }
 
-pub fn channel_cache_put(channel_id: &str, name: String, videos: Vec<youtube::ChannelVideo>) {
+pub fn channel_cache_put(channel_id: &str, page: youtube::ChannelPage) {
     let mut cache = shared_channel_cache().lock();
-    cache.retain(|_, (_, _, at)| at.elapsed() < CHANNEL_CACHE_TTL);
+    cache.retain(|_, (_, at)| at.elapsed() < CHANNEL_CACHE_TTL);
     if cache.len() >= CHANNEL_CACHE_MAX
         && let Some(oldest) = cache
             .iter()
-            .min_by_key(|(_, (_, _, at))| *at)
+            .min_by_key(|(_, (_, at))| *at)
             .map(|(k, _)| k.clone())
     {
         cache.remove(&oldest);
     }
-    cache.insert(channel_id.to_owned(), (name, videos, Instant::now()));
+    cache.insert(channel_id.to_owned(), (page, Instant::now()));
+}
+
+fn shared_avatar_cache() -> &'static parking_lot::Mutex<AvatarCacheMap> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<AvatarCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn channel_avatar_cache_get(channel_id: &str) -> Option<AvatarPixels> {
+    let cache = shared_avatar_cache().lock();
+    cache
+        .get(channel_id)
+        .filter(|(_, at)| at.elapsed() < CHANNEL_CACHE_TTL)
+        .map(|(pixels, _)| pixels.clone())
+}
+
+fn channel_avatar_cache_put(channel_id: &str, pixels: AvatarPixels) {
+    let mut cache = shared_avatar_cache().lock();
+    cache.retain(|_, (_, at)| at.elapsed() < CHANNEL_CACHE_TTL);
+    if cache.len() >= AVATAR_CACHE_MAX
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(channel_id.to_owned(), (pixels, Instant::now()));
+}
+
+fn download_and_decode_avatar(url: &str) -> Option<AvatarPixels> {
+    let bytes = match http::get_bytes_with_fallback(url, &[]) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            debug!(url, %err, "avatar download failed");
+            return None;
+        }
+    };
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(img) => img,
+        Err(err) => {
+            debug!(url, %err, "avatar image decode failed");
+            return None;
+        }
+    };
+    let rgba = decoded
+        .resize_to_fill(
+            AVATAR_SIZE,
+            AVATAR_SIZE,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+fn extract_og_image(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut twitter_fallback: Option<String> = None;
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + end_rel + 1];
+        let tag_lower = &lower[start..start + end_rel + 1];
+        if (tag_lower.contains("property=\"og:image\"") || tag_lower.contains("property='og:image'"))
+            && let Some(content) = extract_meta_content(tag, tag_lower)
+        {
+            return Some(content);
+        }
+        if twitter_fallback.is_none()
+            && (tag_lower.contains("name=\"twitter:image\"")
+                || tag_lower.contains("name='twitter:image'"))
+            && let Some(content) = extract_meta_content(tag, tag_lower)
+        {
+            twitter_fallback = Some(content);
+        }
+        pos = start + end_rel + 1;
+    }
+    twitter_fallback
+}
+
+fn extract_meta_content(tag: &str, tag_lower: &str) -> Option<String> {
+    for (needle, quote) in [("content=\"", '"'), ("content='", '\'')] {
+        if let Some(idx) = tag_lower.find(needle) {
+            let rest = &tag[idx + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                let value = rest[..end].trim();
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fetch_channel_owner_blocking(
+    page_url: String,
+    site: Site,
+    channel_id: Option<&str>,
+    channel_handle: Option<String>,
+    fallback_name: Option<String>,
+) -> ChannelOwnerOutcome {
+    match site {
+        Site::YouTube => {
+            let Some(channel_id) = channel_id else {
+                return ChannelOwnerOutcome {
+                    page_url,
+                    name: fallback_name,
+                    avatar: None,
+                };
+            };
+            let page = channel_cache_get(channel_id).or_else(|| {
+                let fetched = youtube::fetch_channel_videos(channel_id).ok()?;
+                channel_cache_put(channel_id, fetched.clone());
+                Some(fetched)
+            });
+            let name = page
+                .as_ref()
+                .map(|p| p.name.clone())
+                .filter(|s| !s.is_empty())
+                .or(fallback_name);
+            let avatar = channel_avatar_cache_get(channel_id).or_else(|| {
+                let avatar_url = page.as_ref()?.avatar_url.as_deref()?;
+                let pixels = download_and_decode_avatar(avatar_url)?;
+                channel_avatar_cache_put(channel_id, pixels.clone());
+                Some(pixels)
+            });
+            ChannelOwnerOutcome {
+                page_url,
+                name,
+                avatar,
+            }
+        }
+        Site::Twitch => {
+            let Some(login) = info::channel_from_live_url(&page_url)
+                .or(channel_handle)
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                return ChannelOwnerOutcome {
+                    page_url,
+                    name: fallback_name,
+                    avatar: None,
+                };
+            };
+            let cache_key = format!("twitch:{login}");
+            let avatar = channel_avatar_cache_get(&cache_key).or_else(|| {
+                let url = format!("https://www.twitch.tv/{login}");
+                let html = match http::get_text_with_fallback(&url, &[("Accept", "text/html")]) {
+                    Ok(html) => html,
+                    Err(err) => {
+                        debug!(%login, %err, "twitch channel page fetch failed");
+                        return None;
+                    }
+                };
+                let Some(img_url) = extract_og_image(&html) else {
+                    debug!(%login, len = html.len(), "twitch og:image not found");
+                    return None;
+                };
+                if !img_url.contains("jtv_user_pictures") && !img_url.contains("profile_image") {
+                    debug!(%login, %img_url, "twitch og:image is not a user avatar");
+                    return None;
+                }
+                let pixels = download_and_decode_avatar(&img_url)?;
+                channel_avatar_cache_put(&cache_key, pixels.clone());
+                Some(pixels)
+            });
+            ChannelOwnerOutcome {
+                page_url,
+                name: fallback_name,
+                avatar,
+            }
+        }
+        Site::Kick => {
+            let Some(slug) = info::channel_from_live_url(&page_url)
+                .or(channel_handle)
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                return ChannelOwnerOutcome {
+                    page_url,
+                    name: fallback_name,
+                    avatar: None,
+                };
+            };
+            let cache_key = format!("kick:{slug}");
+            let mut name = fallback_name;
+            let mut avatar = channel_avatar_cache_get(&cache_key);
+            if avatar.is_none() {
+                let url = format!("https://kick.com/api/v2/channels/{slug}");
+                match http::get_bytes_with_fallback(&url, &[("Accept", "application/json")]) {
+                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(json) => {
+                            if let Some(username) = json
+                                .pointer("/user/username")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                name = Some(username.to_owned());
+                            }
+                            if let Some(pic_url) = json
+                                .pointer("/user/profile_pic")
+                                .or_else(|| json.pointer("/user/profilepic"))
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(pixels) = download_and_decode_avatar(pic_url) {
+                                    channel_avatar_cache_put(&cache_key, pixels.clone());
+                                    avatar = Some(pixels);
+                                }
+                            } else {
+                                debug!(%slug, "kick channel JSON missing user profile_pic");
+                            }
+                        }
+                        Err(err) => debug!(%slug, %err, "kick channel JSON parse failed"),
+                    },
+                    Err(err) => debug!(%slug, %err, "kick channel API fetch failed"),
+                }
+            }
+            ChannelOwnerOutcome {
+                page_url,
+                name,
+                avatar,
+            }
+        }
+        _ => ChannelOwnerOutcome {
+            page_url,
+            name: fallback_name,
+            avatar: None,
+        },
+    }
 }
 
 fn force_ytdlp() -> bool {
@@ -703,5 +984,48 @@ mod tests {
             error_line(&"x".repeat(300)).chars().count(),
             ERROR_LIMIT + 1
         );
+    }
+
+    #[test]
+    fn extracts_og_image_regardless_of_attribute_order() {
+        let html1 = r#"<html><head><meta property="og:image" content="https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-300x300.png"></head></html>"#;
+        assert_eq!(
+            extract_og_image(html1).as_deref(),
+            Some("https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-300x300.png")
+        );
+
+        let html2 = r#"<html><head><META content='https://static-cdn.jtvnw.net/jtv_user_pictures/xyz-profile_image-300x300.png' PROPERTY='og:image' /></head></html>"#;
+        assert_eq!(
+            extract_og_image(html2).as_deref(),
+            Some("https://static-cdn.jtvnw.net/jtv_user_pictures/xyz-profile_image-300x300.png")
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_fetches_twitch_and_kick_avatars() {
+        let tw = fetch_channel_owner_blocking(
+            "https://www.twitch.tv/coopertv".into(),
+            Site::Twitch,
+            None,
+            Some("coopertv".into()),
+            Some("coopertv".into()),
+        );
+        let (tw_w, tw_h, tw_raw) = tw
+            .avatar
+            .unwrap_or_else(|| panic!("expected Twitch avatar for coopertv"));
+        assert_eq!((tw_w, tw_h, tw_raw.len()), (64, 64, 64 * 64 * 4));
+
+        let kk = fetch_channel_owner_blocking(
+            "https://kick.com/eslcs".into(),
+            Site::Kick,
+            None,
+            Some("eslcs".into()),
+            Some("eslcs".into()),
+        );
+        let (kk_w, kk_h, kk_raw) = kk
+            .avatar
+            .unwrap_or_else(|| panic!("expected Kick avatar for eslcs"));
+        assert_eq!((kk_w, kk_h, kk_raw.len()), (64, 64, 64 * 64 * 4));
     }
 }

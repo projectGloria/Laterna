@@ -42,7 +42,8 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_LBUTTON, VK_LEFT, VK_M, VK_P,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_LBUTTON,
+    VK_LEFT, VK_M, VK_P,
     VK_Q, VK_RETURN,
     VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
@@ -99,6 +100,8 @@ pub enum InputMode {
 pub enum HostEvent {
     TogglePause,
     SeekRelative(i32),
+    /// Percentage `0..=90` from pressing `0`–`9`.
+    SeekPercent(u8),
     OpenFile(String),
     /// A move requested through [`request_move`] is over.
     MoveFinished,
@@ -139,6 +142,8 @@ pub enum HostEvent {
     /// Added to the volume.
     AdjustVolume(f64),
     ToggleMute,
+    /// Playback speed multiplier.
+    SetSpeed(f64),
     /// Fullscreen, picture-in-picture or maximized changed.
     WindowMode(WindowMode),
 }
@@ -1142,12 +1147,23 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
             }
         }
     }
+    if let Some(digit) = digit_key(key) {
+        if !repeated {
+            (state.handler)(hwnd, HostEvent::SeekPercent(digit * 10));
+        }
+        return true;
+    }
     // Keep in step with `keys::BUILT_IN`.
     let event = match key {
-        VK_SPACE | VK_F | VK_RETURN | VK_P | VK_M if repeated => return true,
+        VK_SPACE | VK_F | VK_RETURN | VK_P | VK_M | VK_F1 | VK_F2 | VK_F3 if repeated => {
+            return true;
+        }
         VK_UP => HostEvent::AdjustVolume(VOLUME_STEP),
         VK_DOWN => HostEvent::AdjustVolume(-VOLUME_STEP),
         VK_M => HostEvent::ToggleMute,
+        VK_F1 => HostEvent::SetSpeed(1.0),
+        VK_F2 => HostEvent::SetSpeed(1.5),
+        VK_F3 => HostEvent::SetSpeed(2.0),
         VK_SPACE => HostEvent::TogglePause,
         VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
         VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
@@ -1182,6 +1198,15 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
     };
     (state.handler)(hwnd, event);
     true
+}
+
+/// Maps `0`–`9` (top row or numpad) to the digit `0..=9`.
+fn digit_key(key: VIRTUAL_KEY) -> Option<u8> {
+    match key.0 {
+        0x30..=0x39 => Some((key.0 - 0x30) as u8),
+        0x60..=0x69 => Some((key.0 - 0x60) as u8),
+        _ => None,
+    }
 }
 
 /// As of the message being handled.

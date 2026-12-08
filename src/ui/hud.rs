@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::platform::WindowEvent;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
@@ -28,6 +28,10 @@ const RESUMED_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENED_TIMEOUT: Duration = Duration::from_millis(1600);
 /// How long "Failed to open …" stays before hiding.
 const FAILED_TIMEOUT: Duration = Duration::from_millis(3500);
+/// Centered Play/Pause and Speed indicator animation duration.
+const INDICATOR_DURATION: Duration = Duration::from_millis(600);
+/// Frame interval (~60 fps) for the centered indicator animation.
+const INDICATOR_FRAME: Duration = Duration::from_millis(16);
 /// What one notch of the mouse wheel changes the volume by.
 const VOLUME_PER_NOTCH: f64 = 5.0;
 /// Slint's distance for one notch.
@@ -46,6 +50,8 @@ pub struct Hud {
     toast: Timer,
     /// Hides the link-status card after "Opened" or "Failed".
     loading_timer: Timer,
+    /// Drives the centered Play/Pause and Speed indicator animation.
+    indicator_timer: Rc<Timer>,
     /// The last known cursor position on the screen.
     cursor: Cell<Option<(i32, i32)>>,
     position: Cell<Option<f64>>,
@@ -67,6 +73,7 @@ impl Hud {
             resumed: Timer::default(),
             toast: Timer::default(),
             loading_timer: Timer::default(),
+            indicator_timer: Rc::new(Timer::default()),
             cursor: Cell::new(None),
             position: Cell::new(None),
             duration: Cell::new(None),
@@ -207,6 +214,18 @@ impl Hud {
         }
     }
 
+    pub fn set_owner(&self, name: &str, avatar: Option<Image>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_owner_name(name.into());
+            component.set_owner_has_avatar(avatar.is_some());
+            component.set_owner_avatar(avatar.unwrap_or_default());
+        }
+    }
+
+    pub fn clear_owner(&self) {
+        self.set_owner("", None);
+    }
+
     pub fn show_loading(&self, site: Site, label: &str) {
         self.loading_timer.stop();
         if let Some(component) = self.component.upgrade() {
@@ -270,6 +289,57 @@ impl Hud {
             component.set_speed_label(format_speed(speed).into());
             component.set_speed_active((speed - 1.0).abs() > 0.01);
         }
+    }
+
+    pub fn show_play_pause_indicator(&self, paused: bool) {
+        self.show_center_indicator(if paused { 2 } else { 1 }, "");
+    }
+
+    pub fn show_speed_indicator(&self, speed: f64, previous: f64) {
+        let kind = if (speed - 1.0).abs() < 0.005 {
+            5
+        } else if speed > previous {
+            3
+        } else if speed < previous {
+            4
+        } else if speed >= 1.0 {
+            3
+        } else {
+            4
+        };
+        self.show_center_indicator(kind, &format_speed(speed));
+    }
+
+    fn show_center_indicator(&self, kind: i32, text: &str) {
+        self.indicator_timer.stop();
+        let Some(component) = self.component.upgrade() else {
+            return;
+        };
+        component.set_indicator_kind(kind);
+        component.set_indicator_text(text.into());
+        component.set_indicator_progress(0.0);
+
+        let started = Instant::now();
+        let weak_comp = self.component.clone();
+        let weak_timer = Rc::downgrade(&self.indicator_timer);
+        self.indicator_timer
+            .start(TimerMode::Repeated, INDICATOR_FRAME, move || {
+                let p = (started.elapsed().as_secs_f32() / INDICATOR_DURATION.as_secs_f32())
+                    .min(1.0);
+                if p >= 1.0 {
+                    if let Some(component) = weak_comp.upgrade() {
+                        component.set_indicator_kind(0);
+                        component.set_indicator_progress(0.0);
+                    }
+                    if let Some(timer) = weak_timer.upgrade() {
+                        timer.stop();
+                    }
+                    return;
+                }
+                if let Some(component) = weak_comp.upgrade() {
+                    component.set_indicator_progress(p);
+                }
+            });
     }
 
     pub fn set_repeat(&self, mode: RepeatMode) {
