@@ -489,8 +489,17 @@ async fn serve(
         .await;
 }
 
-const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const YOUTUBE_STREAM_CACHE_TTL: Duration = Duration::from_secs(2 * 3600);
+const OTHER_STREAM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const STREAM_CACHE_MAX: usize = 128;
+
+fn stream_cache_ttl(info: &StreamInfo) -> Duration {
+    if Site::from_url(&info.page_url) == Site::YouTube {
+        YOUTUBE_STREAM_CACHE_TTL
+    } else {
+        OTHER_STREAM_CACHE_TTL
+    }
+}
 
 fn shared_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>> {
     static CACHE: std::sync::OnceLock<
@@ -503,7 +512,7 @@ pub fn cache_get(key: &str) -> Option<StreamInfo> {
     let cache = shared_cache().lock();
     cache
         .get(key)
-        .filter(|(_, at)| at.elapsed() < STREAM_CACHE_TTL)
+        .filter(|(info, at)| at.elapsed() < stream_cache_ttl(info))
         .map(|(info, _)| info.clone())
 }
 
@@ -512,7 +521,7 @@ pub fn cache_put(key: &str, info: &StreamInfo) {
         return;
     }
     let mut cache = shared_cache().lock();
-    cache.retain(|_, (_, at)| at.elapsed() < STREAM_CACHE_TTL);
+    cache.retain(|_, (entry, at)| at.elapsed() < stream_cache_ttl(entry));
     if cache.len() >= STREAM_CACHE_MAX
         && let Some(oldest) = cache
             .iter()

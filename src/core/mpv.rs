@@ -652,6 +652,10 @@ impl<'a> Mpv<'a> {
             (c"force-seekable", c"yes"),
             (c"audio-client-name", c"Laterna"),
             (c"network-timeout", c"20"),
+            (
+                c"stream-lavf-o",
+                c"reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=5",
+            ),
             (c"sub-font", c"Montserrat"),
             (c"sub-bold", c"yes"),
             (c"osd-font", c"Montserrat"),

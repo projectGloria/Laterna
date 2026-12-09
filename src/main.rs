@@ -834,6 +834,8 @@ struct App {
     stream_height: Cell<Option<u32>>,
     /// Whether the current link already fell back from Innertube to yt-dlp after a playback error.
     stream_fallback_tried: Cell<bool>,
+    /// Position (in seconds) to resume at after an automatic mid-playback stream recovery.
+    stream_recover_start: Cell<Option<f64>>,
     /// The link currently being opened, for transitioning Opening → Opened / Failed.
     pending_link: RefCell<Option<PendingLink>>,
     tracks: RefCell<Vec<Track>>,
@@ -1446,6 +1448,35 @@ impl App {
                         }
                         self.toast(&format!("Could not open stream: {reason}"), ERROR_TOAST);
                     } else {
+                        let recover = self
+                            .stream
+                            .borrow()
+                            .as_ref()
+                            .map(|s| (s.info.page_url.clone(), s.info.source, s.info.is_live));
+                        if let Some((page_url, source, is_live)) = recover
+                            && !self.stream_fallback_tried.replace(true)
+                        {
+                            stream::cache_invalidate(&page_url);
+                            let sent = self.resolver.borrow().as_ref().is_some_and(|resolver| {
+                                if source != "yt-dlp" {
+                                    resolver.resolve_ytdlp(page_url.clone()).is_some()
+                                } else {
+                                    resolver.resolve(page_url.clone()).is_some()
+                                }
+                            });
+                            if sent {
+                                warn!(%page_url, %reason, "stream failed mid-playback, re-resolving");
+                                self.stream_recover_start.set(
+                                    self.position.get().filter(|&p| !is_live && p > 0.0),
+                                );
+                                self.pending_link.replace(Some(PendingLink::Resolving {
+                                    site: stream::Site::from_url(&page_url),
+                                    url: page_url,
+                                }));
+                                self.toast("Stream interrupted — reconnecting…", Duration::from_secs(3));
+                                continue;
+                            }
+                        }
                         self.toast(&format!("Could not open video: {reason}"), ERROR_TOAST);
                     }
                 }
@@ -1517,6 +1548,7 @@ impl App {
 
     fn open_link(&self, url: String) {
         self.stream_fallback_tried.set(false);
+        self.stream_recover_start.set(None);
         self.open_started.set(Some(Instant::now()));
         let site = stream::Site::from_url(&url);
         let cached = stream::cache_get(&url).or_else(|| {
@@ -1643,7 +1675,8 @@ impl App {
             url: requested_url,
         }));
         self.stream.replace(Some(Stream { info, quality }));
-        self.load_stream(None);
+        let start = self.stream_recover_start.take();
+        self.load_stream(start);
     }
 
     /// Loads the stream in its current quality.

@@ -31,7 +31,9 @@ const SEGMENT_CACHE_MAX_ITEM: usize = 16 << 20;
 const HLS: &str = "#hls";
 const PASS: &str = "#pass";
 
-type PlaylistCache = VecDeque<(String, Arc<str>)>;
+const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(2 * 3600);
+
+type PlaylistCache = VecDeque<(String, Arc<str>, Instant)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,17 +94,18 @@ pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
         return;
     }
     let mut cache = PLAYLISTS.lock();
-    if cache.iter().any(|(key, _)| key == url) {
+    cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
+    if cache.iter().any(|(key, _, _)| key == url) {
         return;
     }
-    let mut bytes = text.len() + cache.iter().map(|(_, p)| p.len()).sum::<usize>();
+    let mut bytes = text.len() + cache.iter().map(|(_, p, _)| p.len()).sum::<usize>();
     while cache.len() >= 8 || bytes > MAX_BYTES {
-        let Some((_, old)) = cache.pop_front() else {
+        let Some((_, old, _)) = cache.pop_front() else {
             break;
         };
         bytes -= old.len();
     }
-    cache.push_back((url.to_owned(), text));
+    cache.push_back((url.to_owned(), text, Instant::now()));
 }
 
 #[derive(Clone)]
@@ -613,11 +616,14 @@ fn serve_playlist(
     audio: Option<&str>,
     disk_key: Option<&DiskKey>,
 ) -> std::io::Result<()> {
-    let mut text = PLAYLISTS
-        .lock()
-        .iter()
-        .find(|(key, _)| key == url)
-        .map(|(_, text)| text.clone());
+    let mut text = {
+        let mut cache = PLAYLISTS.lock();
+        cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
+        cache
+            .iter()
+            .find(|(key, _, _)| key == url)
+            .map(|(_, text, _)| text.clone())
+    };
     if text.is_none() {
         text = take_opening(url)
             .and_then(|(body, _)| std::str::from_utf8(&body).ok().map(Arc::from));
@@ -747,22 +753,17 @@ fn serve_pass(
         },
     );
     let length = hdr("content-length");
+    let expected_len: Option<u64> = length.as_deref().and_then(|l| l.parse::<u64>().ok());
     let can_have_body = status >= 200 && status != 204 && status != 304;
     let chunked = length.is_none() && can_have_body;
     let capture_limit_ok = status == 200
         && can_have_body
         && matches!(range, None | Some((0, None)))
-        && length
-            .as_deref()
-            .and_then(|l| l.parse::<usize>().ok())
-            .is_none_or(|l| l <= SEGMENT_CACHE_MAX_ITEM);
+        && expected_len.is_none_or(|l| l <= SEGMENT_CACHE_MAX_ITEM as u64);
     let (req_start, end) = range.unwrap_or((0, None));
     let stream_base = if status == 200 { 0 } else { req_start };
     let end = end.or_else(|| {
-        length
-            .as_deref()?
-            .parse::<u64>()
-            .ok()
+        expected_len
             .filter(|l| *l > 0)
             .map(|l| stream_base + l - 1)
     });
@@ -782,48 +783,62 @@ fn serve_pass(
 
     let mut body = r.into_body().into_reader();
     let mut sent = 0u64;
-    let mut resumes = 0u32;
+    let mut consecutive_resumes = 0u32;
+    let mut total_resumes = 0u32;
     let mut buf = [0u8; 32 * 1024];
     let mut writer = std::io::BufWriter::with_capacity(buf.len() + 32, conn);
     let mut captured = capture_limit_ok.then(Vec::new);
     loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                resumes += 1;
-                if resumes > 5 {
-                    return Err(e);
+        let resume_err: Option<std::io::Error> = match body.read(&mut buf) {
+            Ok(0) => {
+                if expected_len.is_some_and(|exp| sent < exp) {
+                    Some(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "premature upstream EOF",
+                    ))
+                } else {
+                    break;
                 }
-                let Some(r) = open_pass(url, Some((stream_base + sent, end))) else {
-                    return Err(e);
-                };
-                let whole = r.status().as_u16() == 200;
-                body = r.into_body().into_reader();
-                if whole {
-                    let skip = stream_base + sent;
-                    if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
-                        return Err(e);
+            }
+            Ok(n) => {
+                consecutive_resumes = 0;
+                if chunked {
+                    write!(writer, "{n:x}\r\n")?;
+                    writer.write_all(&buf[..n])?;
+                    writer.write_all(b"\r\n")?;
+                } else {
+                    writer.write_all(&buf[..n])?;
+                }
+                writer.flush()?;
+                sent += n as u64;
+                if let Some(buf_cap) = captured.as_mut() {
+                    if buf_cap.len() + n <= SEGMENT_CACHE_MAX_ITEM {
+                        buf_cap.extend_from_slice(&buf[..n]);
+                    } else {
+                        captured = None;
                     }
                 }
                 continue;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => Some(e),
         };
-        if chunked {
-            write!(writer, "{n:x}\r\n")?;
-            writer.write_all(&buf[..n])?;
-            writer.write_all(b"\r\n")?;
-        } else {
-            writer.write_all(&buf[..n])?;
-        }
-        writer.flush()?;
-        sent += n as u64;
-        if let Some(buf_cap) = captured.as_mut() {
-            if buf_cap.len() + n <= SEGMENT_CACHE_MAX_ITEM {
-                buf_cap.extend_from_slice(&buf[..n]);
-            } else {
-                captured = None;
+        if let Some(e) = resume_err {
+            consecutive_resumes += 1;
+            total_resumes += 1;
+            if consecutive_resumes > 5 || total_resumes > 16 {
+                return Err(e);
+            }
+            let Some(r) = open_pass(url, Some((stream_base + sent, end))) else {
+                return Err(e);
+            };
+            let whole = r.status().as_u16() == 200;
+            body = r.into_body().into_reader();
+            if whole {
+                let skip = stream_base + sent;
+                if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
+                    return Err(e);
+                }
             }
         }
     }
@@ -833,6 +848,7 @@ fn serve_pass(
     writer.flush()?;
     if let Some(bytes) = captured
         && !bytes.is_empty()
+        && expected_len.is_none_or(|exp| bytes.len() as u64 == exp)
     {
         if let Some(dk) = disk_key {
             super::disk_cache::write_segment(&dk.video_id, &dk.key, &bytes);
@@ -1040,6 +1056,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut upcoming: Option<(u64, std::thread::JoinHandle<_>)> = None;
     while pos <= end {
+        let chunk_start = pos;
         let size = if first { FIRST_CHUNK } else { CHUNK };
         first = false;
         let chunk_end = pos.saturating_add(size - 1).min(end);
@@ -1101,7 +1118,9 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                 _ => return Ok(()),
             }
         }
-        if pos <= chunk_end {
+        if pos > chunk_start {
+            stalls = 0;
+        } else {
             stalls += 1;
             if stalls > 5 {
                 return Ok(());
@@ -1163,12 +1182,15 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
-        let master = PLAYLISTS
-            .lock()
-            .iter()
-            .find(|(key, _)| *key == master_url)
-            .map(|(_, t)| t.clone())
-            .or_else(|| fetch_text(&master_url));
+        let master = {
+            let mut cache = PLAYLISTS.lock();
+            cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
+            cache
+                .iter()
+                .find(|(key, _, _)| *key == master_url)
+                .map(|(_, t, _)| t.clone())
+        }
+        .or_else(|| fetch_text(&master_url));
         let Some(master) = master else {
             return;
         };
@@ -1512,5 +1534,111 @@ mod tests {
         assert!(segment_cache_get("https://example.com/b.m4s").is_none());
         assert!(segment_cache_get("https://example.com/c.m4s").is_some());
         *SEGMENT_CACHE.lock() = None;
+    }
+
+    #[test]
+    fn pass_resumes_on_premature_eof_and_caches_complete_segment() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let url = format!("http://{addr}/premature-eof-resume.m4s");
+        let p = proxy().unwrap_or_else(|| panic!("proxy"));
+        let id = register(p, &url, None, PASS, None);
+
+        let server = std::thread::spawn(move || {
+            // First request: advertise 10 bytes, close after 5 bytes.
+            let (mut c1, _) = upstream.accept().unwrap_or_else(|e| panic!("{e}"));
+            let mut req1 = String::new();
+            let mut r1 = BufReader::new(&c1);
+            while !req1.ends_with("\r\n\r\n") {
+                let _ = r1.read_line(&mut req1);
+            }
+            let _ = write!(
+                c1,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello"
+            );
+            drop(c1);
+
+            // Second request: Range bytes=5-9, send remaining 5 bytes.
+            let (mut c2, _) = upstream.accept().unwrap_or_else(|e| panic!("{e}"));
+            let mut req2 = String::new();
+            let mut r2 = BufReader::new(&c2);
+            while !req2.ends_with("\r\n\r\n") {
+                let _ = r2.read_line(&mut req2);
+            }
+            assert!(req2.to_ascii_lowercase().contains("range: bytes=5-9"));
+            let _ = write!(
+                c2,
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld"
+            );
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let _ = write!(
+            client,
+            "GET /{}/p/{id}.m4s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            p.token
+        );
+        let mut result = Vec::new();
+        let _ = client.read_to_end(&mut result);
+        let _ = server.join();
+        let body_start = result
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(0);
+        assert_eq!(&result[body_start..], b"helloworld");
+        let cached = segment_cache_get(&url);
+        assert_eq!(cached.as_ref().map(|(b, _)| b.as_ref()), Some(b"helloworld".as_slice()));
+    }
+
+    #[test]
+    fn pass_does_not_cache_truncated_segment_on_permanent_failure() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let url = format!("http://{addr}/premature-eof-fail.m4s");
+        let p = proxy().unwrap_or_else(|| panic!("proxy"));
+        let id = register(p, &url, None, PASS, None);
+
+        let server = std::thread::spawn(move || {
+            // First request: advertise 10 bytes, close after 5 bytes.
+            if let Ok((mut c1, _)) = upstream.accept() {
+                let mut req = String::new();
+                let mut r = BufReader::new(&c1);
+                while !req.ends_with("\r\n\r\n") {
+                    let _ = r.read_line(&mut req);
+                }
+                let _ = write!(
+                    c1,
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello"
+                );
+            }
+            // All 3 retry attempts in open_pass return 500.
+            for _ in 0..3 {
+                if let Ok((mut c, _)) = upstream.accept() {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(&c);
+                    while !req.ends_with("\r\n\r\n") {
+                        let _ = r.read_line(&mut req);
+                    }
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let _ = write!(
+            client,
+            "GET /{}/p/{id}.m4s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            p.token
+        );
+        let mut result = Vec::new();
+        let _ = client.read_to_end(&mut result);
+        let _ = server.join();
+        assert!(segment_cache_get(&url).is_none());
     }
 }
