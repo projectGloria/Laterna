@@ -1,0 +1,432 @@
+//! Startup configuration. The installer and the executable use the same default file.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::sync::OnceLock;
+
+use toml::{Table, Value};
+
+use crate::core::{mpv::RepeatMode, storage::Storage};
+use crate::platform::keys::KeyChord;
+
+const DEFAULT_TEXT: &str = include_str!("../Laterna.cfg");
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shortcut {
+    Paste,
+    History,
+    Search,
+    ChannelVideos,
+    YouTubeChannels,
+    PersonalHistory,
+    Accounts,
+    Options,
+    PlayPause,
+    Fullscreen,
+    PictureInPicture,
+    LeaveFullscreenOrPip,
+    Quit,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    SeekBackward,
+    SeekForward,
+    Speed(usize),
+    SubtitleLater,
+    SubtitleReset,
+    SubtitleEarlier,
+    SeekPercent(u8),
+    MenuClose,
+    MenuPrevious,
+    MenuNext,
+    MenuConfirm,
+    MenuBackspace,
+}
+
+impl Shortcut {
+    /// These actions remain available while a menu has focus when invoked with modifiers.
+    pub fn available_in_menu(self) -> bool {
+        matches!(
+            self,
+            Self::Paste
+                | Self::History
+                | Self::Search
+                | Self::ChannelVideos
+                | Self::YouTubeChannels
+                | Self::PersonalHistory
+                | Self::Accounts
+                | Self::Options
+        )
+    }
+}
+
+type Bindings = BTreeMap<KeyChord, Shortcut>;
+
+pub struct Config {
+    values: Table,
+    keys: Bindings,
+    menu_keys: Bindings,
+    pub warnings: Vec<String>,
+    pub seek_step: i32,
+    pub volume_step: f64,
+    pub subtitle_delay_step: f64,
+    pub initial_speed: f64,
+    pub initial_subtitle_delay: f64,
+    pub repeat: RepeatMode,
+    pub speeds: [f64; 3],
+}
+
+pub fn get() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    CONFIG.get_or_init(Config::load)
+}
+
+pub fn environment(name: &str) -> Option<OsString> {
+    std::env::var_os(name).or_else(|| {
+        match get().values.get("environment")?.as_table()?.get(name)? {
+            Value::String(text) => Some(text.into()),
+            Value::Boolean(value) => Some(if *value { "1" } else { "0" }.into()),
+            _ => None,
+        }
+    })
+}
+
+/// Explicit file settings take precedence for startup; unset settings retain the user's last value.
+pub fn startup_preference(storage: &Storage, key: &'static str) -> Option<String> {
+    let value = get()
+        .values
+        .get("preferences")
+        .and_then(Value::as_table)
+        .and_then(|preferences| preferences.get(key));
+    value
+        .and_then(|value| match (key, value) {
+            ("mute", Value::Boolean(value)) => Some(if *value { "yes" } else { "no" }.into()),
+            ("enable_intro" | "auto_claim_points", Value::Boolean(value)) => {
+                Some(if *value { "1" } else { "0" }.into())
+            }
+            ("volume", value) => number(value)
+                .filter(|value| (0.0..=100.0).contains(value))
+                .map(|value| value.to_string()),
+            ("buffer_forward_secs", Value::Integer(value)) if (5..=300).contains(value) => {
+                Some(value.to_string())
+            }
+            ("buffer_backward_secs", Value::Integer(value)) if (0..=300).contains(value) => {
+                Some(value.to_string())
+            }
+            ("stream_height", Value::Integer(value)) if (1..=4320).contains(value) => {
+                Some(value.to_string())
+            }
+            ("badge_style", Value::String(value))
+                if matches!(value.as_str(), "full" | "minimal") =>
+            {
+                Some(value.clone())
+            }
+            ("twitch_watch_order" | "kick_watch_order", Value::Array(items)) => {
+                let channels: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+                serde_json::to_string(&channels?).ok()
+            }
+            _ => None,
+        })
+        .or_else(|| storage.preference(key))
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|value| value as f64))
+}
+
+impl Config {
+    fn load() -> Self {
+        let mut warnings = Vec::new();
+        let values = match std::env::current_exe()
+            .and_then(|path| read_or_create(&path.with_file_name("Laterna.cfg")))
+        {
+            Ok(text) => match text.trim_start_matches('﻿').parse() {
+                Ok(table) => table,
+                Err(error) => {
+                    warnings.push(format!("Could not parse Laterna.cfg: {error}"));
+                    Table::new()
+                }
+            },
+            Err(error) => {
+                warnings.push(format!("Could not open Laterna.cfg: {error}"));
+                Table::new()
+            }
+        };
+        Self::from_values(values, warnings)
+    }
+
+    fn from_values(values: Table, mut warnings: Vec<String>) -> Self {
+        let defaults = DEFAULT_TEXT.parse::<Table>().unwrap_or_default();
+        let keys = configured_bindings(&defaults, &values, "keys", &mut warnings);
+        let menu_keys = configured_bindings(&defaults, &values, "menu_keys", &mut warnings);
+        let mut setting = |name, min, max| {
+            let default = defaults
+                .get("playback")
+                .and_then(|v| v.get(name))
+                .and_then(number)
+                .unwrap_or(min);
+            match values.get("playback").and_then(|v| v.get(name)) {
+                Some(value) => match number(value).filter(|value| (min..=max).contains(value)) {
+                    Some(value) => value,
+                    None => {
+                        warnings.push(format!("Invalid playback setting {name} in Laterna.cfg"));
+                        default
+                    }
+                },
+                None => default,
+            }
+        };
+        let seek_step = setting("seek_step_seconds", 1.0, 3600.0).round() as i32;
+        let volume_step = setting("volume_step", 0.1, 100.0);
+        let subtitle_delay_step = setting("subtitle_delay_step_seconds", 0.01, 60.0);
+        let initial_speed = setting("initial_speed", 0.25, 4.0);
+        let initial_subtitle_delay = setting("initial_subtitle_delay_seconds", -60.0, 60.0);
+        let speeds = ["speed_1", "speed_2", "speed_3"].map(|key| setting(key, 0.25, 4.0));
+        let repeat = match values.get("playback").and_then(|v| v.get("repeat")) {
+            None => RepeatMode::Off,
+            Some(value) => match value.as_str() {
+                Some("current") => RepeatMode::Current,
+                Some("playlist") => RepeatMode::Playlist,
+                Some("off") => RepeatMode::Off,
+                _ => {
+                    warnings.push("Invalid playback repeat setting in Laterna.cfg".into());
+                    RepeatMode::Off
+                }
+            },
+        };
+        Self {
+            values,
+            keys,
+            menu_keys,
+            warnings,
+            seek_step,
+            volume_step,
+            subtitle_delay_step,
+            initial_speed,
+            initial_subtitle_delay,
+            repeat,
+            speeds,
+        }
+    }
+
+    pub fn shortcut(&self, chord: KeyChord) -> Option<Shortcut> {
+        self.keys.get(&chord).copied()
+    }
+
+    pub fn menu_shortcut(&self, chord: KeyChord) -> Option<Shortcut> {
+        self.menu_keys.get(&chord).copied()
+    }
+
+    pub fn shortcut_label(&self, action: Shortcut) -> String {
+        binding_label(&self.keys, action)
+    }
+
+    pub fn menu_shortcut_label(&self, action: Shortcut) -> String {
+        binding_label(&self.menu_keys, action)
+    }
+}
+
+fn binding_label(bindings: &Bindings, action: Shortcut) -> String {
+    bindings
+        .iter()
+        .find(|(_, binding)| **binding == action)
+        .map_or_else(String::new, |(chord, _)| chord.name())
+}
+
+fn read_or_create(path: &std::path::Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut file) => {
+                    file.write_all(DEFAULT_TEXT.as_bytes())?;
+                    Ok(DEFAULT_TEXT.to_owned())
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::read_to_string(path)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
+fn configured_bindings(
+    defaults: &Table,
+    values: &Table,
+    section: &str,
+    warnings: &mut Vec<String>,
+) -> Bindings {
+    let mut merged = defaults
+        .get(section)
+        .and_then(Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(overrides) = values.get(section) {
+        if let Some(overrides) = overrides.as_table() {
+            merged.extend(overrides.clone());
+        } else {
+            warnings.push(format!("[{section}] must be a table in Laterna.cfg"));
+        }
+    }
+    match parse_bindings(&merged, section == "menu_keys") {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            warnings.push(format!("Using default [{section}] bindings: {error}"));
+            defaults
+                .get(section)
+                .and_then(Value::as_table)
+                .and_then(|table| parse_bindings(table, section == "menu_keys").ok())
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn parse_bindings(table: &Table, menu: bool) -> Result<Bindings, String> {
+    let mut bindings = BTreeMap::new();
+    for (name, value) in table {
+        let action = shortcut_action(name, menu).ok_or_else(|| format!("unknown action {name}"))?;
+        let keys = value
+            .as_str()
+            .ok_or_else(|| format!("{name} must be a string"))?;
+        for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+            let chord = KeyChord::parse(key)?;
+            if chord.is_system_reserved() || bindings.insert(chord, action).is_some() {
+                return Err(format!(
+                    "{} is reserved or assigned more than once",
+                    chord.name()
+                ));
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+fn shortcut_action(name: &str, menu: bool) -> Option<Shortcut> {
+    use Shortcut::*;
+    if menu {
+        return Some(match name {
+            "close" => MenuClose,
+            "previous" => MenuPrevious,
+            "next" => MenuNext,
+            "confirm" => MenuConfirm,
+            "backspace" => MenuBackspace,
+            _ => return None,
+        });
+    }
+    Some(match name {
+        "paste" => Paste,
+        "watch_history" => History,
+        "search" => Search,
+        "channel_videos" => ChannelVideos,
+        "youtube_channels" => YouTubeChannels,
+        "personal_history" => PersonalHistory,
+        "accounts" => Accounts,
+        "options" => Options,
+        "play_pause" => PlayPause,
+        "fullscreen" => Fullscreen,
+        "picture_in_picture" => PictureInPicture,
+        "leave_fullscreen_or_pip" => LeaveFullscreenOrPip,
+        "quit" => Quit,
+        "volume_up" => VolumeUp,
+        "volume_down" => VolumeDown,
+        "mute" => Mute,
+        "seek_backward" => SeekBackward,
+        "seek_forward" => SeekForward,
+        "speed_1" => Speed(0),
+        "speed_2" => Speed(1),
+        "speed_3" => Speed(2),
+        "subtitle_later" => SubtitleLater,
+        "subtitle_reset" => SubtitleReset,
+        "subtitle_earlier" => SubtitleEarlier,
+        name => {
+            let percent = name.strip_prefix("seek_")?.parse::<u8>().ok()?;
+            if percent > 90 || percent % 10 != 0 {
+                return None;
+            }
+            SeekPercent(percent)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(key: &str) -> KeyChord {
+        KeyChord::parse(key).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    #[test]
+    fn shipped_config_matches_default_shortcuts() {
+        let config = Config::from_values(
+            DEFAULT_TEXT.parse().unwrap_or_else(|err| panic!("{err}")),
+            Vec::new(),
+        );
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert_eq!(config.keys.len(), 45);
+        assert_eq!(
+            config.shortcut(chord("Ctrl+Y")),
+            Some(Shortcut::YouTubeChannels)
+        );
+        assert_eq!(config.shortcut(chord("Enter")), Some(Shortcut::Fullscreen));
+        assert_eq!(
+            config.menu_shortcut(chord("Enter")),
+            Some(Shortcut::MenuConfirm)
+        );
+        assert_eq!(
+            config.shortcut(chord("Num9")),
+            Some(Shortcut::SeekPercent(90))
+        );
+    }
+
+    #[test]
+    fn remaps_shortcuts_and_keeps_unset_defaults() {
+        let values = r#"
+            [keys]
+            play_pause = "K, Ctrl+Space"
+            youtube_channels = ""
+
+            [menu_keys]
+            close = "F8"
+
+            [playback]
+            volume_step = 3
+            repeat = "playlist"
+        "#
+        .parse()
+        .unwrap_or_else(|err| panic!("{err}"));
+        let config = Config::from_values(values, Vec::new());
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert_eq!(config.shortcut(chord("K")), Some(Shortcut::PlayPause));
+        assert_eq!(
+            config.shortcut(chord("Ctrl+Space")),
+            Some(Shortcut::PlayPause)
+        );
+        assert_eq!(config.shortcut(chord("Space")), None);
+        assert_eq!(config.shortcut(chord("Ctrl+Y")), None);
+        assert_eq!(config.menu_shortcut(chord("F8")), Some(Shortcut::MenuClose));
+        assert_eq!(config.shortcut(chord("Ctrl+V")), Some(Shortcut::Paste));
+        assert_eq!(config.volume_step, 3.0);
+        assert_eq!(config.repeat, RepeatMode::Playlist);
+    }
+
+    #[test]
+    fn rejects_conflicts_without_disabling_other_sections() {
+        for invalid_binding in ["Ctrl+H", "Alt+F4", "InvalidKey"] {
+            let text =
+                format!("[keys]\nplay_pause = {invalid_binding:?}\n[menu_keys]\nclose = \"F8\"");
+            let config = Config::from_values(
+                text.parse().unwrap_or_else(|err| panic!("{err}")),
+                Vec::new(),
+            );
+            assert_eq!(config.warnings.len(), 1);
+            assert_eq!(config.shortcut(chord("Space")), Some(Shortcut::PlayPause));
+            assert_eq!(config.menu_shortcut(chord("F8")), Some(Shortcut::MenuClose));
+        }
+    }
+}

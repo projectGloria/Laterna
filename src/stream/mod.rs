@@ -177,11 +177,26 @@ pub struct ChannelOwnerOutcome {
     pub avatar: Option<(u32, u32, Vec<u8>)>,
 }
 
+pub struct YouTubeChannelProfile {
+    pub id: String,
+    pub title: String,
+    pub avatar: Option<AvatarPixels>,
+}
+
+pub enum ChannelDetails {
+    Owner(ChannelOwnerOutcome),
+    YouTube {
+        reference: String,
+        result: Result<YouTubeChannelProfile, String>,
+    },
+}
+
 enum Job {
     Resolve { request: u64, url: String },
     ResolveYtDlp { request: u64, url: String },
     Prefetch { url: String },
     ChannelVideos { request: u64, channel_id: String },
+    YouTubeChannelProfile { reference: String },
     FetchChannelOwner {
         page_url: String,
         site: Site,
@@ -197,7 +212,7 @@ pub struct Resolver {
     jobs: Option<UnboundedSender<Job>>,
     inbox: Inbox<Resolved>,
     channel_inbox: Inbox<ChannelVideosOutcome>,
-    owner_inbox: Inbox<ChannelOwnerOutcome>,
+    owner_inbox: Inbox<ChannelDetails>,
     thread: Option<JoinHandle<()>>,
     next: std::cell::Cell<u64>,
     next_channel: std::cell::Cell<u64>,
@@ -301,7 +316,13 @@ impl Resolver {
         }
     }
 
-    pub fn drain_channel_owner(&self) -> Vec<ChannelOwnerOutcome> {
+    pub fn fetch_youtube_channel_profile(&self, reference: String) -> bool {
+        self.jobs.as_ref().is_some_and(|jobs| {
+            jobs.send(Job::YouTubeChannelProfile { reference }).is_ok()
+        })
+    }
+
+    pub fn drain_channel_owner(&self) -> Vec<ChannelDetails> {
         self.owner_inbox.drain()
     }
 
@@ -324,7 +345,7 @@ fn net_thread(
     jobs: UnboundedReceiver<Job>,
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
-    owner_outbox: Outbox<ChannelOwnerOutcome>,
+    owner_outbox: Outbox<ChannelDetails>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -344,7 +365,7 @@ async fn serve(
     mut jobs: UnboundedReceiver<Job>,
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
-    owner_outbox: Outbox<ChannelOwnerOutcome>,
+    owner_outbox: Outbox<ChannelDetails>,
 ) {
     let outbox = std::rc::Rc::new(outbox);
     let ch_outbox = std::rc::Rc::new(ch_outbox);
@@ -425,6 +446,16 @@ async fn serve(
                             });
                         });
                     }
+                    Job::YouTubeChannelProfile { reference } => {
+                        let owner_outbox = std::rc::Rc::clone(&owner_outbox);
+                        tokio::task::spawn_local(async move {
+                            let target = reference.clone();
+                            let result = tokio::task::spawn_blocking(move || youtube_channel_profile(&target))
+                                .await
+                                .unwrap_or_else(|err| Err(format!("channel task failed: {err}")));
+                            owner_outbox.send(ChannelDetails::YouTube { reference, result });
+                        });
+                    }
                     Job::FetchChannelOwner {
                         page_url,
                         site,
@@ -445,7 +476,7 @@ async fn serve(
                             })
                             .await;
                             if let Ok(outcome) = outcome {
-                                owner_outbox.send(outcome);
+                                owner_outbox.send(ChannelDetails::Owner(outcome));
                             }
                         });
                     }
@@ -638,6 +669,22 @@ fn extract_meta_content(tag: &str, tag_lower: &str) -> Option<String> {
     None
 }
 
+fn youtube_channel_profile(reference: &str) -> Result<YouTubeChannelProfile, String> {
+    let id = youtube::resolve_channel_id(reference)?;
+    let (title, avatar_url) = match channel_cache_get(&id) {
+        Some(page) if page.name != "Channel" && page.avatar_url.is_some() => {
+            (page.name, page.avatar_url)
+        }
+        _ => youtube::fetch_channel_profile(&id)?,
+    };
+    let avatar = channel_avatar_cache_get(&id).or_else(|| {
+        let pixels = download_and_decode_avatar(avatar_url.as_deref()?)?;
+        channel_avatar_cache_put(&id, pixels.clone());
+        Some(pixels)
+    });
+    Ok(YouTubeChannelProfile { id, title, avatar })
+}
+
 fn fetch_channel_owner_blocking(
     page_url: String,
     site: Site,
@@ -796,7 +843,7 @@ fn fetch_twitch_avatar_gql(login: &str) -> Option<String> {
 }
 
 fn force_ytdlp() -> bool {
-    std::env::var_os("LATERNA_FORCE_YTDLP").is_some_and(|v| !v.is_empty() && v != "0")
+    crate::config::environment("LATERNA_FORCE_YTDLP").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 async fn resolve(url: &str, only_ytdlp: bool) -> Result<StreamInfo, ResolveError> {
@@ -950,7 +997,7 @@ fn error_line(stderr: &str) -> String {
 
 /// `LATERNA_YTDLP`, then next to Laterna, then on PATH.
 fn find_ytdlp() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("LATERNA_YTDLP") {
+    if let Some(path) = crate::config::environment("LATERNA_YTDLP") {
         let path = PathBuf::from(path);
         if is_file(&path) {
             return Some(path);

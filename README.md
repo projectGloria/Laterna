@@ -71,6 +71,8 @@ For web stream playback, place `yt-dlp.exe` next to `laterna.exe`, on `PATH`, or
 
 Open media by passing a file path or URL on the command line, dragging and dropping a file onto the window, or pressing `Ctrl+V` to open a URL or path from the clipboard.
 
+Drop an `.srt` file onto Laterna while a video is open to load and select it as a subtitle track.
+
 | Key | Action |
 | --- | --- |
 | `Space` | Play / Pause |
@@ -79,14 +81,25 @@ Open media by passing a file path or URL on the command line, dragging and dropp
 | `Up` / `Down` | Adjust volume |
 | `M` | Toggle mute |
 | `F1` / `F2` / `F3` | Set playback speed to 1× / 1.5× / 2× |
+| `Z` / `X` / `C` | Add 0.1 s to subtitle delay, reset to zero, or subtract 0.1 s |
 | `F` | Toggle fullscreen |
 | `P` | Toggle Picture-in-Picture |
 | `Ctrl+V` | Open URL or path from clipboard |
 | `Ctrl+H` | Toggle Watch History overlay |
+| `Ctrl+Y` | Add, remove, and browse saved YouTube channels by handle or URL |
 | `Esc` | Close popups, or exit fullscreen / PiP |
 | `Q` | Quit |
 
 ## Configuration
+
+The installer places [Laterna.cfg](Laterna.cfg) next to `laterna.exe`. Laterna reads it on startup and creates a default copy if it is missing. Edit the file in a text editor and restart Laterna to apply changes.
+
+- `[preferences]` contains startup overrides for the options Laterna normally remembers. Leave an option commented out to use your saved value.
+- `[playback]` controls the initial playback settings, seek and volume increments, speed presets, and subtitle delay step.
+- `[keys]` and `[menu_keys]` list the built-in shortcuts. Use commas for alternate keys and an empty string to disable a shortcut. Invalid or duplicate shortcuts restore the defaults for that section.
+- `[environment]` configures diagnostics and custom paths. An environment variable takes precedence over the corresponding file entry.
+
+The installer replaces the packaged configuration during upgrades. Keep a copy of your edited file if you want to restore it after updating.
 
 Laterna stores its SQLite database at `%LOCALAPPDATA%\Laterna\laterna.db`, cached thumbnails at `%LOCALAPPDATA%\Laterna\thumbs\`, and user plugins at `%APPDATA%\Laterna\plugins\`.
 

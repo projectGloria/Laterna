@@ -119,6 +119,12 @@ export struct HistoryItem {
     cache-size: string,
 }
 
+export struct SavedChannelRow {
+    title: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
 // One platform row in the Accounts overlay.
 export struct AccountRow {
     platform-id: int,
@@ -170,6 +176,12 @@ component HistoryRow inherits TouchArea {
     in property <bool> selected: false;
     in property <bool> editable: true;
     in property <bool> show-personal-move: false;
+    in property <bool> history-result: false;
+    property <bool> can-save-channel: self.history-result && self.entry.site-id == 1;
+    property <bool> row-hovered: self.has-hover || save-channel-btn.has-hover
+        || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover;
+    property <bool> show-watch-time: self.history-result && self.row-hovered && self.entry.time-text != "";
+    callback save-channel();
     callback removed();
     callback edited();
     callback moved-personal();
@@ -197,13 +209,9 @@ component HistoryRow inherits TouchArea {
     mouse-cursor: pointer;
 
     Rectangle {
-        background: root.selected ? #232733
-            : (root.has-hover || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover) ? #1b1e26
-            : #12141a;
+        background: root.selected ? #232733 : root.row-hovered ? #1b1e26 : #12141a;
         border-width: 1px;
-        border-color: root.selected ? #ffffff48
-            : (root.has-hover || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover) ? #ffffff26
-            : #ffffff0e;
+        border-color: root.selected ? #ffffff48 : root.row-hovered ? #ffffff26 : #ffffff0e;
         clip: true;
 
         // Left brand accent stripe
@@ -274,14 +282,21 @@ component HistoryRow inherits TouchArea {
             }
         }
 
-        property <length> right-reserve: (root.editable
-            ? (root.show-personal-move ? (root.has-cache-btn ? 228px : 202px) : (root.has-cache-btn ? 202px : 176px))
-            : 122px) * root.ui-scale;
+        property <length> action-width: (root.editable
+            ? 32px + 26px * (1 + (root.show-personal-move ? 1 : 0) + (root.has-cache-btn ? 1 : 0))
+            : 6px) * root.ui-scale;
+        property <length> right-reserve: root.history-result
+            ? action-width + (root.can-save-channel ? 26px * root.ui-scale : 0px) + 12px * root.ui-scale
+            : 122px * root.ui-scale;
+        property <length> content-right: self.width - right-reserve;
+        property <length> time-gap: 12px * root.ui-scale;
+        property <length> text-limit: content-right - (root.show-watch-time ? watch-time.preferred-width + 2 * time-gap : 0px);
+        property <length> text-end: card-title.x + min(card-title.width, max(card-title.preferred-width, card-metadata.preferred-width));
 
-        Text {
+        card-title := Text {
             x: 134px * root.ui-scale;
             y: 15px * root.ui-scale;
-            width: max(parent.width - self.x - right-reserve, 0px);
+            width: max(text-limit - self.x, 0px);
             text: root.entry.title;
             overflow: elide;
             color: #ffffff;
@@ -289,10 +304,10 @@ component HistoryRow inherits TouchArea {
         }
 
         // Inline site icon before source & channel metadata
-        HorizontalLayout {
+        card-metadata := HorizontalLayout {
             x: 134px * root.ui-scale;
             y: 41px * root.ui-scale;
-            width: max(parent.width - self.x - right-reserve, 0px);
+            width: max(text-limit - self.x, 0px);
             height: 18px * root.ui-scale;
             spacing: 5px * root.ui-scale;
             alignment: start;
@@ -339,7 +354,7 @@ component HistoryRow inherits TouchArea {
         }
 
         Text {
-            visible: root.entry.time-text != "";
+            visible: !root.history-result && root.entry.time-text != "";
             x: parent.width - right-reserve + 4px * root.ui-scale;
             y: 0;
             width: 104px * root.ui-scale;
@@ -351,8 +366,49 @@ component HistoryRow inherits TouchArea {
             font-size: max(11px * root.ui-scale, 9.5px);
         }
 
+        watch-time := Text {
+            visible: root.show-watch-time;
+            x: (min(text-end, text-limit) + content-right - self.width) / 2;
+            y: 0;
+            width: self.preferred-width;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            text: root.entry.time-text;
+            color: #ffffffd0;
+            font-size: max(11px * root.ui-scale, 9.5px);
+        }
+
+        save-channel-btn := TouchArea {
+            visible: root.can-save-channel && root.row-hovered;
+            x: parent.width - action-width - 26px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Add to channels";
+            clicked => { root.save-channel(); }
+
+            Rectangle {
+                background: save-channel-btn.has-hover ? #ffffff20 : transparent;
+                border-radius: 3px;
+            }
+
+            Path {
+                width: 13px * root.ui-scale;
+                height: 13px * root.ui-scale;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                fill: transparent;
+                stroke: save-channel-btn.has-hover ? #ffffff : #ffffff88;
+                stroke-width: 1.4px;
+                commands: "M 1.5 4 H 8 M 1.5 8 H 7 M 1.5 12 H 8 M 11.5 6 V 12 M 8.5 9 H 14.5";
+            }
+        }
+
         clear-cache-btn := TouchArea {
-            visible: root.has-cache-btn;
+            visible: root.has-cache-btn && root.row-hovered;
             x: parent.width - (root.show-personal-move ? 110px : 84px) * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -381,7 +437,7 @@ component HistoryRow inherits TouchArea {
         }
 
         move-btn := TouchArea {
-            visible: root.editable && root.show-personal-move;
+            visible: root.editable && root.show-personal-move && root.row-hovered;
             x: parent.width - 84px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -410,7 +466,7 @@ component HistoryRow inherits TouchArea {
         }
 
         edit-btn := TouchArea {
-            visible: root.editable;
+            visible: root.editable && root.row-hovered;
             x: parent.width - 58px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -439,7 +495,7 @@ component HistoryRow inherits TouchArea {
         }
 
         remove-btn := TouchArea {
-            visible: root.editable;
+            visible: root.editable && root.row-hovered;
             x: parent.width - 32px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -561,6 +617,14 @@ export component OverlayWindow inherits Window {
     in property <bool> fullscreen;
     in property <bool> pip;
     in property <bool> window-maximized;
+    in property <string> history-shortcut;
+    in property <string> personal-history-shortcut;
+    in property <string> search-shortcut;
+    in property <string> channel-videos-shortcut;
+    in property <string> youtube-channels-shortcut;
+    in property <string> accounts-shortcut;
+    in property <string> options-shortcut;
+    in property <string> password-shortcut-hint;
     // "Resumed at …", shown for a while after a file picks up where it was left.
     in property <bool> resumed-visible;
     in property <string> resumed-text;
@@ -593,12 +657,21 @@ export component OverlayWindow inherits Window {
     in-out property <length> search-scroll-y: 0px;
     // YouTube channel latest videos (Ctrl+G) overlay.
     in-out property <bool> channel-open;
+    in property <bool> channel-from-saved;
     in property <string> channel-name;
     in property <bool> channel-loading;
     in property <string> channel-error;
     in property <[HistoryItem]> channel-items;
     in property <int> channel-selected: 0;
     in-out property <length> channel-scroll-y: 0px;
+    in-out property <bool> saved-channels-open;
+    in property <[SavedChannelRow]> saved-channels;
+    in property <string> saved-channel-input;
+    in property <string> saved-channel-error;
+    in property <int> saved-channel-selected;
+    in-out property <length> saved-channels-scroll-y;
+    out property <length> saved-channel-row-height: 42px;
+    out property <length> saved-channel-viewport-height: saved-channel-list.height;
     // Personal history password modal (Ctrl+N).
     in-out property <bool> password-open;
     in property <string> password-title;
@@ -712,6 +785,10 @@ export component OverlayWindow inherits Window {
     callback channel-picked(index: int);
     callback channel-hovered(index: int);
     callback channel-closed();
+    callback saved-channel-add();
+    callback saved-channel-pick(index: int);
+    callback saved-channel-remove(index: int);
+    callback save-video-channel(index: int, from-search: bool);
     callback password-closed();
     callback edit-pick-thumb();
     callback edit-reset-thumb();
@@ -781,8 +858,8 @@ export component OverlayWindow inherits Window {
             height: (top.has-owner ? 92px : 60px) * root.ui-scale;
             background: root.intro-mode ? transparent
                 : @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
-            // Only close in picture-in-picture, and none in fullscreen.
-            property <length> buttons-width: root.fullscreen ? 0px : root.pip ? 46px : 138px;
+            // Picture-in-picture only shows the close button.
+            property <length> buttons-width: root.pip ? 46px : 138px;
             property <length> row-h: max(44px * root.ui-scale, 32px);
             property <length> icon-sz: 22px * root.ui-scale;
             property <length> pad-x: 16px * root.ui-scale;
@@ -882,7 +959,7 @@ export component OverlayWindow inherits Window {
             }
 
             minimize := CaptionButton {
-                visible: !root.fullscreen && !root.pip;
+                visible: !root.pip;
                 x: parent.width - 138px;
                 y: 0;
                 glyph: "M 0 5.5 H 10";
@@ -892,19 +969,22 @@ export component OverlayWindow inherits Window {
             }
 
             maximize := CaptionButton {
-                visible: !root.fullscreen && !root.pip;
+                visible: !root.pip;
                 x: parent.width - 92px;
                 y: 0;
-                glyph: root.window-maximized
+                glyph: root.window-maximized || root.fullscreen
                     ? "M 0.5 2.5 H 7.5 V 9.5 H 0.5 Z M 2.5 2.5 V 0.5 H 9.5 V 7.5 H 7.5"
                     : "M 0.5 0.5 H 9.5 V 9.5 H 0.5 Z";
                 clicked => {
-                    root.toggle-maximize();
+                    if (root.fullscreen) {
+                        root.toggle-fullscreen();
+                    } else {
+                        root.toggle-maximize();
+                    }
                 }
             }
 
             close := CaptionButton {
-                visible: !root.fullscreen;
                 x: parent.width - 46px;
                 y: 0;
                 glyph: "M 0 0 L 10 10 M 10 0 L 0 10";
@@ -1124,28 +1204,6 @@ export component OverlayWindow inherits Window {
                 color: #ffffff;
                 font-size: max(42px * center-indicator.s, 12px);
                 font-weight: 800;
-            }
-        }
-
-        // Above the HUD's top bar, and like the video, it lets clicks through.
-        Rectangle {
-            visible: root.toast-visible;
-            x: (parent.width - self.width) / 2;
-            y: 56px;
-            width: min(toast-label.preferred-width + 32px, parent.width - 24px);
-            height: 32px;
-            border-radius: 16px;
-            background: #000000c0;
-
-            toast-label := Text {
-                x: 16px;
-                width: parent.width - 32px;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-                text: root.toast-text;
-                overflow: elide;
-                color: white;
-                font-size: 13px;
             }
         }
 
@@ -1591,33 +1649,37 @@ export component OverlayWindow inherits Window {
                     }
 
                     Path {
-                        width: 16px * bar.s;
-                        height: 16px * bar.s;
-                        viewbox-width: 16;
-                        viewbox-height: 16;
+                        width: 20px * bar.s;
+                        height: 20px * bar.s;
+                        viewbox-width: 20;
+                        viewbox-height: 20;
                         fill: transparent;
                         stroke: root.repeat-mode > 0 ? #ffffff
                             : repeat-button.has-hover ? #ffffffd0 : #ffffff70;
                         stroke-width: 1.5px;
-                        commands: "M 3 5 H 12.5 L 10.5 3 M 13 11 H 3.5 L 5.5 13 M 3 5 V 8 M 13 11 V 8";
+                        commands: "M 14 1.5 L 17 4.5 L 14 7.5 M 17 4.5 H 6.5 Q 3 4.5 3 8 V 10 M 6 12.5 L 3 15.5 L 6 18.5 M 3 15.5 H 13.5 Q 17 15.5 17 12 V 10";
                     }
 
                     Text {
                         visible: root.repeat-mode == 1;
                         text: "1";
                         color: #ffffff;
-                        font-size: max(8px * bar.s, 7px);
+                        font-size: max(10px * bar.s, 8px);
+                        font-weight: 700;
                         vertical-alignment: center;
                         horizontal-alignment: center;
                     }
 
-                    Text {
+                    Path {
                         visible: root.repeat-mode == 2;
-                        text: "∞";
-                        color: #ffffff;
-                        font-size: max(9px * bar.s, 7.5px);
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
+                        width: 20px * bar.s;
+                        height: 20px * bar.s;
+                        viewbox-width: 20;
+                        viewbox-height: 20;
+                        fill: transparent;
+                        stroke: #ffffff;
+                        stroke-width: 1.25px;
+                        commands: "M 7 7.5 H 13 M 7 10 H 13 M 7 12.5 H 13";
                     }
                 }
 
@@ -2079,7 +2141,7 @@ export component OverlayWindow inherits Window {
                     background: #ffffff0c;
 
                     Text {
-                        text: root.history-is-personal ? "Ctrl+N" : "Ctrl+H";
+                        text: root.history-is-personal ? root.personal-history-shortcut : root.history-shortcut;
                         color: #ffffff80;
                         font-size: max(9.5px * history-card.s, 8.5px);
                         vertical-alignment: center;
@@ -2157,6 +2219,8 @@ export component OverlayWindow inherits Window {
                             selected: index == root.history-selected;
                             editable: true;
                             show-personal-move: !root.history-is-personal;
+                            history-result: true;
+                            save-channel => { root.save-video-channel(index, false); }
                             clicked => {
                                 root.history-picked(index);
                             }
@@ -2265,7 +2329,7 @@ export component OverlayWindow inherits Window {
                         background: #ffffff0c;
 
                         Text {
-                            text: "Ctrl+F";
+                            text: root.search-shortcut;
                             color: #ffffff80;
                             font-size: max(9.5px * search-card.s, 8.5px);
                             vertical-alignment: center;
@@ -2305,6 +2369,8 @@ export component OverlayWindow inherits Window {
                             ui-scale: search-card.s;
                             selected: index == root.search-selected;
                             editable: false;
+                            history-result: true;
+                            save-channel => { root.save-video-channel(index, true); }
                             clicked => {
                                 root.search-picked(index);
                             }
@@ -2374,7 +2440,7 @@ export component OverlayWindow inherits Window {
                     background: #ffffff0c;
 
                     Text {
-                        text: "Ctrl+G";
+                        text: root.channel-from-saved ? root.youtube-channels-shortcut : root.channel-videos-shortcut;
                         color: #ffffff80;
                         font-size: max(9.5px * channel-card.s, 8.5px);
                         vertical-alignment: center;
@@ -2462,6 +2528,178 @@ export component OverlayWindow inherits Window {
             }
         }
 
+        // YouTube Channels (Ctrl+Y).
+        saved-channel-backdrop := TouchArea {
+            visible: root.saved-channels-open;
+            width: 100%;
+            height: 100%;
+            mouse-cursor: default;
+            clicked => { root.channel-closed(); }
+
+            Rectangle { background: #00000088; }
+
+            Rectangle {
+                width: min(620px, parent.width - 24px);
+                height: min(520px, parent.height - 24px);
+                background: #0d0e11f5;
+                border-color: #ffffff24;
+                border-width: 1px;
+                border-radius: 8px;
+                clip: true;
+
+                TouchArea { }
+
+                SiteIcon {
+                    x: 16px;
+                    y: 15px;
+                    width: 20px;
+                    height: 20px;
+                    site-id: 1;
+                }
+
+                Text {
+                    x: 46px;
+                    y: 0;
+                    width: parent.width - 92px;
+                    height: 50px;
+                    text: "YouTube Channels";
+                    color: white;
+                    font-size: 16px;
+                    font-weight: 650;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                CaptionButton {
+                    x: parent.width - self.width;
+                    y: 0;
+                    glyph: "M 0 0 L 10 10 M 10 0 L 0 10";
+                    clicked => { root.channel-closed(); }
+                }
+
+                Rectangle {
+                    x: 16px;
+                    y: 52px;
+                    width: parent.width - 100px;
+                    height: 34px;
+                    background: #ffffff0d;
+                    border-color: root.saved-channel-error == "" ? #ffffff24 : #e06c6c;
+                    border-width: 1px;
+                    border-radius: 4px;
+                    clip: true;
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text: root.saved-channel-input == "" ? "Channel URL or handle" : root.saved-channel-input + "│";
+                        color: root.saved-channel-input == "" ? #ffffff80 : white;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                PluginButton {
+                    x: parent.width - 76px;
+                    y: 52px;
+                    width: 60px;
+                    height: 34px;
+                    label: "Add";
+                    clicked => { root.saved-channel-add(); }
+                }
+
+                Text {
+                    visible: root.saved-channel-error != "";
+                    x: 16px;
+                    y: 90px;
+                    width: parent.width - 32px;
+                    height: 22px;
+                    text: root.saved-channel-error;
+                    color: #f08e8e;
+                    overflow: elide;
+                }
+
+                Text {
+                    visible: root.saved-channels.length == 0;
+                    y: 118px;
+                    width: parent.width;
+                    height: max(0px, parent.height - self.y);
+                    text: "No saved channels";
+                    color: #ffffff80;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                saved-channel-list := Flickable {
+                    x: 16px;
+                    y: root.saved-channel-error == "" ? 98px : 118px;
+                    width: parent.width - 32px;
+                    height: max(0px, parent.height - self.y - 12px);
+                    content-width: self.width;
+                    content-height: root.saved-channels.length * root.saved-channel-row-height;
+                    content-y <=> root.saved-channels-scroll-y;
+
+                    for channel[index] in root.saved-channels: TouchArea {
+                        mouse-cursor: pointer;
+                        y: index * root.saved-channel-row-height;
+                        width: parent.width;
+                        height: root.saved-channel-row-height;
+                        clicked => { root.saved-channel-pick(index); }
+
+                        Rectangle {
+                            y: 0;
+                            height: parent.height - 4px;
+                            background: parent.has-hover || index == root.saved-channel-selected ? #ffffff18 : #ffffff08;
+                            border-radius: 4px;
+                        }
+
+                        Rectangle {
+                            x: 8px;
+                            y: 5px;
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            clip: true;
+                            background: #ffffff14;
+
+                            Image {
+                                visible: channel.has-avatar;
+                                width: 100%;
+                                height: 100%;
+                                source: channel.avatar;
+                                image-fit: cover;
+                            }
+
+                            SiteIcon {
+                                visible: !channel.has-avatar;
+                                width: 16px;
+                                height: 16px;
+                                site-id: 1;
+                            }
+                        }
+
+                        Text {
+                            x: 46px;
+                            y: 0;
+                            width: parent.width - 138px;
+                            height: parent.height - 4px;
+                            text: channel.title;
+                            color: white;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        PluginButton {
+                            x: parent.width - 82px;
+                            y: 5px;
+                            width: 74px;
+                            label: "Remove";
+                            clicked => { root.saved-channel-remove(index); }
+                        }
+                    }
+                }
+            }
+        }
+
         // Password Prompt modal (Ctrl+N)
         password-backdrop := TouchArea {
             visible: root.password-open;
@@ -2539,7 +2777,7 @@ export component OverlayWindow inherits Window {
                 Text {
                     x: 18px * pw-card.s;
                     y: parent.height - 34px * pw-card.s;
-                    text: "Enter to confirm · Esc to cancel";
+                    text: root.password-shortcut-hint;
                     color: #ffffff60;
                     font-size: max(10.5px * pw-card.s, 9.5px);
                 }
@@ -2812,7 +3050,7 @@ export component OverlayWindow inherits Window {
                     background: #ffffff0c;
 
                     Text {
-                        text: "Ctrl+U";
+                        text: root.accounts-shortcut;
                         color: #ffffff80;
                         font-size: max(9.5px * accounts-card.s, 8.5px);
                         vertical-alignment: center;
@@ -3191,7 +3429,7 @@ export component OverlayWindow inherits Window {
                     background: #ffffff0c;
 
                     Text {
-                        text: "Ctrl+O";
+                        text: root.options-shortcut;
                         color: #ffffff80;
                         font-size: max(9.5px * options-card.s, 8.5px);
                         vertical-alignment: center;
@@ -4034,5 +4272,28 @@ export component OverlayWindow inherits Window {
                 }
             }
         }
+
+        // Keep feedback visible above the HUD and modal panels without intercepting clicks.
+        Rectangle {
+            visible: root.toast-visible;
+            x: (parent.width - self.width) / 2;
+            y: 56px;
+            width: min(toast-label.preferred-width + 32px, parent.width - 24px);
+            height: 32px;
+            border-radius: 16px;
+            background: #000000c0;
+
+            toast-label := Text {
+                x: 16px;
+                width: parent.width - 32px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                text: root.toast-text;
+                overflow: elide;
+                color: white;
+                font-size: 13px;
+            }
+        }
+
     }
 }

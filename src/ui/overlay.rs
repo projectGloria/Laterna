@@ -62,6 +62,10 @@ pub struct Callbacks {
     pub channel_hover: Box<dyn Fn(usize)>,
     /// Closes Channel Videos.
     pub channel_close: Box<dyn Fn()>,
+    pub saved_channel_add: Box<dyn Fn()>,
+    pub saved_channel_remove: Box<dyn Fn(usize)>,
+    pub saved_channel_pick: Box<dyn Fn(usize)>,
+    pub save_video_channel: Box<dyn Fn(usize, bool)>,
     /// Closes the Password prompt.
     pub password_close: Box<dyn Fn()>,
     /// Picks a custom thumbnail image for the item being edited.
@@ -135,6 +139,10 @@ impl Overlay {
             channel_pick,
             channel_hover,
             channel_close,
+            saved_channel_add,
+            saved_channel_remove,
+            saved_channel_pick,
+            save_video_channel,
             password_close,
             edit_pick_thumb,
             edit_reset_thumb,
@@ -179,6 +187,24 @@ impl Overlay {
             .select()?;
 
         let component = OverlayWindow::new()?;
+        use crate::config::{self, Shortcut};
+        let shortcut = |action| config::get().shortcut_label(action).into();
+        component.set_history_shortcut(shortcut(Shortcut::History));
+        component.set_personal_history_shortcut(shortcut(Shortcut::PersonalHistory));
+        component.set_search_shortcut(shortcut(Shortcut::Search));
+        component.set_channel_videos_shortcut(shortcut(Shortcut::ChannelVideos));
+        component.set_youtube_channels_shortcut(shortcut(Shortcut::YouTubeChannels));
+        component.set_accounts_shortcut(shortcut(Shortcut::Accounts));
+        component.set_options_shortcut(shortcut(Shortcut::Options));
+        let confirm = config::get().menu_shortcut_label(Shortcut::MenuConfirm);
+        let close = config::get().menu_shortcut_label(Shortcut::MenuClose);
+        let hint = match (confirm.is_empty(), close.is_empty()) {
+            (false, false) => format!("{confirm} to confirm · {close} to cancel"),
+            (false, true) => format!("{confirm} to confirm"),
+            (true, false) => format!("{close} to cancel"),
+            (true, true) => String::new(),
+        };
+        component.set_password_shortcut_hint(hint.into());
         if let Some(rect) = bounds {
             // Without a size of its own, the window would first appear at its preferred size.
             component.window().set_size(PhysicalSize::new(
@@ -261,7 +287,23 @@ impl Overlay {
                 channel_hover(index);
             }
         });
-        component.on_channel_closed(move || channel_close());
+        component.on_channel_closed(channel_close);
+        component.on_saved_channel_add(saved_channel_add);
+        component.on_saved_channel_remove(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                saved_channel_remove(index);
+            }
+        });
+        component.on_saved_channel_pick(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                saved_channel_pick(index);
+            }
+        });
+        component.on_save_video_channel(move |index, from_search| {
+            if let Ok(index) = usize::try_from(index) {
+                save_video_channel(index, from_search);
+            }
+        });
         component.on_password_closed(move || password_close());
         component.on_edit_pick_thumb(move || edit_pick_thumb());
         component.on_edit_reset_thumb(move || edit_reset_thumb());

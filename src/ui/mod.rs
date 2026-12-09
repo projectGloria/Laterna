@@ -7,4 +7,4 @@ mod generated {
     slint::include_modules!();
 }
 
-pub use generated::{AccountRow, HistoryItem, MenuRow, SessionPointsItem, UserBadgeItem, WatchChannelRow};
+pub use generated::{AccountRow, HistoryItem, MenuRow, SavedChannelRow, SessionPointsItem, UserBadgeItem, WatchChannelRow};

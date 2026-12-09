@@ -14,7 +14,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 fn ipv4_only() -> bool {
-    std::env::var_os("LATERNA_IPV4_ONLY").is_some_and(|v| !v.is_empty() && v != "0")
+    crate::config::environment("LATERNA_IPV4_ONLY").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn ip_family() -> IpFamily {

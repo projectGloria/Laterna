@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod config;
 mod core;
 mod platform;
 mod plugins;
@@ -37,14 +38,18 @@ use crate::ui::{AccountRow, HistoryItem, MenuRow, SessionPointsItem, UserBadgeIt
 use crate::ui::overlay::{Callbacks, Overlay};
 
 fn main() -> ExitCode {
-    let level = std::env::var("LATERNA_LOG")
-        .ok()
+    let settings = config::get();
+    let level = config::environment("LATERNA_LOG")
+        .and_then(|level| level.into_string().ok())
         .and_then(|level| level.parse().ok())
         .unwrap_or(LevelFilter::INFO);
     tracing_subscriber::fmt()
         .with_max_level(level)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
+    for warning in &settings.warnings {
+        warn!("{warning}");
+    }
 
     // Declared before everything that uses its function pointers, so it is unloaded last. `run`
     // joins the mpv thread before it returns.
@@ -156,44 +161,45 @@ fn run(api: MpvApi) -> ExitCode {
     let layout = load_layout(&storage);
     let app = Rc::new(App::default());
     app.storage.get_or_init(|| storage.clone());
+    if let Some(json) = storage.preference(YOUTUBE_CHANNELS_KEY) {
+        *app.saved_channels.borrow_mut() = serde_json::from_str(&json).unwrap_or_else(|_| {
+            serde_json::from_str::<Vec<String>>(&json)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|reference| SavedChannel { reference, id: None, title: None })
+                .collect()
+        });
+    }
     app.stream_height.set(
-        storage
-            .preference(STREAM_HEIGHT_KEY)
+        config::startup_preference(&storage, STREAM_HEIGHT_KEY)
             .and_then(|text| text.parse().ok()),
     );
-    let auto_claim = storage
-        .preference(AUTO_CLAIM_POINTS_KEY)
+    let auto_claim = config::startup_preference(&storage, AUTO_CLAIM_POINTS_KEY)
         .is_none_or(|val| val != "0");
     app.auto_claim_points.set(auto_claim);
-    let buffer_fwd = storage
-        .preference(core::mpv::BUFFER_FORWARD_KEY)
+    let buffer_fwd = config::startup_preference(&storage, core::mpv::BUFFER_FORWARD_KEY)
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(core::mpv::DEFAULT_BUFFER_FORWARD_SECS)
         .clamp(5, 300);
-    let buffer_bwd = storage
-        .preference(core::mpv::BUFFER_BACKWARD_KEY)
+    let buffer_bwd = config::startup_preference(&storage, core::mpv::BUFFER_BACKWARD_KEY)
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(core::mpv::DEFAULT_BUFFER_BACKWARD_SECS)
         .clamp(0, 300);
     app.buffer_forward_secs.set(buffer_fwd);
     app.buffer_backward_secs.set(buffer_bwd);
     app.badges_minimal.set(
-        storage
-            .preference(BADGE_STYLE_KEY)
+        config::startup_preference(&storage, BADGE_STYLE_KEY)
             .as_deref()
             == Some("minimal"),
     );
     app.intro_enabled.set(
-        storage
-            .preference(ENABLE_INTRO_KEY)
+        config::startup_preference(&storage, ENABLE_INTRO_KEY)
             .is_none_or(|val| val != "0"),
     );
-    *app.twitch_watch_order.borrow_mut() = storage
-        .preference(TWITCH_WATCH_ORDER_KEY)
+    *app.twitch_watch_order.borrow_mut() = config::startup_preference(&storage, TWITCH_WATCH_ORDER_KEY)
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default();
-    *app.kick_watch_order.borrow_mut() = storage
-        .preference(KICK_WATCH_ORDER_KEY)
+    *app.kick_watch_order.borrow_mut() = config::startup_preference(&storage, KICK_WATCH_ORDER_KEY)
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default();
     let handler = {
@@ -361,6 +367,38 @@ fn run(api: MpvApi) -> ExitCode {
             Box::new(move || {
                 if let Some(app) = app.upgrade() {
                     app.close_modals();
+                }
+            })
+        },
+        saved_channel_add: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.add_saved_channel();
+                }
+            })
+        },
+        saved_channel_remove: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.remove_saved_channel(index);
+                }
+            })
+        },
+        saved_channel_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_saved_channel(index);
+                }
+            })
+        },
+        save_video_channel: {
+            let app = weak.clone();
+            Box::new(move |index, from_search| {
+                if let Some(app) = app.upgrade() {
+                    app.save_video_channel(index, from_search);
                 }
             })
         },
@@ -706,6 +744,7 @@ const TWITCH_WATCH_ORDER_KEY: &str = "twitch_watch_order";
 const KICK_WATCH_ORDER_KEY: &str = "kick_watch_order";
 const BADGE_STYLE_KEY: &str = "badge_style";
 const ENABLE_INTRO_KEY: &str = "enable_intro";
+const YOUTUBE_CHANNELS_KEY: &str = "youtube_channels";
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 fn load_layout(storage: &Storage) -> Layout {
@@ -826,12 +865,24 @@ struct App {
     channel_thumb_timer: slint::Timer,
     channel_selected: Cell<usize>,
     channel_request: Cell<u64>,
+    saved_channels: RefCell<Vec<SavedChannel>>,
+    /// True for lookups refreshing an existing entry, false for new additions.
+    saved_channel_lookups: RefCell<HashMap<String, bool>>,
+    saved_channel_input: RefCell<String>,
+    saved_channel_selected: Cell<usize>,
     /// When the current link started opening, for `LATERNA_PERF` timing.
     open_started: Cell<Option<Instant>>,
     position: Cell<Option<f64>>,
     duration: Cell<Option<f64>>,
     speed: Cell<Option<f64>>,
     preview: RefCell<Preview>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedChannel {
+    reference: String,
+    id: Option<String>,
+    title: Option<String>,
 }
 
 struct WatchTrackState {
@@ -855,6 +906,7 @@ enum ActiveModal {
     },
     Search,
     ChannelVideos,
+    SavedChannels,
     Password(PasswordState),
     EditItem(EditState),
     Accounts,
@@ -994,6 +1046,7 @@ impl App {
             HostEvent::ToggleHistory => self.toggle_history(false),
             HostEvent::ToggleSearch => self.toggle_search(),
             HostEvent::ToggleChannelVideos => self.toggle_channel_videos(),
+            HostEvent::ToggleYouTubeChannels => self.toggle_saved_channels(),
             HostEvent::TogglePersonalHistory => self.toggle_personal_history(),
             HostEvent::ToggleAccounts => self.toggle_accounts(),
             HostEvent::ToggleOptions => self.toggle_options(),
@@ -1022,6 +1075,11 @@ impl App {
                 if !self.intro_active.get() {
                     self.send(PlayerCommand::SetSpeed(speed));
                     self.wake_hud();
+                }
+            }
+            HostEvent::AdjustSubtitleDelay(change) => {
+                if self.playback.get().loaded && !self.intro_active.get() {
+                    self.send(PlayerCommand::AdjustSubtitleDelay(change));
                 }
             }
             HostEvent::WindowMode(mode) => {
@@ -1307,6 +1365,14 @@ impl App {
                         overlay.hud().show_resumed(position);
                     }
                 }
+                PlayerEvent::SubtitleDelay(delay) => {
+                    // Normalize floating-point residue when opposite adjustments cancel out.
+                    let delay = if delay.abs() < 0.05 { 0.0 } else { delay };
+                    self.toast(
+                        &format!("Subtitle delay {delay:+.1}s"),
+                        Duration::from_secs(2),
+                    );
+                }
                 PlayerEvent::Speed(speed) => {
                     debug!(?speed);
                     let prev_speed = self.speed.get();
@@ -1417,6 +1483,25 @@ impl App {
     }
 
     fn open_file(&self, path: String) {
+        let subtitle = Path::new(&path);
+        if subtitle
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("srt"))
+        {
+            if self.playback.get().loaded && !self.intro_active.get() {
+                let title = subtitle
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                self.send(PlayerCommand::AddSubtitle {
+                    url: path,
+                    title,
+                    language: String::new(),
+                });
+            } else {
+                self.toast("Open a video before adding subtitles", ERROR_TOAST);
+            }
+            return;
+        }
         if let Some(resolver) = self.resolver.borrow().as_ref() {
             resolver.cancel();
         }
@@ -1942,7 +2027,7 @@ impl App {
         self.history_thumb_timer.stop();
         self.history_hover_timer.stop();
         self.channel_thumb_timer.stop();
-        self.channel_request.set(self.channel_request.get().wrapping_add(1));
+        self.channel_request.set(0);
         *self.modal.borrow_mut() = ActiveModal::None;
         self.options_input_target.set(0);
         self.set_input_mode(win32::InputMode::Normal);
@@ -2102,7 +2187,229 @@ impl App {
             .as_ref()
             .and_then(|s| s.info.channel.clone())
             .unwrap_or_default();
+        self.open_channel_videos(channel_id, channel_name);
+    }
+
+    fn toggle_saved_channels(&self) {
+        let was_open = matches!(*self.modal.borrow(), ActiveModal::SavedChannels);
         self.close_modals();
+        if was_open {
+            return;
+        }
+        self.edit_saved_channel_input(String::clear);
+        self.saved_channel_selected.set(0);
+        *self.modal.borrow_mut() = ActiveModal::SavedChannels;
+        self.set_input_mode(win32::InputMode::TextInput);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().open_saved_channels();
+        }
+        self.refresh_saved_channels();
+        for channel in self.saved_channels.borrow().iter() {
+            if channel.title.is_none()
+                || self.saved_channel_avatar(channel.id.as_deref()).is_none()
+            {
+                self.request_saved_channel(channel.reference.clone(), true);
+            }
+        }
+    }
+
+    fn refresh_saved_channels(&self) {
+        if let Some(overlay) = self.overlay.get() {
+            let rows = self.saved_channels.borrow().iter().map(|channel| {
+                let avatar = self.saved_channel_avatar(channel.id.as_deref());
+                ui::SavedChannelRow {
+                    title: channel.title.as_deref().unwrap_or(&channel.reference).into(),
+                    has_avatar: avatar.is_some(),
+                    avatar: avatar.unwrap_or_default(),
+                }
+            }).collect();
+            overlay.hud().set_saved_channels(rows, self.saved_channel_selected.get());
+        }
+    }
+
+    fn saved_channel_avatar(&self, id: Option<&str>) -> Option<slint::Image> {
+        let key = format!("channel:youtube:{}", id?);
+        if let Some(image) = self.channel_avatars.borrow().get(&key) {
+            return Some(image.clone());
+        }
+        let cached = self.storage.get()?.cached_image(&key)?;
+        let image = rgba_to_slint_image(cached.width, cached.height, &cached.rgba);
+        self.channel_avatars.borrow_mut().insert(key, image.clone());
+        Some(image)
+    }
+
+    fn edit_saved_channel_input(&self, edit: impl FnOnce(&mut String)) {
+        let mut input = self.saved_channel_input.borrow_mut();
+        edit(&mut input);
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_saved_channel_input(&input, "");
+        }
+    }
+
+    fn save_channels(&self) {
+        if let Some(storage) = self.storage.get()
+            && let Ok(json) = serde_json::to_string(&*self.saved_channels.borrow())
+        {
+            storage.set_preference(YOUTUBE_CHANNELS_KEY, json);
+        }
+        self.refresh_saved_channels();
+    }
+
+    fn add_saved_channel(&self) {
+        let reference = stream::youtube::channel_reference(&self.saved_channel_input.borrow());
+        if let Some(reference) = reference {
+            if self.queue_saved_channel(reference) {
+                self.edit_saved_channel_input(String::clear);
+            }
+        } else if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_saved_channel_input(
+                &self.saved_channel_input.borrow(),
+                "Enter a YouTube channel URL, handle, or channel ID",
+            );
+        }
+    }
+
+    fn queue_saved_channel(&self, reference: String) -> bool {
+        if self.saved_channels.borrow().iter().any(|channel| {
+            channel.reference == reference || channel.id.as_deref() == Some(&reference)
+        }) {
+            self.toast("This YouTube channel is already saved", Duration::from_secs(3));
+            return false;
+        }
+        if self.request_saved_channel(reference, false) {
+            self.toast("Looking up YouTube channel…", Duration::from_secs(3));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn save_video_channel(&self, index: usize, from_search: bool) {
+        let entries = if from_search { &self.search_results } else { &self.history };
+        let entries = entries.borrow();
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        let Some(video_id) = stream::youtube::extract_video_id(&entry.path) else {
+            return;
+        };
+        let reference = entry.channel_id.as_deref()
+            .filter(|id| stream::youtube::is_channel_id(id))
+            .map(str::to_owned)
+            .unwrap_or_else(|| stream::youtube::canonical_url(&video_id));
+        drop(entries);
+        self.queue_saved_channel(reference);
+    }
+
+    fn request_saved_channel(&self, reference: String, refresh: bool) -> bool {
+        let mut pending = self.saved_channel_lookups.borrow_mut();
+        if pending.contains_key(&reference) {
+            return false;
+        }
+        let started = self.resolver.borrow().as_ref().is_some_and(|resolver| {
+            resolver.fetch_youtube_channel_profile(reference.clone())
+        });
+        if started {
+            pending.insert(reference, refresh);
+        } else if !refresh {
+            self.toast("Could not start the YouTube channel lookup", ERROR_TOAST);
+        }
+        started
+    }
+
+    fn apply_saved_channel_profile(
+        &self,
+        reference: String,
+        result: Result<stream::YouTubeChannelProfile, String>,
+    ) {
+        let Some(refresh) = self.saved_channel_lookups.borrow_mut().remove(&reference) else {
+            return;
+        };
+        let profile = match result {
+            Ok(profile) => profile,
+            Err(error) => {
+                if !refresh {
+                    self.toast(&format!("Could not add YouTube channel: {error}"), ERROR_TOAST);
+                }
+                return;
+            }
+        };
+        let mut channels = self.saved_channels.borrow_mut();
+        let existing = channels.iter().position(|channel| channel.reference == reference);
+        if refresh && existing.is_none() {
+            return;
+        }
+        let duplicate = channels.iter().enumerate().any(|(index, channel)| {
+            Some(index) != existing && channel.id.as_deref() == Some(&profile.id)
+        });
+        if duplicate {
+            drop(channels);
+            if let Some(index) = existing {
+                self.remove_saved_channel(index);
+            } else {
+                self.toast("This YouTube channel is already saved", Duration::from_secs(3));
+            }
+            return;
+        }
+        if let Some((width, height, rgba)) = profile.avatar {
+            let key = format!("channel:youtube:{}", profile.id);
+            let image = rgba_to_slint_image(width, height, &rgba);
+            if let Some(storage) = self.storage.get() {
+                storage.save_cached_image(&key, width, height, rgba);
+            }
+            self.channel_avatars.borrow_mut().insert(key, image);
+        }
+        let channel = SavedChannel {
+            reference,
+            id: Some(profile.id),
+            title: Some(profile.title),
+        };
+        if let Some(index) = existing {
+            channels[index] = channel;
+        } else {
+            self.saved_channel_selected.set(channels.len());
+            self.toast(
+                &format!("Added {} to channels", channel.title.as_deref().unwrap_or(&channel.reference)),
+                Duration::from_secs(3),
+            );
+            channels.push(channel);
+        }
+        drop(channels);
+        self.save_channels();
+    }
+
+    fn remove_saved_channel(&self, index: usize) {
+        let mut channels = self.saved_channels.borrow_mut();
+        if index >= channels.len() {
+            return;
+        }
+        channels.remove(index);
+        let selected = self.saved_channel_selected.get();
+        self.saved_channel_selected.set(
+            (selected - usize::from(index < selected)).min(channels.len().saturating_sub(1)),
+        );
+        drop(channels);
+        self.save_channels();
+    }
+
+    fn pick_saved_channel(self: &Rc<Self>, index: usize) {
+        let target = self.saved_channels.borrow().get(index).map(|channel| {
+            (
+                channel.id.as_ref().unwrap_or(&channel.reference).clone(),
+                channel.title.as_ref().unwrap_or(&channel.reference).clone(),
+            )
+        });
+        if let Some((id, title)) = target {
+            self.open_channel_videos(id, title);
+        }
+    }
+
+    fn open_channel_videos(self: &Rc<Self>, channel_id: String, channel_name: String) {
+        let from_saved = matches!(*self.modal.borrow(), ActiveModal::SavedChannels);
+        self.close_modals();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_channel_from_saved(from_saved);
+        }
         *self.modal.borrow_mut() = ActiveModal::ChannelVideos;
         self.set_input_mode(win32::InputMode::PopupNav);
         self.channel_videos.borrow_mut().clear();
@@ -2121,7 +2428,8 @@ impl App {
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_channel_items(Vec::new());
             overlay.hud().set_channel_selected(0);
-            overlay.hud().set_channel_open(true, &channel_name, true, "");
+            let error = if req == 0 { "Could not start the channel lookup" } else { "" };
+            overlay.hud().set_channel_open(true, &channel_name, req != 0, error);
         }
     }
 
@@ -3480,6 +3788,13 @@ impl App {
             .map(|s| s.info.page_url.clone());
         let mut any_channel_cached = false;
         for outcome in outcomes {
+            let outcome = match outcome {
+                stream::ChannelDetails::Owner(outcome) => outcome,
+                stream::ChannelDetails::YouTube { reference, result } => {
+                    self.apply_saved_channel_profile(reference, result);
+                    continue;
+                }
+            };
             if let Some((w, h, raw)) = outcome.avatar.as_ref() {
                 let site = stream::Site::from_url(&outcome.page_url);
                 if matches!(site, stream::Site::Twitch | stream::Site::Kick)
@@ -3606,6 +3921,7 @@ impl App {
             ActiveModal::History { .. } => (self.history.borrow().len(), &self.history_selected),
             ActiveModal::Search => (self.search_results.borrow().len(), &self.search_selected),
             ActiveModal::ChannelVideos => (self.channel_videos.borrow().len(), &self.channel_selected),
+            ActiveModal::SavedChannels => (self.saved_channels.borrow().len(), &self.saved_channel_selected),
             _ => return,
         };
         if len == 0 {
@@ -3618,6 +3934,7 @@ impl App {
                 ActiveModal::History { .. } => overlay.hud().set_history_selected(next),
                 ActiveModal::Search => overlay.hud().set_search_selected(next),
                 ActiveModal::ChannelVideos => overlay.hud().set_channel_selected(next),
+                ActiveModal::SavedChannels => overlay.hud().set_saved_channel_selected(next),
                 _ => {}
             }
         }
@@ -3628,6 +3945,8 @@ impl App {
             PickHistory(usize),
             PickSearch(usize),
             PickChannel(usize),
+            PickSavedChannel(usize),
+            AddSavedChannel,
             SubmitPassword,
             SaveEdit,
             None,
@@ -3636,6 +3955,10 @@ impl App {
             ActiveModal::History { .. } => ConfirmAction::PickHistory(self.history_selected.get()),
             ActiveModal::Search => ConfirmAction::PickSearch(self.search_selected.get()),
             ActiveModal::ChannelVideos => ConfirmAction::PickChannel(self.channel_selected.get()),
+            ActiveModal::SavedChannels if self.saved_channel_input.borrow().trim().is_empty() => {
+                ConfirmAction::PickSavedChannel(self.saved_channel_selected.get())
+            }
+            ActiveModal::SavedChannels => ConfirmAction::AddSavedChannel,
             ActiveModal::Password(_) => ConfirmAction::SubmitPassword,
             ActiveModal::EditItem(_) => ConfirmAction::SaveEdit,
             ActiveModal::Options => {
@@ -3653,6 +3976,8 @@ impl App {
             ConfirmAction::PickHistory(idx) => self.pick_history(idx),
             ConfirmAction::PickSearch(idx) => self.pick_search(idx),
             ConfirmAction::PickChannel(idx) => self.pick_channel_video(idx),
+            ConfirmAction::PickSavedChannel(idx) => self.pick_saved_channel(idx),
+            ConfirmAction::AddSavedChannel => self.add_saved_channel(),
             ConfirmAction::SubmitPassword => self.submit_password(),
             ConfirmAction::SaveEdit => self.edit_save(),
             ConfirmAction::None => {}
@@ -3662,6 +3987,11 @@ impl App {
     fn text_char(&self, ch: char) {
         let mut modal = self.modal.borrow_mut();
         match &mut *modal {
+            ActiveModal::SavedChannels => self.edit_saved_channel_input(|input| {
+                if input.len() < 512 {
+                    input.push(ch);
+                }
+            }),
             ActiveModal::Search => {
                 self.search_query.borrow_mut().push(ch);
                 let q = self.search_query.borrow().clone();
@@ -3723,6 +4053,9 @@ impl App {
     fn text_backspace(&self) {
         let mut modal = self.modal.borrow_mut();
         match &mut *modal {
+            ActiveModal::SavedChannels => self.edit_saved_channel_input(|input| {
+                input.pop();
+            }),
             ActiveModal::Search => {
                 self.search_query.borrow_mut().pop();
                 let q = self.search_query.borrow().clone();
@@ -3775,6 +4108,13 @@ impl App {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         let mut modal = self.modal.borrow_mut();
         match &mut *modal {
+            ActiveModal::SavedChannels => {
+                self.edit_saved_channel_input(|input| {
+                    input.clear();
+                    input.extend(clean.chars().take(512));
+                });
+                true
+            }
             ActiveModal::Search => {
                 self.search_query.borrow_mut().push_str(&clean);
                 let q = self.search_query.borrow().clone();

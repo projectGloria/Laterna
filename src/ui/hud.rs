@@ -8,12 +8,12 @@ use slint::platform::WindowEvent;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
-    ComponentHandle, Image, LogicalPosition, ModelRc, SharedString, Timer, TimerMode, VecModel,
+    ComponentHandle, Image, LogicalPosition, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
 use tracing::{debug, warn};
 
 use super::generated::{
-    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SessionPointsItem, UserBadgeItem,
+    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SavedChannelRow, SessionPointsItem, UserBadgeItem,
     WatchChannelRow,
 };
 use crate::core::mpv::{PlayerCommand, RepeatMode};
@@ -36,7 +36,6 @@ const INDICATOR_DURATION: Duration = Duration::from_millis(600);
 /// Frame interval (~60 fps) for the centered indicator animation.
 const INDICATOR_FRAME: Duration = Duration::from_millis(16);
 /// What one notch of the mouse wheel changes the volume by.
-const VOLUME_PER_NOTCH: f64 = 5.0;
 /// Slint's distance for one notch.
 const NOTCH: f32 = 60.0;
 
@@ -151,7 +150,7 @@ impl Hud {
         let weak = Rc::downgrade(&hud);
         component.on_volume_scrolled(move |delta| {
             if let Some(hud) = weak.upgrade() {
-                let change = f64::from(delta / NOTCH) * VOLUME_PER_NOTCH;
+                let change = f64::from(delta / NOTCH) * crate::config::get().volume_step;
                 (hud.send)(PlayerCommand::AdjustVolume(change));
             }
         });
@@ -724,6 +723,47 @@ impl Hud {
         }
     }
 
+    pub fn set_channel_from_saved(&self, from_saved: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_channel_from_saved(from_saved);
+        }
+    }
+
+    pub fn open_saved_channels(&self) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_saved_channels_scroll_y(0.0);
+            component.set_saved_channels_open(true);
+        }
+    }
+
+    pub fn set_saved_channels(&self, rows: Vec<SavedChannelRow>, selected: usize) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_saved_channels(ModelRc::from(Rc::new(VecModel::from(rows))));
+            self.set_saved_channel_selected(selected);
+        }
+    }
+
+    pub fn set_saved_channel_selected(&self, selected: usize) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_saved_channel_selected(selected as i32);
+            let row_height = component.get_saved_channel_row_height();
+            let viewport = component.get_saved_channel_viewport_height();
+            let top = selected as f32 * row_height;
+            let bottom = top + row_height;
+            let scroll = -component.get_saved_channels_scroll_y();
+            let max_scroll = (component.get_saved_channels().row_count() as f32 * row_height - viewport).max(0.0);
+            let scroll = scroll.max(bottom - viewport).min(top).clamp(0.0, max_scroll);
+            component.set_saved_channels_scroll_y(-scroll);
+        }
+    }
+
+    pub fn set_saved_channel_input(&self, input: &str, error: &str) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_saved_channel_input(input.into());
+            component.set_saved_channel_error(error.into());
+        }
+    }
+
     pub fn set_channel_items(&self, items: Vec<HistoryItem>) {
         if let Some(component) = self.component.upgrade() {
             let model = Rc::new(VecModel::from(items));
@@ -779,6 +819,7 @@ impl Hud {
             component.set_history_open(false);
             component.set_search_open(false);
             component.set_channel_open(false);
+            component.set_saved_channels_open(false);
             component.set_password_open(false);
             component.set_edit_open(false);
             component.set_accounts_open(false);
@@ -867,6 +908,7 @@ impl Hud {
             || component.get_menu_open()
             || component.get_history_open()
             || component.get_accounts_open()
+            || component.get_saved_channels_open()
         {
             return;
         }

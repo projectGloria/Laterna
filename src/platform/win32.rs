@@ -42,10 +42,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_LBUTTON,
-    VK_LEFT, VK_M, VK_P,
-    VK_Q, VK_RETURN,
-    VK_RBUTTON, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
@@ -81,8 +78,6 @@ const RESIZE_BORDER_DIP: i32 = 8;
 const PIP_SIZE_DIP: i32 = 480;
 /// Between a new picture-in-picture window and the edges of the work area.
 const PIP_MARGIN_DIP: i32 = 16;
-const SEEK_STEP_SECONDS: i32 = 5;
-const VOLUME_STEP: f64 = 5.0;
 
 /// What the file dialog offers first. Anything else can be picked under "All files".
 const MEDIA_FILTER: PCWSTR = w!(
@@ -130,6 +125,7 @@ pub enum HostEvent {
     ToggleSearch,
     /// Ctrl+G.
     ToggleChannelVideos,
+    ToggleYouTubeChannels,
     /// Ctrl+N.
     TogglePersonalHistory,
     /// Ctrl+U.
@@ -156,6 +152,7 @@ pub enum HostEvent {
     ToggleMute,
     /// Playback speed multiplier.
     SetSpeed(f64),
+    AdjustSubtitleDelay(Option<f64>),
     /// Fullscreen, picture-in-picture or maximized changed.
     WindowMode(WindowMode),
 }
@@ -962,9 +959,7 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         WM_SYSCHAR => state.swallow_sys_char.replace(false).then_some(LRESULT(0)),
         WM_CHAR if state.input_mode.get() == InputMode::TextInput => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if ch == '\u{08}' {
-                    (state.handler)(hwnd, HostEvent::TextBackspace);
-                } else if ch >= ' ' && ch != '\u{7f}' {
+                if ch >= ' ' && ch != '\u{7f}' {
                     (state.handler)(hwnd, HostEvent::TextChar(ch));
                 }
             }
@@ -1094,125 +1089,72 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         shift: is_key_down(VK_SHIFT),
         key: key.0,
     };
-    if chord == KeyChord::PASTE {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::Paste);
-        }
-        return true;
-    }
-    if chord == KeyChord::HISTORY {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::ToggleHistory);
-        }
-        return true;
-    }
-    if chord == KeyChord::SEARCH {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::ToggleSearch);
-        }
-        return true;
-    }
-    if chord == KeyChord::CHANNEL_VIDEOS {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::ToggleChannelVideos);
-        }
-        return true;
-    }
-    if chord == KeyChord::PERSONAL_HISTORY {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::TogglePersonalHistory);
-        }
-        return true;
-    }
-    if chord == KeyChord::ACCOUNTS {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::ToggleAccounts);
-        }
-        return true;
-    }
-    if chord == KeyChord::OPTIONS {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::ToggleOptions);
-        }
-        return true;
-    }
-    if chord.has_modifiers() {
-        let bound = state.plugin_keys.borrow().contains(&chord);
-        if bound {
-            (state.handler)(
-                hwnd,
-                HostEvent::PluginKey {
-                    key: chord,
-                    repeat: repeated,
-                },
-            );
-        }
-        return bound;
-    }
+    use crate::config::{self, Shortcut::*};
+
+    let config = config::get();
     let mode = state.input_mode.get();
-    if mode != InputMode::Normal {
-        match key {
-            VK_ESCAPE => {
-                if !repeated {
-                    (state.handler)(hwnd, HostEvent::ClosePopups);
-                }
-                return true;
-            }
-            VK_UP => {
-                (state.handler)(hwnd, HostEvent::NavMove(-1));
-                return true;
-            }
-            VK_DOWN => {
-                (state.handler)(hwnd, HostEvent::NavMove(1));
-                return true;
-            }
-            VK_RETURN => {
-                if !repeated {
-                    (state.handler)(hwnd, HostEvent::NavConfirm);
-                }
-                return true;
-            }
-            VK_BACK if mode == InputMode::TextInput => {
-                // Handled by WM_CHAR.
-                return true;
-            }
-            _ => {
-                // In TextInput, return false so TranslateMessage -> WM_CHAR runs; in PopupNav,
-                // swallow playback keys while the popup is open.
-                return mode == InputMode::PopupNav;
-            }
+    let normal = mode == InputMode::Normal;
+    let configured = config.shortcut(chord);
+    let action = if normal {
+        configured
+    } else if configured.is_some_and(|action| action.available_in_menu() && chord.has_modifiers()) {
+        configured
+    } else {
+        let writes_text = matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69);
+        if mode == InputMode::TextInput && writes_text && !chord.ctrl && !chord.alt {
+            None
+        } else {
+            config.menu_shortcut(chord)
         }
-    }
-    if let Some(digit) = digit_key(key) {
-        if !repeated {
-            (state.handler)(hwnd, HostEvent::SeekPercent(digit * 10));
-        }
-        return true;
-    }
-    // Keep in step with `keys::BUILT_IN`.
-    let event = match key {
-        VK_SPACE | VK_F | VK_RETURN | VK_P | VK_M | VK_F1 | VK_F2 | VK_F3 if repeated => {
+    };
+    let Some(action) = action else {
+        if (normal || chord.has_modifiers()) && state.plugin_keys.borrow().contains(&chord) {
+            (state.handler)(hwnd, HostEvent::PluginKey { key: chord, repeat: repeated });
             return true;
         }
-        VK_UP => HostEvent::AdjustVolume(VOLUME_STEP),
-        VK_DOWN => HostEvent::AdjustVolume(-VOLUME_STEP),
-        VK_M => HostEvent::ToggleMute,
-        VK_F1 => HostEvent::SetSpeed(1.0),
-        VK_F2 => HostEvent::SetSpeed(1.5),
-        VK_F3 => HostEvent::SetSpeed(2.0),
-        VK_SPACE => HostEvent::TogglePause,
-        VK_LEFT => HostEvent::SeekRelative(-SEEK_STEP_SECONDS),
-        VK_RIGHT => HostEvent::SeekRelative(SEEK_STEP_SECONDS),
-        VK_Q => HostEvent::CloseRequested,
-        VK_F | VK_RETURN => {
+        return mode == InputMode::PopupNav && !chord.has_modifiers();
+    };
+    if repeated && !matches!(action, VolumeUp | VolumeDown | SeekBackward | SeekForward
+        | LeaveFullscreenOrPip | MenuPrevious | MenuNext | MenuBackspace)
+    {
+        return true;
+    }
+    let event = match action {
+        Paste => HostEvent::Paste,
+        History => HostEvent::ToggleHistory,
+        Search => HostEvent::ToggleSearch,
+        ChannelVideos => HostEvent::ToggleChannelVideos,
+        YouTubeChannels => HostEvent::ToggleYouTubeChannels,
+        PersonalHistory => HostEvent::TogglePersonalHistory,
+        Accounts => HostEvent::ToggleAccounts,
+        Options => HostEvent::ToggleOptions,
+        PlayPause => HostEvent::TogglePause,
+        Quit => HostEvent::CloseRequested,
+        VolumeUp => HostEvent::AdjustVolume(config.volume_step),
+        VolumeDown => HostEvent::AdjustVolume(-config.volume_step),
+        Mute => HostEvent::ToggleMute,
+        SeekBackward => HostEvent::SeekRelative(-config.seek_step),
+        SeekForward => HostEvent::SeekRelative(config.seek_step),
+        Speed(slot) => HostEvent::SetSpeed(config.speeds[slot]),
+        SubtitleLater => HostEvent::AdjustSubtitleDelay(Some(config.subtitle_delay_step)),
+        SubtitleEarlier => HostEvent::AdjustSubtitleDelay(Some(-config.subtitle_delay_step)),
+        SubtitleReset => HostEvent::AdjustSubtitleDelay(None),
+        SeekPercent(percent) => HostEvent::SeekPercent(percent),
+        MenuClose => HostEvent::ClosePopups,
+        MenuPrevious => HostEvent::NavMove(-1),
+        MenuNext => HostEvent::NavMove(1),
+        MenuConfirm => HostEvent::NavConfirm,
+        MenuBackspace if mode == InputMode::TextInput => HostEvent::TextBackspace,
+        MenuBackspace => return true,
+        Fullscreen => {
             toggle_fullscreen(hwnd, state);
             return true;
         }
-        VK_P => {
+        PictureInPicture => {
             toggle_pip(hwnd, state);
             return true;
         }
-        VK_ESCAPE => {
+        LeaveFullscreenOrPip => {
             (state.handler)(hwnd, HostEvent::ClosePopups);
             if state.fullscreen.get().is_some() {
                 leave_fullscreen(hwnd, state);
@@ -1221,28 +1163,9 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
             }
             return true;
         }
-        _ => {
-            let bound = state.plugin_keys.borrow().contains(&chord);
-            if !bound {
-                return false;
-            }
-            HostEvent::PluginKey {
-                key: chord,
-                repeat: repeated,
-            }
-        }
     };
     (state.handler)(hwnd, event);
     true
-}
-
-/// Maps `0`–`9` (top row or numpad) to the digit `0..=9`.
-fn digit_key(key: VIRTUAL_KEY) -> Option<u8> {
-    match key.0 {
-        0x30..=0x39 => Some((key.0 - 0x30) as u8),
-        0x60..=0x69 => Some((key.0 - 0x60) as u8),
-        _ => None,
-    }
 }
 
 /// As of the message being handled.

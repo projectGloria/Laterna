@@ -687,34 +687,117 @@ pub struct ChannelPage {
     pub videos: Vec<ChannelVideo>,
 }
 
-/// Fetches the latest videos from a YouTube channel via Innertube `browse` (Videos tab).
-pub fn fetch_channel_videos(channel_id: &str) -> Result<ChannelPage, String> {
-    let body = json!({
-        "browseId": channel_id,
-        "params": "EgZ2aWRlb3PyBgQKAjoA",
-        "context": {
+fn channel_request(endpoint: &str, mut body: Value) -> Result<Value, String> {
+    body["context"] = json!({
             "client": {
                 "clientName": "WEB",
                 "clientVersion": WEB_VERSION,
                 "hl": "en",
                 "gl": "US"
             }
-        }
     });
-    let resp = http::post_json(
-        "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+    http::post_json(
+        &format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"),
         &body,
         &[
             ("X-YouTube-Client-Name", "1"),
             ("X-YouTube-Client-Version", WEB_VERSION),
             ("Origin", "https://www.youtube.com"),
         ],
-    )?;
-    Ok(parse_channel_videos(&resp))
+    )
 }
 
-pub fn parse_channel_videos(resp: &Value) -> ChannelPage {
-    let name = resp
+pub fn is_channel_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Normalizes a channel ID, handle, or YouTube channel URL for the saved list.
+pub fn channel_reference(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if is_channel_id(input) {
+        return Some(input.to_owned());
+    }
+    let handle = input.strip_prefix('@').unwrap_or(input);
+    let url = if !handle.is_empty()
+        && handle.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '·'))
+        && !input.eq_ignore_ascii_case("youtube.com")
+    {
+        Url::parse(&format!("https://www.youtube.com/@{handle}")).ok()?
+    } else if input.contains("://") {
+        Url::parse(input).ok()?
+    } else {
+        Url::parse(&format!("https://{input}")).ok()?
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("youtube.com" | "www.youtube.com" | "m.youtube.com"))
+    {
+        return None;
+    }
+    let mut segments = url.path_segments()?;
+    let first = segments.next()?;
+    if first == "channel" {
+        return segments.next().filter(|id| is_channel_id(id)).map(str::to_owned);
+    }
+    if let Some(handle) = first.strip_prefix('@').filter(|handle| !handle.is_empty()) {
+        return Some(format!("@{}", handle.to_ascii_lowercase()));
+    }
+    if matches!(first, "c" | "user") {
+        let name = segments.next().filter(|name| !name.is_empty())?;
+        return Some(format!("/{first}/{name}"));
+    }
+    None
+}
+
+pub fn resolve_channel_id(channel: &str) -> Result<String, String> {
+    if is_channel_id(channel) {
+        return Ok(channel.to_owned());
+    }
+    if let Some(video_id) = extract_video_id(channel) {
+        let response = channel_request("next", json!({ "videoId": video_id }))?;
+        return response
+            .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find_map(|item| {
+                item.pointer("/videoSecondaryInfoRenderer/owner/videoOwnerRenderer/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_channel_id(id))
+            }))
+            .map(str::to_owned)
+            .ok_or_else(|| "Could not find the channel for this YouTube video".to_owned());
+    }
+    let url = format!("https://www.youtube.com/{}", channel.trim_start_matches('/'));
+    let response = channel_request("navigation/resolve_url", json!({ "url": url }))?;
+    response
+        .pointer("/endpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .filter(|id| is_channel_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| "YouTube channel not found".to_owned())
+}
+
+/// Fetches the latest videos from the Videos tab via Innertube.
+pub fn fetch_channel_videos(channel: &str) -> Result<ChannelPage, String> {
+    let id = resolve_channel_id(channel)?;
+    let response = channel_request("browse", json!({
+        "browseId": id,
+        "params": "EgZ2aWRlb3PyBgQKAjoA"
+    }))?;
+    Ok(parse_channel_videos(&response))
+}
+
+pub fn fetch_channel_profile(id: &str) -> Result<(String, Option<String>), String> {
+    let response = channel_request("browse", json!({ "browseId": id }))?;
+    let title = channel_title(&response).ok_or("YouTube returned no channel title")?;
+    Ok((title.to_owned(), extract_avatar_url(&response)))
+}
+
+fn channel_title(resp: &Value) -> Option<&str> {
+    resp
         .pointer("/metadata/channelMetadataRenderer/title")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -725,9 +808,11 @@ pub fn parse_channel_videos(resp: &Value) -> ChannelPage {
             resp.pointer("/header/c4TabbedHeaderRenderer/title")
                 .and_then(Value::as_str)
         })
-        .unwrap_or("Channel")
-        .to_owned();
+        .filter(|title| !title.is_empty())
+}
 
+pub fn parse_channel_videos(resp: &Value) -> ChannelPage {
+    let name = channel_title(resp).unwrap_or("Channel").to_owned();
     let avatar_url = extract_avatar_url(resp);
 
     let mut videos = Vec::new();
@@ -967,6 +1052,26 @@ fn extract_yt_text(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_saved_channel_references() {
+        let id = "UCK8sQmJBp8GCxrOtXWBpyEA";
+        assert_eq!(channel_reference(id).as_deref(), Some(id));
+        assert_eq!(
+            channel_reference(&format!("https://m.youtube.com/channel/{id}/videos")).as_deref(),
+            Some(id)
+        );
+        for input in ["Google", " @Google ", "youtube.com/@Google/videos?view=0"] {
+            assert_eq!(channel_reference(input).as_deref(), Some("@google"));
+        }
+        assert_eq!(
+            channel_reference("https://www.youtube.com/c/Google/about").as_deref(),
+            Some("/c/Google")
+        );
+        for input in ["", "@", "@bad handle", "https://example.com/@google", "youtube.com/watch?v=foo"] {
+            assert_eq!(channel_reference(input), None, "{input}");
+        }
+    }
 
     #[test]
     fn extracts_youtube_video_ids() {

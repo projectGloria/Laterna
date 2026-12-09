@@ -232,7 +232,7 @@ impl PluginHost {
 
 /// `LATERNA_PLUGINS` if set, otherwise a Laterna folder in roaming app data.
 fn plugins_folder() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("LATERNA_PLUGINS") {
+    if let Some(path) = crate::config::environment("LATERNA_PLUGINS") {
         return Some(path.into());
     }
     let Some(roaming) = std::env::var_os("APPDATA") else {

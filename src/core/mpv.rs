@@ -97,6 +97,8 @@ pub enum PlayerCommand {
     PlaylistPrev,
     PlaylistNext,
     SetSpeed(f64),
+    /// Adjusts subtitle delay in seconds, or resets it to zero with `None`.
+    AdjustSubtitleDelay(Option<f64>),
     CycleRepeat,
     SetPersonalMode(bool),
     SetBuffer {
@@ -172,6 +174,8 @@ pub enum PlayerEvent {
     Resumed(f64),
     /// Playback speed multiplier (e.g. 1.0, 1.5, 2.0).
     Speed(Option<f64>),
+    /// The updated subtitle delay in seconds.
+    SubtitleDelay(f64),
     /// Active repeat mode.
     Repeat(RepeatMode),
     /// Network demuxer cache duration in seconds, or `None` for local/uncached media.
@@ -374,6 +378,10 @@ fn run(
     }
     mpv.observe_properties();
     events.send(PlayerEvent::Ready(wake));
+    let repeat = crate::config::get().repeat;
+    if repeat != RepeatMode::Off {
+        mpv.set_repeat(repeat);
+    }
 
     loop {
         let mut pending = Vec::new();
@@ -652,15 +660,11 @@ impl<'a> Mpv<'a> {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
         }
-        let forward_secs = self
-            .storage
-            .preference(BUFFER_FORWARD_KEY)
+        let forward_secs = crate::config::startup_preference(&self.storage, BUFFER_FORWARD_KEY)
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(DEFAULT_BUFFER_FORWARD_SECS)
             .clamp(5, 300);
-        let backward_secs = self
-            .storage
-            .preference(BUFFER_BACKWARD_KEY)
+        let backward_secs = crate::config::startup_preference(&self.storage, BUFFER_BACKWARD_KEY)
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(DEFAULT_BUFFER_BACKWARD_SECS)
             .clamp(0, 300);
@@ -688,15 +692,32 @@ impl<'a> Mpv<'a> {
         {
             let _ = self.set_option(c"demuxer-cache-dir", &c_cache);
         }
+        let config = crate::config::get();
+        if let Ok(speed) = CString::new(config.initial_speed.to_string()) {
+            let _ = self.set_option(c"speed", &speed);
+        }
+        if let Ok(delay) = CString::new(config.initial_subtitle_delay.to_string()) {
+            let _ = self.set_option(c"sub-delay", &delay);
+        }
         self.restore_volume();
         Ok(())
     }
 
+    fn set_repeat(&self, repeat: RepeatMode) {
+        self.repeat.set(repeat);
+        let (loop_file, loop_playlist) = match repeat {
+            RepeatMode::Off => ("no", "no"),
+            RepeatMode::Current => ("inf", "no"),
+            RepeatMode::Playlist => ("no", "inf"),
+        };
+        let _ = self.command_async(&["set", "loop-file", loop_file]);
+        let _ = self.command_async(&["set", "loop-playlist", loop_playlist]);
+        self.events.send(PlayerEvent::Repeat(repeat));
+    }
+
     /// Applies the volume and mute saved by [`Self::save_volume`].
     fn restore_volume(&self) {
-        let volume = self
-            .storage
-            .preference(VOLUME_KEY)
+        let volume = crate::config::startup_preference(&self.storage, VOLUME_KEY)
             .and_then(|text| text.parse::<f64>().ok())
             .filter(|volume| (0.0..=100.0).contains(volume));
         if let Some(volume) = volume
@@ -704,7 +725,7 @@ impl<'a> Mpv<'a> {
         {
             let _ = self.set_option(c"volume", &value);
         }
-        if self.storage.preference(MUTE_KEY).as_deref() == Some("yes") {
+        if crate::config::startup_preference(&self.storage, MUTE_KEY).as_deref() == Some("yes") {
             let _ = self.set_option(c"mute", c"yes");
         }
     }
@@ -1049,17 +1070,19 @@ impl<'a> Mpv<'a> {
                 let clamped = speed.clamp(0.25, 4.0);
                 let _ = self.command_async(&["set", "speed", &format!("{clamped:.2}")]);
             }
-            PlayerCommand::CycleRepeat => {
-                let next = self.repeat.get().next();
-                self.repeat.set(next);
-                let (loop_file, loop_playlist) = match next {
-                    RepeatMode::Off => ("no", "no"),
-                    RepeatMode::Current => ("inf", "no"),
-                    RepeatMode::Playlist => ("no", "inf"),
+            PlayerCommand::AdjustSubtitleDelay(change) => {
+                let result = match change {
+                    Some(seconds) => self.command(&["add", "sub-delay", &seconds.to_string()]),
+                    None => self.command(&["set", "sub-delay", "0"]),
                 };
-                let _ = self.command_async(&["set", "loop-file", loop_file]);
-                let _ = self.command_async(&["set", "loop-playlist", loop_playlist]);
-                self.events.send(PlayerEvent::Repeat(next));
+                if result.is_ok()
+                    && let Some(delay) = self.get_double(c"sub-delay")
+                {
+                    self.events.send(PlayerEvent::SubtitleDelay(delay));
+                }
+            }
+            PlayerCommand::CycleRepeat => {
+                self.set_repeat(self.repeat.get().next());
             }
             PlayerCommand::SetPersonalMode(on) => {
                 self.personal_mode.set(on);

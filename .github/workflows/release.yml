@@ -76,6 +76,7 @@ jobs:
           $exe = "target\release\laterna.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           Copy-Item $exe "stage\laterna.exe"
+          Copy-Item "Laterna.cfg" "stage\Laterna.cfg"
 
           $headers = @{ "User-Agent" = "Laterna-Release"; "Authorization" = "Bearer $env:GH_TOKEN" }
           $mpvRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers

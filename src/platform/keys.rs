@@ -31,105 +31,10 @@ const NAMED: &[(&str, u16)] = &[
     ("Down", 0x28),
 ];
 
-/// Laterna's own keys, which it handles when they're pressed without modifiers. Keep in step with
-/// `win32::on_key`.
-const BUILT_IN: &[u16] = &[
-    0x0D, // Enter
-    0x20, // Space
-    0x25, // Left
-    0x26, // Up
-    0x27, // Right
-    0x28, // Down
-    0x1B, // Escape
-    b'F' as u16,
-    b'M' as u16,
-    b'P' as u16,
-    b'Q' as u16,
-    b'0' as u16,
-    b'1' as u16,
-    b'2' as u16,
-    b'3' as u16,
-    b'4' as u16,
-    b'5' as u16,
-    b'6' as u16,
-    b'7' as u16,
-    b'8' as u16,
-    b'9' as u16,
-    VK_NUMPAD0,
-    VK_NUMPAD0 + 1,
-    VK_NUMPAD0 + 2,
-    VK_NUMPAD0 + 3,
-    VK_NUMPAD0 + 4,
-    VK_NUMPAD0 + 5,
-    VK_NUMPAD0 + 6,
-    VK_NUMPAD0 + 7,
-    VK_NUMPAD0 + 8,
-    VK_NUMPAD0 + 9,
-    VK_F1,
-    VK_F1 + 1,
-    VK_F1 + 2,
-];
-
 const VK_F1: u16 = 0x70;
 const VK_NUMPAD0: u16 = 0x60;
 
 impl KeyChord {
-    /// Opens the link or file in the clipboard.
-    pub const PASTE: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'V' as u16,
-    };
-
-    /// Toggles the watch history overlay.
-    pub const HISTORY: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'H' as u16,
-    };
-
-    /// Toggles the smart search overlay.
-    pub const SEARCH: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'F' as u16,
-    };
-
-    /// Toggles the YouTube channel latest videos overlay.
-    pub const CHANNEL_VIDEOS: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'G' as u16,
-    };
-
-    /// Toggles the password-protected personal history overlay.
-    pub const PERSONAL_HISTORY: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'N' as u16,
-    };
-
-    /// Toggles the accounts overlay.
-    pub const ACCOUNTS: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'U' as u16,
-    };
-
-    /// Toggles the options overlay.
-    pub const OPTIONS: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        key: b'O' as u16,
-    };
-
     /// Parses names such as `"ctrl+k"`, in any case. Modifiers come first, in any order.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut chord = Self {
@@ -175,19 +80,15 @@ impl KeyChord {
         self.ctrl || self.alt || self.shift
     }
 
-    /// Laterna's own keys, and those Windows needs.
+    pub fn is_system_reserved(&self) -> bool {
+        self.alt && !self.ctrl && !self.shift && (self.key == VK_F1 + 3 || self.key == 0x20)
+    }
+
     pub fn is_reserved(&self) -> bool {
-        let alt_only = self.alt && !self.ctrl && !self.shift;
-        (!self.has_modifiers() && BUILT_IN.contains(&self.key))
-            || *self == Self::PASTE
-            || *self == Self::HISTORY
-            || *self == Self::SEARCH
-            || *self == Self::CHANNEL_VIDEOS
-            || *self == Self::PERSONAL_HISTORY
-            || *self == Self::ACCOUNTS
-            || *self == Self::OPTIONS
-            // Alt+F4 closes the window, Alt+Space opens its menu.
-            || (alt_only && (self.key == VK_F1 + 3 || self.key == 0x20))
+        let config = crate::config::get();
+        self.is_system_reserved()
+            || config.shortcut(*self).is_some()
+            || config.menu_shortcut(*self).is_some()
     }
 }
 
@@ -285,50 +186,6 @@ mod tests {
             ";",
         ] {
             assert!(parse(text).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn built_in_keys_are_reserved() {
-        let reserved = |text| KeyChord::parse(text).is_ok_and(|chord| chord.is_reserved());
-        for text in [
-            "Space",
-            "Left",
-            "m",
-            "Q",
-            "Escape",
-            "Alt+F4",
-            "Alt+Space",
-            "Ctrl+V",
-            "Ctrl+U",
-            "Ctrl+O",
-            "0",
-            "5",
-            "9",
-            "Num0",
-            "Num7",
-            "F1",
-            "F2",
-            "F3",
-        ] {
-            assert!(reserved(text), "{text}");
-        }
-        for text in [
-            "Shift+Space",
-            "Ctrl+Left",
-            "K",
-            "F5",
-            "Ctrl+Alt+F4",
-            "Ctrl+Q",
-            "Ctrl+Shift+V",
-            "V",
-            "Ctrl+5",
-            "Shift+0",
-            "Alt+Num1",
-            "Ctrl+F1",
-            "Shift+F2",
-        ] {
-            assert!(!reserved(text), "{text}");
         }
     }
 }

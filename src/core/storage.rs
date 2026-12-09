@@ -412,7 +412,7 @@ fn storage_thread(commands: &Receiver<Command>) {
 
 /// `LATERNA_DB` if set, otherwise `laterna.db` in a Laterna folder in local app data.
 fn database_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("LATERNA_DB") {
+    if let Some(path) = crate::config::environment("LATERNA_DB") {
         return Some(path.into());
     }
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
