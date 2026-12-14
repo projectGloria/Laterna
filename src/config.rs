@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::sync::OnceLock;
 
 use toml::{Table, Value};
@@ -240,15 +240,26 @@ fn binding_label(bindings: &Bindings, action: Shortcut) -> String {
 fn read_or_create(path: &std::path::Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut file) => {
-                    file.write_all(DEFAULT_TEXT.as_bytes())?;
-                    Ok(DEFAULT_TEXT.to_owned())
-                }
+            let tmp = path.with_extension(format!("cfg.tmp.{}", std::process::id()));
+            if let Err(err) = fs::write(&tmp, DEFAULT_TEXT.as_bytes()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            match fs::rename(&tmp, path) {
+                Ok(()) => Ok(DEFAULT_TEXT.to_owned()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    fs::read_to_string(path)
+                    let _ = fs::remove_file(&tmp);
+                    let existing = fs::read_to_string(path)?;
+                    if existing.trim().is_empty() {
+                        Ok(DEFAULT_TEXT.to_owned())
+                    } else {
+                        Ok(existing)
+                    }
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    let _ = fs::remove_file(&tmp);
+                    Err(error)
+                }
             }
         }
         result => result,

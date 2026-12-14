@@ -73,6 +73,8 @@ pub async fn run_watch(
     let mut first_heartbeat_logged = false;
     let mut offline_polls: u8 = 0;
     let mut last_claimed_id: Option<String> = None;
+    let mut error_backoff_secs: u64 = 15;
+    let mut reconnecting_sent = false;
 
     loop {
         let ch = channel_login.clone();
@@ -83,6 +85,20 @@ pub async fn run_watch(
 
         match ctx_res {
             Ok(ctx) => {
+                // Twitch GQL often returns HTTP 200 with `currentUser: null` when the OAuth
+                // token has expired or been revoked.
+                if ctx.user_id.is_none() {
+                    warn!(channel = %channel_login, "Twitch OAuth token rejected (currentUser is null)");
+                    outbox.send(PointsEvent::Health {
+                        site: Site::Twitch,
+                        channel: channel_login.clone(),
+                        health: WatchHealth::AuthError,
+                        detail: Some("Twitch session expired — sign in again".to_owned()),
+                    });
+                    return WatchStopReason::AuthError;
+                }
+                error_backoff_secs = 15;
+                reconnecting_sent = false;
                 if !active_sent {
                     active_sent = true;
                     outbox.send(PointsEvent::Health {
@@ -92,15 +108,18 @@ pub async fn run_watch(
                         detail: None,
                     });
                 }
-                if let Some(b) = ctx.balance
-                    && last_reported_balance != Some(b)
-                {
-                    last_reported_balance = Some(b);
-                    outbox.send(PointsEvent::Balance {
-                        site: Site::Twitch,
-                        channel: channel_login.clone(),
-                        balance: b,
-                    });
+                if let Some(b) = ctx.balance {
+                    if last_balance.is_none() {
+                        last_balance = Some(b);
+                    }
+                    if last_reported_balance != Some(b) {
+                        last_reported_balance = Some(b);
+                        outbox.send(PointsEvent::Balance {
+                            site: Site::Twitch,
+                            channel: channel_login.clone(),
+                            balance: b,
+                        });
+                    }
                 }
                 if let Some(claim_id) = ctx.available_claim_id.clone()
                     && last_claimed_id.as_deref() != Some(claim_id.as_str())
@@ -209,12 +228,22 @@ pub async fn run_watch(
                     return WatchStopReason::AuthError;
                 }
                 active_sent = false;
-                outbox.send(PointsEvent::Health {
-                    site: Site::Twitch,
-                    channel: channel_login.clone(),
-                    health: WatchHealth::Reconnecting,
-                    detail: Some(err),
-                });
+                if !reconnecting_sent {
+                    reconnecting_sent = true;
+                    outbox.send(PointsEvent::Health {
+                        site: Site::Twitch,
+                        channel: channel_login.clone(),
+                        health: WatchHealth::Reconnecting,
+                        detail: Some(err),
+                    });
+                }
+                let jitter = {
+                    use rand::Rng;
+                    rand::rng().random_range(0..=5)
+                };
+                tokio::time::sleep(Duration::from_secs(error_backoff_secs + jitter)).await;
+                error_backoff_secs = (error_backoff_secs * 2).min(120);
+                continue;
             }
         }
 
@@ -510,7 +539,9 @@ mod tests {
                 }
             }
         });
-        let ctx = parse_channel_points_context(&json).expect("should parse");
+        let Some(ctx) = parse_channel_points_context(&json) else {
+            panic!("should parse ChannelPointsContext");
+        };
         assert_eq!(
             ctx,
             ChannelContext {

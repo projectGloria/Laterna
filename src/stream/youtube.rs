@@ -218,12 +218,27 @@ fn hls_client(video_id: &str, original_url: &str, c: HlsClient) -> Result<Stream
             vec![kept, String::new(), String::new()]
         };
         let mut chosen = None;
+        let mut last_err: Option<String> = None;
         for vd in candidates {
-            let Ok(r) = call(&vd) else {
-                if !vd.is_empty() {
-                    IOS_VISITOR.lock().clear();
+            let r = match call(&vd) {
+                Ok(r) => r,
+                Err(err) => {
+                    if !vd.is_empty() {
+                        IOS_VISITOR.lock().clear();
+                    }
+                    // Deterministic playability errors (private, unavailable, age-restricted)
+                    // won't succeed on retry.
+                    let is_playability = err.contains("UNPLAYABLE")
+                        || err.contains("LOGIN_REQUIRED")
+                        || err.contains("ERROR:")
+                        || err.contains("unavailable")
+                        || err.contains("private");
+                    last_err = Some(err);
+                    if is_playability {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             };
             if r.pointer("/streamingData/hlsManifestUrl").is_some() {
                 if vd.is_empty()
@@ -241,7 +256,7 @@ fn hls_client(video_id: &str, original_url: &str, c: HlsClient) -> Result<Stream
             }
             chosen = Some(r);
         }
-        chosen.ok_or_else(|| format!("{}: no response", c.label))?
+        chosen.ok_or_else(|| last_err.unwrap_or_else(|| format!("{}: no response", c.label)))?
     };
 
     let hls_url = resp
@@ -259,11 +274,14 @@ fn hls_client(video_id: &str, original_url: &str, c: HlsClient) -> Result<Stream
     if !is_live && master_text.contains("#EXT-X-STREAM-INF:") {
         proxy::remember_vod_playlist(&hls_url, master_text.as_str().into());
     }
+    let has_audio_rendition = master_text
+        .lines()
+        .any(|l| l.trim_start().starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO"));
     let (mut qualities, audio_tracks) = parse_hls_master(&master_text, &hls_url);
     if qualities.is_empty() {
         return Err(format!("{}: empty HLS master playlist", c.label));
     }
-    if !audio_tracks.is_empty() {
+    if has_audio_rendition {
         qualities.push(Quality {
             label: "Audio only".to_owned(),
             height: None,
@@ -534,14 +552,13 @@ pub fn parse_storyboard(spec: &str, duration_secs: f64) -> Option<Storyboard> {
     } else {
         2.0
     };
-    let per_fragment = columns * rows;
+    let per_fragment = columns.checked_mul(rows).filter(|&n| n > 0)?;
     let fragment_count = count.div_ceil(per_fragment).max(1);
-    let template = format!(
-        "{}&sigh={}",
-        base.replace("$L", &level_idx.to_string())
-            .replace("$N", fields[6]),
-        fields[7]
-    );
+    let expanded = base
+        .replace("$L", &level_idx.to_string())
+        .replace("$N", fields[6]);
+    let sep = if expanded.contains('?') { '&' } else { '?' };
+    let template = format!("{expanded}{sep}sigh={}", fields[7]);
     let fragments = (0..fragment_count)
         .map(|m| template.replace("$M", &m.to_string()))
         .collect();
@@ -557,6 +574,9 @@ pub fn parse_storyboard(spec: &str, duration_secs: f64) -> Option<Storyboard> {
 
 /// Maps `(width, height)` to standard YouTube quality tiers (`1080`, `720`, etc.).
 pub fn quality_class(width: u32, height: u32) -> u32 {
+    if width == 0 && height == 0 {
+        return 0;
+    }
     const LADDER: [u32; 9] = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320];
     let (short, long) = (width.min(height), width.max(height));
     let eq = if width == 0 {

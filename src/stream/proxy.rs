@@ -167,10 +167,15 @@ fn proxy() -> Option<&'static Proxy> {
                         );
                         continue;
                     };
-                    std::thread::spawn(move || {
-                        let _guard = guard;
-                        let _ = serve(conn);
-                    });
+                    let spawn_res = std::thread::Builder::new()
+                        .name("stream-proxy-conn".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = serve(conn);
+                        });
+                    if spawn_res.is_err() {
+                        // Guard was dropped when spawn failed.
+                    }
                 }
             })
             .ok()?;
@@ -245,6 +250,12 @@ fn is_disallowed_host(u: &url::Url) -> bool {
                     || v4.is_unspecified();
             }
             IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified();
+                }
                 return v6.is_loopback()
                     || v6.is_unspecified()
                     || (v6.segments()[0] & 0xfe00 == 0xfc00)
@@ -262,15 +273,30 @@ fn register(
     mime: &str,
     disk_key: Option<DiskKey>,
 ) -> u64 {
+    let mut s = p.streams.lock();
+    // Deduplicate identical `(url, disk_key)` entries and refresh their timestamp so active
+    // playlists/segments aren't needlessly duplicated or evicted on long VODs.
+    if let Some((&existing_id, existing)) = s.iter_mut().find(|(_, e)| {
+        e.url == url
+            && e.disk_key.as_ref().map(|d| (&d.video_id, &d.key))
+                == disk_key.as_ref().map(|d| (&d.video_id, &d.key))
+    }) {
+        existing.added = Instant::now();
+        return existing_id;
+    }
     let id = {
         let mut n = p.next.lock();
         *n += 1;
         *n
     };
-    let mut s = p.streams.lock();
     if s.len() > 20_000 {
-        let min_keep = id.saturating_sub(10_000);
-        s.retain(|k, _| *k >= min_keep);
+        // Evict the oldest half by `added` timestamp rather than raw ID so recently-used entries
+        // stay alive.
+        let mut by_age: Vec<(u64, Instant)> = s.iter().map(|(&k, v)| (k, v.added)).collect();
+        by_age.sort_by_key(|&(_, at)| at);
+        for (old_id, _) in by_age.into_iter().take(10_000) {
+            s.remove(&old_id);
+        }
     }
     s.insert(
         id,
@@ -283,6 +309,15 @@ fn register(
         },
     );
     id
+}
+
+fn short_hash(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 /// Returns a local URL that serves `url` via chunked range pipelining. Non-googlevideo URLs pass through.
@@ -526,9 +561,11 @@ fn rewrite_playlist(
             let seg_disk = if next_is_playlist {
                 disk_key.map(|dk| {
                     let h = next_playlist_height.unwrap_or(max_height);
+                    // Fingerprint the variant URI so 1080p vs 1080p60 / HDR / codecs never collide.
+                    let tag = short_hash(t) & 0xffff;
                     DiskKey {
                         video_id: dk.video_id.clone(),
-                        key: format!("v{h}"),
+                        key: format!("v{h}_{tag:04x}"),
                         time_range: None,
                     }
                 })
@@ -560,10 +597,14 @@ fn rewrite_playlist(
                 let u = &rest[..j];
                 let playlist =
                     t.starts_with("#EXT-X-MEDIA") || t.starts_with("#EXT-X-I-FRAME-STREAM-INF");
-                let seg_disk = if playlist && t.starts_with("#EXT-X-MEDIA") {
+                let seg_disk = if playlist
+                    && t.starts_with("#EXT-X-MEDIA")
+                    && t.contains("TYPE=AUDIO")
+                {
+                    let tag = short_hash(t) & 0xffff;
                     disk_key.map(|dk| DiskKey {
                         video_id: dk.video_id.clone(),
-                        key: "a".to_owned(),
+                        key: format!("a_{tag:04x}"),
                         time_range: None,
                     })
                 } else if !playlist && t.starts_with("#EXT-X-MAP:") {
@@ -760,13 +801,17 @@ fn serve_pass(
         && can_have_body
         && matches!(range, None | Some((0, None)))
         && expected_len.is_none_or(|l| l <= SEGMENT_CACHE_MAX_ITEM as u64);
-    let (req_start, end) = range.unwrap_or((0, None));
+    let (req_start, req_end) = range.unwrap_or((0, None));
     let stream_base = if status == 200 { 0 } else { req_start };
-    let end = end.or_else(|| {
-        expected_len
-            .filter(|l| *l > 0)
-            .map(|l| stream_base + l - 1)
-    });
+    let end = if status == 200 {
+        expected_len.filter(|l| *l > 0).map(|l| l - 1)
+    } else {
+        req_end.or_else(|| {
+            expected_len
+                .filter(|l| *l > 0)
+                .map(|l| stream_base + l - 1)
+        })
+    };
     if let Some(l) = length {
         head.push_str(&format!("Content-Length: {l}\r\n"));
     } else if chunked {
@@ -789,7 +834,16 @@ fn serve_pass(
     let mut writer = std::io::BufWriter::with_capacity(buf.len() + 32, conn);
     let mut captured = capture_limit_ok.then(Vec::new);
     loop {
-        let resume_err: Option<std::io::Error> = match body.read(&mut buf) {
+        if let Some(exp) = expected_len
+            && sent >= exp
+        {
+            break;
+        }
+        let max_read = match expected_len {
+            Some(exp) => buf.len().min((exp - sent) as usize),
+            None => buf.len(),
+        };
+        let resume_err: Option<std::io::Error> = match body.read(&mut buf[..max_read]) {
             Ok(0) => {
                 if expected_len.is_some_and(|exp| sent < exp) {
                     Some(std::io::Error::new(
@@ -848,7 +902,7 @@ fn serve_pass(
     writer.flush()?;
     if let Some(bytes) = captured
         && !bytes.is_empty()
-        && expected_len.is_none_or(|exp| bytes.len() as u64 == exp)
+        && expected_len.is_some_and(|exp| bytes.len() as u64 == exp)
     {
         if let Some(dk) = disk_key {
             super::disk_cache::write_segment(&dk.video_id, &dk.key, &bytes);
@@ -1091,10 +1145,10 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                         ));
                     }
                     loop {
-                        let remaining = (end - pos + 1) as usize;
-                        if remaining == 0 {
+                        if pos > end {
                             break;
                         }
+                        let remaining = (end - pos + 1) as usize;
                         let cap = buf.len().min(remaining);
                         let n = match body.read(&mut buf[..cap]) {
                             Ok(n) => n,
@@ -1181,76 +1235,106 @@ pub fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, 
 
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
-    std::thread::spawn(move || {
-        let master = {
-            let mut cache = PLAYLISTS.lock();
-            cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
-            cache
-                .iter()
-                .find(|(key, _, _)| *key == master_url)
-                .map(|(_, t, _)| t.clone())
-        }
-        .or_else(|| fetch_text(&master_url));
-        let Some(master) = master else {
-            return;
-        };
-        let Some(selected) = select_master(&master, max_height, audio.as_deref()) else {
-            return;
-        };
-        for uri in rendition_uris(&selected) {
-            let Some(url) = playlist_url(&master_url, &uri) else {
-                continue;
-            };
-            if !claim(generation, &url) {
-                continue;
+    let is_stale = |generation: u64| {
+        OPENING
+            .lock()
+            .as_ref()
+            .is_none_or(|o| o.generation != generation)
+    };
+    let _ = std::thread::Builder::new()
+        .name("prefetch-opening".into())
+        .spawn(move || {
+            if is_stale(generation) {
+                return;
             }
-            std::thread::spawn(move || {
-                let mut guard = SlotFinishGuard {
-                    generation,
-                    url: url.clone(),
-                    done: false,
-                };
-                let text = fetch_text(&url);
-                guard.done = true;
-                finish(
-                    generation,
-                    &url,
-                    text.as_ref().map(|t| {
-                        (
-                            Arc::<[u8]>::from(t.as_bytes()),
-                            Arc::from("application/vnd.apple.mpegurl"),
-                        )
-                    }),
-                );
-                let Some(text) = text else {
-                    return;
-                };
-                if text.contains("#EXT-X-BYTERANGE")
-                    || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST")
-                {
+            let master = {
+                let mut cache = PLAYLISTS.lock();
+                cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
+                cache
+                    .iter()
+                    .find(|(key, _, _)| *key == master_url)
+                    .map(|(_, t, _)| t.clone())
+            }
+            .or_else(|| fetch_text(&master_url));
+            let Some(master) = master else {
+                return;
+            };
+            if is_stale(generation) {
+                return;
+            }
+            let Some(selected) = select_master(&master, max_height, audio.as_deref()) else {
+                return;
+            };
+            for uri in rendition_uris(&selected) {
+                if is_stale(generation) {
                     return;
                 }
-                for media in opening_media(&text, start)
-                    .into_iter()
-                    .filter_map(|u| playlist_url(&url, &u))
-                {
-                    if !claim(generation, &media) {
-                        continue;
-                    }
-                    std::thread::spawn(move || {
+                let Some(url) = playlist_url(&master_url, &uri) else {
+                    continue;
+                };
+                if !claim(generation, &url) {
+                    continue;
+                }
+                let _ = std::thread::Builder::new()
+                    .name("prefetch-rendition".into())
+                    .spawn(move || {
                         let mut guard = SlotFinishGuard {
                             generation,
-                            url: media.clone(),
+                            url: url.clone(),
                             done: false,
                         };
-                        let body = fetch_bytes(&media);
+                        if is_stale(generation) {
+                            return;
+                        }
+                        let text = fetch_text(&url);
                         guard.done = true;
-                        finish(generation, &media, body);
+                        finish(
+                            generation,
+                            &url,
+                            text.as_ref().map(|t| {
+                                (
+                                    Arc::<[u8]>::from(t.as_bytes()),
+                                    Arc::from("application/vnd.apple.mpegurl"),
+                                )
+                            }),
+                        );
+                        let Some(text) = text else {
+                            return;
+                        };
+                        if text.contains("#EXT-X-BYTERANGE")
+                            || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST")
+                        {
+                            return;
+                        }
+                        for media in opening_media(&text, start)
+                            .into_iter()
+                            .filter_map(|u| playlist_url(&url, &u))
+                        {
+                            if is_stale(generation) {
+                                return;
+                            }
+                            if !claim(generation, &media) {
+                                continue;
+                            }
+                            let _ = std::thread::Builder::new()
+                                .name("prefetch-media".into())
+                                .spawn(move || {
+                                    let mut guard = SlotFinishGuard {
+                                        generation,
+                                        url: media.clone(),
+                                        done: false,
+                                    };
+                                    if is_stale(generation) {
+                                        return;
+                                    }
+                                    let body = fetch_bytes(&media);
+                                    guard.done = true;
+                                    finish(generation, &media, body);
+                                });
+                        }
                     });
-                }
-            });
-        }
-    });
+            }
+        });
 }
 
 fn opening_media(text: &str, start: f64) -> Vec<String> {

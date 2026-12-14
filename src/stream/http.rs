@@ -84,6 +84,9 @@ pub fn get_bytes_with_fallback(url: &str, headers: &[(&str, &str)]) -> Result<Ve
         Ok(bytes) => return Ok(bytes),
         Err(err) => err,
     };
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(ureq_err);
+    }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("curl.exe");
@@ -91,6 +94,12 @@ pub fn get_bytes_with_fallback(url: &str, headers: &[(&str, &str)]) -> Result<Ve
         "-sS",
         "-f",
         "-L",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-filesize",
+        "67108864",
         "--max-time",
         "12",
         "-A",
@@ -99,7 +108,7 @@ pub fn get_bytes_with_fallback(url: &str, headers: &[(&str, &str)]) -> Result<Ve
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
     if let Ok(output) = cmd.output()
         && output.status.success()
         && !output.stdout.is_empty()

@@ -322,7 +322,9 @@ fn qualities(formats: &[&Map<String, Value>], audio_info: &Option<AudioInfo>) ->
         let Some(url) = text(format, "url") else {
             continue;
         };
-        let height = number(format, "height").map(|height| height as u32);
+        let height = number(format, "height")
+            .filter(|h| h.is_finite() && *h >= 1.0 && *h <= f64::from(u32::MAX))
+            .map(|height| height as u32);
         // An unknown audio codec next to separate audio formats is most likely no audio.
         let kind = match codec(format, "acodec") {
             Some("none") => QualityKind::VideoOnly,
@@ -443,8 +445,12 @@ fn storyboard(formats: &[&Map<String, Value>]) -> Option<Storyboard> {
         .iter()
         .filter(|format| is_storyboard(format))
         .filter_map(|format| {
-            let int = |key| number(format, key).filter(|n| *n >= 1.0).map(|n| n as u32);
-            let fps = number(format, "fps").filter(|fps| *fps > 0.0)?;
+            let int = |key| {
+                number(format, key)
+                    .filter(|n| n.is_finite() && *n >= 1.0 && *n <= f64::from(u32::MAX))
+                    .map(|n| n as u32)
+            };
+            let fps = number(format, "fps").filter(|fps| fps.is_finite() && *fps > 0.0)?;
             let fragments: Vec<String> = format
                 .get("fragments")?
                 .as_array()?
@@ -460,7 +466,7 @@ fn storyboard(formats: &[&Map<String, Value>]) -> Option<Storyboard> {
                 fragments,
             })
         })
-        .max_by_key(|board| board.tile_width * board.tile_height)
+        .max_by_key(|board| u64::from(board.tile_width) * u64::from(board.tile_height))
 }
 
 fn thumbnail_url(video: &Map<String, Value>) -> Option<String> {

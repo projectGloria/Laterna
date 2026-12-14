@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(120);
 const USER_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 const POINTS_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const PONG_TIMEOUT: Duration = Duration::from_secs(45);
 
 struct KickChannelMeta {
     channel_id: u64,
@@ -34,16 +35,20 @@ struct KickChannelMeta {
 
 struct KickWsGuard {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for KickWsGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Signal the detached WS worker to exit without blocking the single-threaded Tokio
+        // runtime (or main UI thread on shutdown) on synchronous network I/O.
+        self.stop.store(true, Ordering::Release);
     }
+}
+
+fn jitter_secs(base: u64) -> Duration {
+    use rand::Rng;
+    let extra = rand::rng().random_range(0..=3);
+    Duration::from_secs(base.saturating_add(extra))
 }
 
 pub fn is_channel_live(slug: &str) -> Result<bool, String> {
@@ -78,20 +83,15 @@ pub async fn run_watch(
     let stop_worker = Arc::clone(&stop);
     let outbox_worker = (*outbox).clone();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let thread = thread::Builder::new()
+    let _ = thread::Builder::new()
         .name(format!("kick-ws-{slug}"))
         .spawn(move || {
             let reason = run_ws_loop(&slug, outbox_worker, &stop_worker, stop_when_offline);
             let _ = done_tx.send(reason);
-        })
-        .ok();
-    let _guard = KickWsGuard { stop, thread };
+        });
+    let _guard = KickWsGuard { stop };
 
-    if stop_when_offline {
-        done_rx.await.unwrap_or(WatchStopReason::Offline)
-    } else {
-        std::future::pending::<WatchStopReason>().await
-    }
+    done_rx.await.unwrap_or(WatchStopReason::Offline)
 }
 
 fn run_ws_loop(
@@ -121,30 +121,35 @@ fn run_ws_loop(
         .user_agent(Platform::Kick)
         .unwrap_or_else(|| http::BROWSER_UA.to_owned());
 
-    let meta = match fetch_channel_meta(slug, &cookie, &bearer) {
-        Ok(m) => m,
-        Err(err) => {
-            warn!(channel = %slug, %err, "could not resolve Kick channel metadata");
-            outbox.send(PointsEvent::Health {
-                site: Site::Kick,
-                channel: slug.to_owned(),
-                health: WatchHealth::Reconnecting,
-                detail: Some(err),
-            });
-            return WatchStopReason::Offline;
-        }
-    };
-    if stop_when_offline && meta.livestream_id.is_none() {
-        info!(channel = %slug, "Kick stream is offline");
-        return WatchStopReason::Offline;
-    }
-    let channel_id = meta.channel_id;
-    let livestream_id = meta.livestream_id;
-
     let mut backoff_secs = 5u64;
     let mut last_balance: Option<u32> = None;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
+        let meta = match fetch_channel_meta(slug, &cookie, &bearer) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(channel = %slug, %err, "could not resolve Kick channel metadata");
+                outbox.send(PointsEvent::Health {
+                    site: Site::Kick,
+                    channel: slug.to_owned(),
+                    health: WatchHealth::Reconnecting,
+                    detail: Some(err),
+                });
+                if stop_when_offline {
+                    return WatchStopReason::Offline;
+                }
+                sleep_interruptible(jitter_secs(backoff_secs), stop);
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
+            }
+        };
+        if stop_when_offline && meta.livestream_id.is_none() {
+            info!(channel = %slug, "Kick stream is offline");
+            return WatchStopReason::Offline;
+        }
+        let channel_id = meta.channel_id;
+        let mut livestream_id = meta.livestream_id;
+
         let token = match fetch_viewer_token(&cookie, &bearer, &ua) {
             Ok(tok) => tok,
             Err(TokenError::Auth(msg)) => {
@@ -165,8 +170,8 @@ fn run_ws_loop(
                     health: WatchHealth::Reconnecting,
                     detail: Some(msg),
                 });
-                sleep_interruptible(Duration::from_secs(backoff_secs), stop);
-                backoff_secs = (backoff_secs * 2).min(30);
+                sleep_interruptible(jitter_secs(backoff_secs), stop);
+                backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
         };
@@ -206,17 +211,16 @@ fn run_ws_loop(
                     health: WatchHealth::Reconnecting,
                     detail: Some(err.to_string()),
                 });
-                sleep_interruptible(Duration::from_secs(backoff_secs), stop);
-                backoff_secs = (backoff_secs * 2).min(30);
+                sleep_interruptible(jitter_secs(backoff_secs), stop);
+                backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
         };
 
         set_read_timeout(socket.get_mut(), Some(SOCKET_READ_TIMEOUT));
-        backoff_secs = 5;
 
         let handshake = build_channel_handshake(channel_id);
-        let user_event = livestream_id.map(|ls_id| build_watch_user_event(channel_id, ls_id));
+        let mut user_event = livestream_id.map(|ls_id| build_watch_user_event(channel_id, ls_id));
         if socket.send(Message::Text(handshake.clone().into())).is_err()
             || socket.send(Message::Text(r#"{"type":"ping"}"#.into())).is_err()
             || user_event
@@ -229,7 +233,8 @@ fn run_ws_loop(
                 health: WatchHealth::Reconnecting,
                 detail: None,
             });
-            sleep_interruptible(Duration::from_secs(5), stop);
+            sleep_interruptible(jitter_secs(backoff_secs), stop);
+            backoff_secs = (backoff_secs * 2).min(60);
             continue;
         }
         if user_event.is_some() {
@@ -238,13 +243,18 @@ fn run_ws_loop(
 
         let mut confirmed_active = false;
         let mut last_ping = Instant::now();
+        let mut last_pong = Instant::now();
         let mut last_handshake = Instant::now();
         let mut last_user_event = Instant::now();
         let mut last_points_poll: Option<Instant> = None;
         let mut last_live_check = Instant::now();
         let mut went_offline = false;
 
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
+            if last_pong.elapsed() >= PONG_TIMEOUT {
+                debug!(channel = %slug, "Kick WebSocket pong timeout, reconnecting");
+                break;
+            }
             if last_ping.elapsed() >= PING_INTERVAL {
                 if socket.send(Message::Text(r#"{"type":"ping"}"#.into())).is_err() {
                     break;
@@ -282,20 +292,27 @@ fn run_ws_loop(
                     });
                 }
             }
-            if stop_when_offline && last_live_check.elapsed() >= Duration::from_secs(180) {
+            if last_live_check.elapsed() >= Duration::from_secs(180) {
                 last_live_check = Instant::now();
-                if let Ok(m) = fetch_channel_meta(slug, &cookie, &bearer)
-                    && m.livestream_id.is_none()
-                {
-                    info!(channel = %slug, "Kick stream went offline, switching to fallback");
-                    went_offline = true;
-                    break;
+                if let Ok(m) = fetch_channel_meta(slug, &cookie, &bearer) {
+                    if m.livestream_id != livestream_id {
+                        livestream_id = m.livestream_id;
+                        user_event =
+                            livestream_id.map(|ls_id| build_watch_user_event(channel_id, ls_id));
+                    }
+                    if stop_when_offline && livestream_id.is_none() {
+                        info!(channel = %slug, "Kick stream went offline, switching to fallback");
+                        went_offline = true;
+                        break;
+                    }
                 }
             }
 
             match socket.read() {
                 Ok(Message::Text(txt)) => {
                     if is_pong_message(&txt) {
+                        last_pong = Instant::now();
+                        backoff_secs = 5;
                         debug!(channel = %slug, "Kick viewer WebSocket pong");
                         if !confirmed_active {
                             confirmed_active = true;
@@ -312,6 +329,8 @@ fn run_ws_loop(
                     }
                 }
                 Ok(Message::Pong(_)) => {
+                    last_pong = Instant::now();
+                    backoff_secs = 5;
                     if !confirmed_active {
                         confirmed_active = true;
                         info!(channel = %slug, "Kick watch-time presence active");
@@ -539,7 +558,8 @@ mod tests {
     #[test]
     fn builds_channel_handshake_json() {
         let raw = build_channel_handshake(4242);
-        let val: Value = serde_json::from_str(&raw).expect("valid JSON");
+        let val: Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
         assert_eq!(val.get("type").and_then(Value::as_str), Some("channel_handshake"));
         assert_eq!(
             val.pointer("/data/message/channelId").and_then(Value::as_u64),
@@ -550,7 +570,8 @@ mod tests {
     #[test]
     fn builds_watch_user_event_json() {
         let raw = build_watch_user_event(4242, 987654);
-        let val: Value = serde_json::from_str(&raw).expect("valid JSON");
+        let val: Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
         assert_eq!(val.get("type").and_then(Value::as_str), Some("user_event"));
         assert_eq!(
             val.pointer("/data/message/name").and_then(Value::as_str),

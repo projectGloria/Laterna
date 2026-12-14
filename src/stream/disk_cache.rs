@@ -5,13 +5,53 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 
-static RANGES_CACHE: Mutex<Option<HashMap<String, Vec<(f64, f64)>>>> = Mutex::new(None);
+type RangesMap = HashMap<String, Vec<(f64, f64)>>;
+
+static RANGES_CACHE: Mutex<Option<RangesMap>> = Mutex::new(None);
+/// Serializes `ranges.json` persistence and cache clears to prevent lost updates / clear races.
+static RANGES_IO_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
+
+/// Maximum persistent on-disk media cache size (2 GiB) before LRU eviction.
+const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Check cache budget every N segment writes.
+const EVICT_CHECK_INTERVAL: u64 = 64;
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    for attempt in 0..4 {
+        // SAFETY: Both pointers are valid null-terminated UTF-16 strings living for the call.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // Retry briefly on ERROR_SHARING_VIOLATION (32) or ERROR_ACCESS_DENIED (5).
+        if matches!(err.raw_os_error(), Some(5 | 32)) && attempt < 3 {
+            std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+            continue;
+        }
+        return Err(err);
+    }
+    Err(std::io::Error::last_os_error())
+}
 
 fn is_valid_video_id(id: &str) -> bool {
     !id.is_empty()
@@ -58,15 +98,73 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        // On Windows, rename fails if target already exists in some cases; remove & retry once.
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
+    if let Err(err) = replace_file_atomic(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
+}
+
+/// Removes orphaned `.tmp.*` files left behind by previous crashes.
+fn sweep_stale_tmp_in(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(sub) = fs::read_dir(&path) {
+                for f in sub.flatten() {
+                    if f.file_name().to_string_lossy().starts_with(".tmp.") {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
+        } else if entry.file_name().to_string_lossy().starts_with(".tmp.") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Evicts oldest video cache directories (excluding `keep_video_id`) until total size <= `max_bytes`.
+fn evict_if_over_budget(root: &Path, keep_video_id: &str, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf, SystemTime, u64)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = dir_size(&path);
+        total = total.saturating_add(size);
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        dirs.push((name, path, mtime, size));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    // Evict oldest directories first, never evicting the active video.
+    dirs.sort_by_key(|(_, _, mtime, _)| *mtime);
+    for (name, path, _, size) in dirs {
+        if total <= max_bytes {
+            break;
+        }
+        if name == keep_video_id {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+        if let Some(map) = RANGES_CACHE.lock().as_mut() {
+            map.remove(&name);
+        }
+        total = total.saturating_sub(size);
+    }
 }
 
 pub fn read_segment(video_id: &str, seg_key: &str) -> Option<Vec<u8>> {
@@ -90,10 +188,19 @@ fn write_segment_in(root: &Path, video_id: &str, seg_key: &str, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
+    if !TMP_SWEPT.swap(true, Ordering::AcqRel) {
+        sweep_stale_tmp_in(root);
+    }
     let Some(path) = segment_path_in(root, video_id, seg_key) else {
         return;
     };
-    let _ = atomic_write(&path, bytes);
+    if atomic_write(&path, bytes).is_ok()
+        && WRITE_COUNT
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(EVICT_CHECK_INTERVAL)
+    {
+        evict_if_over_budget(root, video_id, MAX_CACHE_BYTES);
+    }
 }
 
 fn merge_ranges(existing: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
@@ -165,6 +272,7 @@ fn record_time_range_in(root: &Path, video_id: &str, start: f64, end: f64) {
     if !is_valid_video_id(video_id) || !start.is_finite() || !end.is_finite() || end <= start {
         return;
     }
+    let _io_guard = RANGES_IO_LOCK.lock();
     let updated = {
         let mut guard = RANGES_CACHE.lock();
         let map = guard.get_or_insert_with(HashMap::new);
@@ -236,6 +344,7 @@ pub fn clear_video_cache(video_id: &str) {
 }
 
 fn clear_video_cache_in(root: &Path, video_id: &str) {
+    let _io_guard = RANGES_IO_LOCK.lock();
     if let Some(dir) = video_dir_in(root, video_id) {
         let _ = fs::remove_dir_all(dir);
     }
@@ -252,6 +361,7 @@ pub fn clear_all_cache() {
 }
 
 fn clear_all_cache_in(root: &Path) {
+    let _io_guard = RANGES_IO_LOCK.lock();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let path = entry.path();

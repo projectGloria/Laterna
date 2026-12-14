@@ -138,6 +138,14 @@ impl Thumbnailer {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.requests = None;
+        // Drain any unread `Outcome::Ready(wake)` so we can wake `wait_for_frame` immediately.
+        if let Some(inbox) = &self.inbox {
+            for outcome in inbox.drain() {
+                if let Outcome::Ready(wake) = outcome {
+                    self.wake.replace(Some(wake));
+                }
+            }
+        }
         // Ends a wait for a frame early.
         if let Some(wake) = self.wake.take() {
             wake.wake();
@@ -150,6 +158,12 @@ impl Thumbnailer {
         {
             error!("the thumbnail thread panicked");
         }
+    }
+}
+
+impl Drop for Thumbnailer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -282,6 +296,7 @@ impl Worker<'_> {
                     loaded
                 };
                 if !ready || !mpv.wait_for_frame(self.stop) {
+                    self.loaded = None;
                     return Vec::new();
                 }
                 mpv.screenshot()
@@ -395,6 +410,7 @@ impl HiddenMpv {
             (c"sid", c"no"),
             (c"pause", c"yes"),
             (c"idle", c"yes"),
+            (c"keep-open", c"yes"),
             (c"hwdec", c"no"),
             (c"ytdl", c"no"),
             (c"config", c"no"),
@@ -509,15 +525,17 @@ impl HiddenMpv {
                 ffi::MPV_EVENT_PLAYBACK_RESTART => return true,
                 ffi::MPV_EVENT_SHUTDOWN => return false,
                 // The previous file ends with another reason when it is replaced.
-                ffi::MPV_EVENT_END_FILE => {
-                    if let Some((ffi::MPV_END_FILE_REASON_ERROR, error)) = reason {
+                ffi::MPV_EVENT_END_FILE => match reason {
+                    Some((ffi::MPV_END_FILE_REASON_ERROR, error)) => {
                         warn!(
                             "could not open the preview source: {}",
                             self.error_text(error)
                         );
                         return false;
                     }
-                }
+                    Some((ffi::MPV_END_FILE_REASON_EOF, _)) => return false,
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -559,6 +577,12 @@ unsafe fn read_frame(node: &ffi::MpvNode) -> Option<Frame> {
     let (keys, values) = unsafe {
         let list = node.u.list.as_ref()?;
         let num = usize::try_from(list.num).ok()?;
+        if num == 0 {
+            return None;
+        }
+        if list.keys.is_null() || list.values.is_null() {
+            return None;
+        }
         (
             std::slice::from_raw_parts(list.keys, num),
             std::slice::from_raw_parts(list.values, num),
@@ -578,6 +602,9 @@ unsafe fn read_frame(node: &ffi::MpvNode) -> Option<Frame> {
                 }
                 "data" if value.format == ffi::MPV_FORMAT_BYTE_ARRAY => {
                     let array = value.u.ba.as_ref()?;
+                    if array.data.is_null() || array.size == 0 {
+                        return None;
+                    }
                     data = Some(std::slice::from_raw_parts(
                         array.data.cast::<u8>(),
                         array.size,

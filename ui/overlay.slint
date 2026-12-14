@@ -839,6 +839,17 @@ export component OverlayWindow inherits Window {
             }
         }
         scroll-event(event) => {
+            if (root.menu-open
+                || root.history-open
+                || root.search-open
+                || root.channel-open
+                || root.saved-channels-open
+                || root.password-open
+                || root.edit-open
+                || root.accounts-open
+                || root.options-open) {
+                return accept;
+            }
             if (event.delta-y != 0) {
                 root.volume-scrolled(event.delta-y);
                 return accept;
@@ -931,7 +942,7 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
-                visible: root.owner-name != "";
+                visible: !root.intro-mode && root.owner-name != "";
                 x: top.title-x + 1px;
                 y: top.owner-y + 1px;
                 width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
@@ -945,7 +956,7 @@ export component OverlayWindow inherits Window {
             }
 
             Text {
-                visible: root.owner-name != "";
+                visible: !root.intro-mode && root.owner-name != "";
                 x: top.title-x;
                 y: top.owner-y;
                 width: max(parent.width - parent.buttons-width - top.title-x - top.pad-x, 0px);
@@ -3836,7 +3847,11 @@ export component OverlayWindow inherits Window {
                                             options-card.drag-from = idx;
                                             options-card.drag-to = idx;
                                             options-card.drag-start-y = self.mouse-y;
-                                        } else if (ev.kind == PointerEventKind.up && options-card.drag-site == 0) {
+                                        } else if (ev.kind == PointerEventKind.cancel && options-card.drag-site == 0) {
+                                            options-card.drag-site = -1;
+                                            options-card.drag-from = -1;
+                                            options-card.drag-to = -1;
+                                        } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up && options-card.drag-site == 0) {
                                             if (options-card.drag-from >= 0 && options-card.drag-to >= 0 && options-card.drag-from != options-card.drag-to) {
                                                 root.options-reorder-channel(0, options-card.drag-from, options-card.drag-to);
                                             }
@@ -4034,7 +4049,11 @@ export component OverlayWindow inherits Window {
                                             options-card.drag-from = idx;
                                             options-card.drag-to = idx;
                                             options-card.drag-start-y = self.mouse-y;
-                                        } else if (ev.kind == PointerEventKind.up && options-card.drag-site == 1) {
+                                        } else if (ev.kind == PointerEventKind.cancel && options-card.drag-site == 1) {
+                                            options-card.drag-site = -1;
+                                            options-card.drag-from = -1;
+                                            options-card.drag-to = -1;
+                                        } else if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up && options-card.drag-site == 1) {
                                             if (options-card.drag-from >= 0 && options-card.drag-to >= 0 && options-card.drag-from != options-card.drag-to) {
                                                 root.options-reorder-channel(1, options-card.drag-from, options-card.drag-to);
                                             }

@@ -203,7 +203,8 @@ impl StoredAccount {
 
 /// Thread-safe global credential store backed by DPAPI-encrypted files.
 pub struct AuthStore {
-    accounts: RwLock<HashMap<Platform, StoredAccount>>,
+    accounts: RwLock<HashMap<Platform, (u64, StoredAccount)>>,
+    next_gen: std::sync::atomic::AtomicU64,
 }
 
 static GLOBAL_STORE: OnceLock<AuthStore> = OnceLock::new();
@@ -211,12 +212,37 @@ static GLOBAL_STORE: OnceLock<AuthStore> = OnceLock::new();
 pub fn global() -> &'static AuthStore {
     GLOBAL_STORE.get_or_init(|| AuthStore {
         accounts: RwLock::new(HashMap::new()),
+        next_gen: std::sync::atomic::AtomicU64::new(1),
     })
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 impl AuthStore {
     /// Loads all saved DPAPI-encrypted account files from `%LOCALAPPDATA%\Laterna\auth`.
     pub fn load_all(&self) {
+        cookies::cleanup_stale_temp_files();
         let Some(dir) = auth_dir() else {
             return;
         };
@@ -226,14 +252,16 @@ impl AuthStore {
             let Ok(cipher) = std::fs::read(&path) else {
                 continue;
             };
-            let plain = match dpapi::unprotect(&cipher) {
+            let mut plain = match dpapi::unprotect(&cipher) {
                 Ok(plain) => plain,
                 Err(err) => {
                     warn!(platform = platform.slug(), %err, "could not decrypt stored account");
                     continue;
                 }
             };
-            match StoredAccount::from_json_bytes(&plain) {
+            let parsed = StoredAccount::from_json_bytes(&plain);
+            zeroize_bytes(&mut plain);
+            match parsed {
                 Ok(account) => {
                     info!(
                         platform = platform.slug(),
@@ -241,7 +269,10 @@ impl AuthStore {
                         cookies = account.cookies.len(),
                         "loaded stored account"
                     );
-                    loaded.insert(platform, account);
+                    let session_gen = self
+                        .next_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    loaded.insert(platform, (session_gen, account));
                 }
                 Err(err) => {
                     warn!(platform = platform.slug(), %err, "could not parse stored account");
@@ -255,75 +286,92 @@ impl AuthStore {
         self.accounts.read().contains_key(&platform)
     }
 
+    pub fn session_gen(&self, platform: Platform) -> Option<u64> {
+        self.accounts.read().get(&platform).map(|(g, _)| *g)
+    }
+
     pub fn username(&self, platform: Platform) -> Option<String> {
         self.accounts
             .read()
             .get(&platform)
-            .and_then(|a| a.username.clone())
+            .and_then(|(_, a)| a.username.clone())
     }
 
     pub fn avatar_url(&self, platform: Platform) -> Option<String> {
         self.accounts
             .read()
             .get(&platform)
-            .and_then(|a| a.avatar_url.clone())
+            .and_then(|(_, a)| a.avatar_url.clone())
     }
 
     pub fn update_profile(
         &self,
         platform: Platform,
+        expected_gen: u64,
         username: Option<String>,
         avatar_url: Option<String>,
     ) {
-        let updated = {
-            let mut guard = self.accounts.write();
-            let Some(acct) = guard.get_mut(&platform) else {
-                return;
-            };
-            let mut changed = false;
-            if let Some(u) = username.filter(|s| !s.is_empty())
-                && acct.username.as_deref() != Some(u.as_str())
-            {
-                acct.username = Some(u);
-                changed = true;
-            }
-            if let Some(a) = avatar_url.filter(|s| !s.is_empty())
-                && acct.avatar_url.as_deref() != Some(a.as_str())
-            {
-                acct.avatar_url = Some(a);
-                changed = true;
-            }
-            changed.then(|| acct.clone())
+        let mut guard = self.accounts.write();
+        let Some((session_gen, acct)) = guard.get_mut(&platform) else {
+            return;
         };
-        if let Some(acct) = updated {
-            let _ = self.save_account(acct);
+        if *session_gen != expected_gen {
+            return;
+        }
+        let mut changed = false;
+        if let Some(u) = username.filter(|s| !s.is_empty())
+            && acct.username.as_deref() != Some(u.as_str())
+        {
+            acct.username = Some(u);
+            changed = true;
+        }
+        if let Some(a) = avatar_url.filter(|s| !s.is_empty())
+            && acct.avatar_url.as_deref() != Some(a.as_str())
+        {
+            acct.avatar_url = Some(a);
+            changed = true;
+        }
+        if changed {
+            let _ = Self::persist_account(acct);
         }
     }
 
     pub fn cookie_header(&self, platform: Platform) -> Option<String> {
+        let now = now_unix_secs();
         let guard = self.accounts.read();
-        let account = guard.get(&platform)?;
-        let header = cookies::to_cookie_header(&account.cookies);
+        let (_, account) = guard.get(&platform)?;
+        let active: Vec<StoredCookie> = account
+            .cookies
+            .iter()
+            .filter(|c| !cookies::is_expired(c, now))
+            .cloned()
+            .collect();
+        let header = cookies::to_cookie_header(&active);
         (!header.is_empty()).then_some(header)
     }
 
     pub fn cookie_value(&self, platform: Platform, name: &str) -> Option<String> {
+        let now = now_unix_secs();
         let guard = self.accounts.read();
-        let account = guard.get(&platform)?;
+        let (_, account) = guard.get(&platform)?;
         account
             .cookies
             .iter()
-            .find(|c| c.name == name)
+            .find(|c| c.name == name && !cookies::is_expired(c, now))
             .map(|c| c.value.clone())
     }
 
     pub fn cookie_header_for_domain(&self, platform: Platform, domain_suffix: &str) -> Option<String> {
+        let now = now_unix_secs();
         let guard = self.accounts.read();
-        let account = guard.get(&platform)?;
+        let (_, account) = guard.get(&platform)?;
         let suffix = domain_suffix.to_ascii_lowercase();
         let mut seen = HashSet::new();
         let mut filtered = Vec::new();
         for c in &account.cookies {
+            if cookies::is_expired(c, now) {
+                continue;
+            }
             let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
             if (dom == suffix || dom.ends_with(&format!(".{suffix}")))
                 && seen.insert(c.name.as_str())
@@ -341,20 +389,26 @@ impl AuthStore {
         name: &str,
         domain_suffix: &str,
     ) -> Option<String> {
+        let now = now_unix_secs();
         let guard = self.accounts.read();
-        let account = guard.get(&platform)?;
+        let (_, account) = guard.get(&platform)?;
         let suffix = domain_suffix.to_ascii_lowercase();
         account
             .cookies
             .iter()
             .find(|c| {
-                if c.name != name {
+                if c.name != name || cookies::is_expired(c, now) {
                     return false;
                 }
                 let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
                 dom == suffix || dom.ends_with(&format!(".{suffix}"))
             })
-            .or_else(|| account.cookies.iter().find(|c| c.name == name))
+            .or_else(|| {
+                account
+                    .cookies
+                    .iter()
+                    .find(|c| c.name == name && !cookies::is_expired(c, now))
+            })
             .map(|c| c.value.clone())
     }
 
@@ -362,13 +416,20 @@ impl AuthStore {
         self.accounts
             .read()
             .get(&platform)
-            .and_then(|a| a.user_agent.clone())
+            .and_then(|(_, a)| a.user_agent.clone())
     }
 
     pub fn temp_cookie_file(&self, platform: Platform) -> Option<TempCookieFile> {
+        let now = now_unix_secs();
         let guard = self.accounts.read();
-        let account = guard.get(&platform)?;
-        match TempCookieFile::write(platform.slug(), &account.cookies) {
+        let (_, account) = guard.get(&platform)?;
+        let active: Vec<StoredCookie> = account
+            .cookies
+            .iter()
+            .filter(|c| !cookies::is_expired(c, now))
+            .cloned()
+            .collect();
+        match TempCookieFile::write(platform.slug(), &active) {
             Ok(file) => Some(file),
             Err(err) => {
                 warn!(platform = platform.slug(), %err, "failed to write temp cookie file");
@@ -377,15 +438,22 @@ impl AuthStore {
         }
     }
 
-    pub fn save_account(&self, account: StoredAccount) -> Result<(), String> {
+    fn persist_account(account: &StoredAccount) -> Result<(), String> {
         let dir = auth_dir().ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
         std::fs::create_dir_all(&dir)
             .map_err(|err| format!("could not create auth directory: {err}"))?;
-        let plain = account.to_json_bytes()?;
-        let cipher = dpapi::protect(&plain)?;
+        let mut plain = account.to_json_bytes()?;
+        let cipher = dpapi::protect(&plain);
+        zeroize_bytes(&mut plain);
+        let cipher = cipher?;
         let path = dir.join(format!("{}.bin", account.platform.slug()));
-        std::fs::write(&path, cipher)
+        write_atomic(&path, &cipher)
             .map_err(|err| format!("could not write account file: {err}"))?;
+        Ok(())
+    }
+
+    pub fn save_account(&self, account: StoredAccount) -> Result<(), String> {
+        Self::persist_account(&account)?;
         let platform = account.platform;
         info!(
             platform = platform.slug(),
@@ -393,7 +461,10 @@ impl AuthStore {
             cookies = account.cookies.len(),
             "saved account"
         );
-        self.accounts.write().insert(platform, account);
+        let session_gen = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.accounts.write().insert(platform, (session_gen, account));
         Ok(())
     }
 
@@ -490,21 +561,32 @@ impl AuthController {
     }
 
     pub fn fetch_profile(&self, platform: Platform) {
-        if !global().is_signed_in(platform) {
+        let Some(expected_gen) = global().session_gen(platform) else {
             return;
-        }
+        };
         let outbox = self.outbox.clone();
         let _ = std::thread::Builder::new()
             .name(format!("profile-{}", platform.slug()))
             .spawn(move || {
                 let (username, avatar_url) = fetch_platform_profile(platform);
+                if global().session_gen(platform) != Some(expected_gen) {
+                    return;
+                }
                 if username.is_some() || avatar_url.is_some() {
-                    global().update_profile(platform, username.clone(), avatar_url.clone());
+                    global().update_profile(
+                        platform,
+                        expected_gen,
+                        username.clone(),
+                        avatar_url.clone(),
+                    );
                 }
                 let final_avatar_url = avatar_url.or_else(|| global().avatar_url(platform));
                 let avatar = final_avatar_url
                     .as_deref()
                     .and_then(download_and_decode_user_avatar);
+                if global().session_gen(platform) != Some(expected_gen) {
+                    return;
+                }
                 outbox.send(AuthEvent::ProfileLoaded {
                     platform,
                     avatar,

@@ -460,7 +460,9 @@ impl Hud {
     }
 
     pub fn update_history_item(&self, index: usize, item: HistoryItem) {
-        if let Some(model) = self.history_model.borrow().as_ref() {
+        if let Some(model) = self.history_model.borrow().as_ref()
+            && index < slint::Model::row_count(model.as_ref())
+        {
             slint::Model::set_row_data(model.as_ref(), index, item);
         }
     }
@@ -548,34 +550,43 @@ impl Hud {
             component.set_any_badge_connecting(any_connecting);
             let model = Rc::new(VecModel::from(items));
             component.set_user_badges(ModelRc::from(model));
-            if any_connecting {
-                if !self.connecting_pulse_timer.running() {
-                    let started = Instant::now();
-                    let weak = self.component.clone();
-                    let timer = Rc::clone(&self.connecting_pulse_timer);
-                    self.connecting_pulse_timer.start(
-                        TimerMode::Repeated,
-                        Duration::from_millis(33),
-                        move || {
-                            let Some(component) = weak.upgrade() else {
-                                timer.stop();
-                                return;
-                            };
-                            let pulse = 0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
-                            component.set_connecting_pulse(pulse);
-                        },
-                    );
-                }
-            } else {
-                self.connecting_pulse_timer.stop();
-                component.set_connecting_pulse(1.0);
-            }
+            self.sync_connecting_pulse(&component, any_connecting);
         }
     }
 
     pub fn set_badges_minimal(&self, minimal: bool) {
         if let Some(component) = self.component.upgrade() {
             component.set_badges_minimal(minimal);
+            let any_connecting = component.get_any_badge_connecting();
+            self.sync_connecting_pulse(&component, any_connecting);
+        }
+    }
+
+    fn sync_connecting_pulse(&self, component: &OverlayWindow, any_connecting: bool) {
+        if any_connecting && component.get_badges_minimal() {
+            if !self.connecting_pulse_timer.running() {
+                let started = Instant::now();
+                let weak = self.component.clone();
+                let timer = Rc::downgrade(&self.connecting_pulse_timer);
+                self.connecting_pulse_timer.start(
+                    TimerMode::Repeated,
+                    Duration::from_millis(33),
+                    move || {
+                        let Some(component) = weak.upgrade() else {
+                            if let Some(t) = timer.upgrade() {
+                                t.stop();
+                            }
+                            return;
+                        };
+                        let pulse =
+                            0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
+                        component.set_connecting_pulse(pulse);
+                    },
+                );
+            }
+        } else {
+            self.connecting_pulse_timer.stop();
+            component.set_connecting_pulse(1.0);
         }
     }
 
@@ -587,11 +598,13 @@ impl Hud {
         component.set_badge_reveal_progress(0.01);
         component.set_badge_pulse(0.0);
         let weak = self.component.clone();
-        let timer = Rc::clone(&self.badge_reveal_timer);
+        let timer = Rc::downgrade(&self.badge_reveal_timer);
         self.badge_reveal_timer
             .start(TimerMode::Repeated, INDICATOR_FRAME, move || {
                 let Some(component) = weak.upgrade() else {
-                    timer.stop();
+                    if let Some(t) = timer.upgrade() {
+                        t.stop();
+                    }
                     return;
                 };
                 let elapsed = started.elapsed().as_secs_f32();
@@ -599,7 +612,9 @@ impl Hud {
                 if elapsed >= 5.0 {
                     component.set_badge_reveal_progress(0.0);
                     component.set_badge_pulse(0.0);
-                    timer.stop();
+                    if let Some(t) = timer.upgrade() {
+                        t.stop();
+                    }
                     return;
                 }
                 let progress = if elapsed < 0.30 {
@@ -773,7 +788,9 @@ impl Hud {
     }
 
     pub fn update_channel_item(&self, index: usize, item: HistoryItem) {
-        if let Some(model) = self.channel_model.borrow().as_ref() {
+        if let Some(model) = self.channel_model.borrow().as_ref()
+            && index < slint::Model::row_count(model.as_ref())
+        {
             slint::Model::set_row_data(model.as_ref(), index, item);
         }
     }
@@ -903,12 +920,17 @@ impl Hud {
         let Some(component) = self.component.upgrade() else {
             return;
         };
-        // Not in the middle of dragging the seekbar or the window, nor while a popup is open.
+        // Not in the middle of dragging the seekbar or the window, nor while any popup/modal is open.
         if component.get_pressed()
             || component.get_menu_open()
             || component.get_history_open()
-            || component.get_accounts_open()
+            || component.get_search_open()
+            || component.get_channel_open()
             || component.get_saved_channels_open()
+            || component.get_password_open()
+            || component.get_edit_open()
+            || component.get_accounts_open()
+            || component.get_options_open()
         {
             return;
         }

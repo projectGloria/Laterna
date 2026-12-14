@@ -196,6 +196,8 @@ fn points_thread(
         }
     };
     runtime.block_on(serve(cmds, outbox, initial_enabled));
+    // Don't block app shutdown waiting for stalled `spawn_blocking` probes.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     debug!("points watcher thread finished");
 }
 
@@ -385,7 +387,15 @@ async fn serve(
                             if let Some(task) = slot.task.take() {
                                 task.abort();
                             }
-                            if enabled && !candidates.is_empty() {
+                            if candidates.is_empty() {
+                                slots.remove(&site);
+                                outbox.send(PointsEvent::Health {
+                                    site,
+                                    channel: String::new(),
+                                    health: WatchHealth::Offline,
+                                    detail: None,
+                                });
+                            } else if enabled {
                                 slot.task =
                                     spawn_auto_watch(site, candidates, std::rc::Rc::clone(&outbox));
                             }
@@ -437,6 +447,7 @@ async fn run_auto_watch(
     candidates: Vec<String>,
     outbox: std::rc::Rc<Outbox<PointsEvent>>,
 ) {
+    let mut fast_fail_backoff_secs: u64 = 5;
     loop {
         outbox.send(PointsEvent::Health {
             site,
@@ -474,6 +485,7 @@ async fn run_auto_watch(
                 site,
                 channel: channel.clone(),
             });
+            let started = std::time::Instant::now();
             let reason = match site {
                 Site::Twitch => twitch::run_watch(channel, std::rc::Rc::clone(&outbox), true).await,
                 Site::Kick => {
@@ -485,7 +497,21 @@ async fn run_auto_watch(
             if reason == WatchStopReason::AuthError {
                 return;
             }
-            // Stream went offline: immediately re-scan candidates in priority order.
+            if started.elapsed() < std::time::Duration::from_secs(15) {
+                // Guard against tight API/notification storms when a live channel fails
+                // immediately (e.g. transient Cloudflare 403 on metadata fetch).
+                let jitter = {
+                    use rand::Rng;
+                    rand::rng().random_range(0..=3)
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    fast_fail_backoff_secs + jitter,
+                ))
+                .await;
+                fast_fail_backoff_secs = (fast_fail_backoff_secs * 2).min(60);
+            } else {
+                fast_fail_backoff_secs = 5;
+            }
             continue;
         }
 

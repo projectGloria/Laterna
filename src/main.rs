@@ -211,6 +211,8 @@ fn run(api: MpvApi) -> ExitCode {
         Err(err) => {
             error!(%err, "could not create the window");
             show_startup_error(&format!("Could not create the window:\n{err}"));
+            storage.close();
+            storage_thread.join();
             return ExitCode::FAILURE;
         }
     };
@@ -575,6 +577,9 @@ fn run(api: MpvApi) -> ExitCode {
         Ok(overlay) => overlay,
         Err(err) => {
             error!(%err, "could not set up the overlay");
+            show_startup_error(&format!("Could not set up the overlay:\n{err}"));
+            storage.close();
+            storage_thread.join();
             return ExitCode::FAILURE;
         }
     };
@@ -633,6 +638,9 @@ fn run(api: MpvApi) -> ExitCode {
             Ok(player) => app.player.get_or_init(|| player),
             Err(err) => {
                 error!(%err, "could not start the mpv thread");
+                show_startup_error(&format!("Could not start the video player:\n{err}"));
+                storage.close();
+                storage_thread.join();
                 return ExitCode::FAILURE;
             }
         };
@@ -1044,6 +1052,7 @@ impl App {
                 }
             }
             HostEvent::OpenFile(path) => self.open_file(path),
+            HostEvent::ImagePicked(path) => self.apply_picked_thumb(path),
             HostEvent::Paste => self.paste(host),
             HostEvent::ToggleHistory => self.toggle_history(false),
             HostEvent::ToggleSearch => self.toggle_search(),
@@ -1241,6 +1250,7 @@ impl App {
                     self.playback.set(playback);
                     if let Some(overlay) = self.overlay.get() {
                         if loaded {
+                            self.stream_fallback_tried.set(false);
                             let is_loading_stream = matches!(
                                 *self.pending_link.borrow(),
                                 Some(PendingLink::LoadingStream { .. })
@@ -1262,6 +1272,7 @@ impl App {
                             overlay.hud().hide_resumed();
                             overlay.hud().set_site(stream::Site::None);
                             overlay.hud().clear_owner();
+                            self.flush_watch_time();
                             self.watch_states.borrow_mut().retain(|_, st| st.pinned);
                             self.update_user_badges();
                             if let Some(points) = self.points.borrow().as_ref() {
@@ -1448,11 +1459,12 @@ impl App {
                         }
                         self.toast(&format!("Could not open stream: {reason}"), ERROR_TOAST);
                     } else {
-                        let recover = self
-                            .stream
-                            .borrow()
-                            .as_ref()
-                            .map(|s| (s.info.page_url.clone(), s.info.source, s.info.is_live));
+                        let recover = self.pending_link.borrow().is_none().then(|| {
+                            self.stream
+                                .borrow()
+                                .as_ref()
+                                .map(|s| (s.info.page_url.clone(), s.info.source, s.info.is_live))
+                        }).flatten();
                         if let Some((page_url, source, is_live)) = recover
                             && !self.stream_fallback_tried.replace(true)
                         {
@@ -1537,6 +1549,9 @@ impl App {
             resolver.cancel();
         }
         self.pending_link.take();
+        self.stream.borrow_mut().take();
+        self.stream_fallback_tried.set(false);
+        self.stream_recover_start.set(None);
         self.intro_active.set(false);
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_intro_mode(false);
@@ -1583,6 +1598,10 @@ impl App {
             }
         } else {
             self.pending_link.take();
+            self.intro_active.set(false);
+            if let Some(overlay) = self.overlay.get() {
+                overlay.hud().set_intro_mode(false);
+            }
             // Without the net thread, mpv may still manage a direct link.
             self.send(PlayerCommand::LoadFile(url));
         }
@@ -1628,7 +1647,9 @@ impl App {
                         .take()
                         .map(|pending| pending.into_parts().0)
                         .unwrap_or_else(|| stream::Site::from_url(&resolved.url));
+                    self.intro_active.set(false);
                     if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_intro_mode(false);
                         overlay
                             .hud()
                             .show_loading_failed(site, &site.failed_label(&resolved.url));
@@ -1803,6 +1824,7 @@ impl App {
             overlay.hud().set_site(stream::Site::from_url(path));
         }
         if !stream::is_link(path) {
+            self.flush_watch_time();
             self.watch_states.borrow_mut().retain(|_, st| st.pinned);
             if let Some(points) = self.points.borrow().as_ref() {
                 points.stop_unpinned();
@@ -2168,10 +2190,13 @@ impl App {
                         .filter(|p| p.is_file())
                         .and_then(|p| slint::Image::load_from_path(&p).ok())
                         .inspect(|img| {
+                            if thumb_cache.len() >= 200 {
+                                thumb_cache.clear();
+                            }
                             thumb_cache.insert(entry.path.clone(), img.clone());
                         })
                 });
-                format_history_item(entry, now, thumb)
+                format_history_item_with_cache(entry, now, thumb, false)
             })
             .collect();
         drop(thumb_cache);
@@ -2266,7 +2291,7 @@ impl App {
             return Some(image.clone());
         }
         let cached = self.storage.get()?.cached_image(&key)?;
-        let image = rgba_to_slint_image(cached.width, cached.height, &cached.rgba);
+        let image = rgba_to_slint_image(cached.width, cached.height, &cached.rgba)?;
         self.channel_avatars.borrow_mut().insert(key, image.clone());
         Some(image)
     }
@@ -2386,11 +2411,12 @@ impl App {
         }
         if let Some((width, height, rgba)) = profile.avatar {
             let key = format!("channel:youtube:{}", profile.id);
-            let image = rgba_to_slint_image(width, height, &rgba);
-            if let Some(storage) = self.storage.get() {
-                storage.save_cached_image(&key, width, height, rgba);
+            if let Some(image) = rgba_to_slint_image(width, height, &rgba) {
+                if let Some(storage) = self.storage.get() {
+                    storage.save_cached_image(&key, width, height, rgba);
+                }
+                self.channel_avatars.borrow_mut().insert(key, image);
             }
-            self.channel_avatars.borrow_mut().insert(key, image);
         }
         let channel = SavedChannel {
             reference,
@@ -2562,7 +2588,7 @@ impl App {
         if let Some(overlay) = self.overlay.get() {
             let avatar_img = cached_avatar
                 .as_ref()
-                .map(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
+                .and_then(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
             if let Some(name) = display_name.as_deref() {
                 overlay.hud().set_owner(name, avatar_img);
             } else if avatar_img.is_some() {
@@ -2637,7 +2663,7 @@ impl App {
     }
 
     fn adjust_buffer_forward(&self, delta: i32) {
-        let next = (self.buffer_forward_secs.get() as i32 + delta).clamp(15, 300) as u32;
+        let next = (self.buffer_forward_secs.get() as i32 + delta).clamp(5, 300) as u32;
         self.buffer_forward_secs.set(next);
         if let Some(storage) = self.storage.get() {
             storage.set_preference(core::mpv::BUFFER_FORWARD_KEY, next.to_string());
@@ -2653,7 +2679,7 @@ impl App {
     }
 
     fn adjust_buffer_backward(&self, delta: i32) {
-        let next = (self.buffer_backward_secs.get() as i32 + delta).clamp(0, 180) as u32;
+        let next = (self.buffer_backward_secs.get() as i32 + delta).clamp(0, 300) as u32;
         self.buffer_backward_secs.set(next);
         if let Some(storage) = self.storage.get() {
             storage.set_preference(core::mpv::BUFFER_BACKWARD_KEY, next.to_string());
@@ -2828,8 +2854,8 @@ impl App {
         }
         if let Some(storage) = self.storage.get()
             && let Some(cached) = storage.cached_image(&key)
+            && let Some(img) = rgba_to_slint_image(cached.width, cached.height, &cached.rgba)
         {
-            let img = rgba_to_slint_image(cached.width, cached.height, &cached.rgba);
             self.channel_avatars.borrow_mut().insert(key, img.clone());
             return Some(img);
         }
@@ -2938,13 +2964,19 @@ impl App {
             ui::hud::format_watch_duration(lifetime_total_secs),
         ));
 
+        let stats_map: HashMap<(i32, String), (u32, u64)> = all_records
+            .iter()
+            .map(|r| ((r.site_id, r.channel.to_ascii_lowercase()), (r.total_points, r.watch_secs)))
+            .collect();
         let twitch_rows: Vec<WatchChannelRow> = self
             .twitch_watch_order
             .borrow()
             .iter()
             .map(|ch| {
-                let (pts, watch_secs) =
-                    storage.map_or((0, 0), |s| s.channel_stats(stream::Site::Twitch.id(), ch));
+                let (pts, watch_secs) = stats_map
+                    .get(&(stream::Site::Twitch.id(), ch.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or((0, 0));
                 self.build_watch_channel_row(stream::Site::Twitch, ch, pts, watch_secs)
             })
             .collect();
@@ -2953,8 +2985,10 @@ impl App {
             .borrow()
             .iter()
             .map(|ch| {
-                let (pts, watch_secs) =
-                    storage.map_or((0, 0), |s| s.channel_stats(stream::Site::Kick.id(), ch));
+                let (pts, watch_secs) = stats_map
+                    .get(&(stream::Site::Kick.id(), ch.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or((0, 0));
                 self.build_watch_channel_row(stream::Site::Kick, ch, pts, watch_secs)
             })
             .collect();
@@ -3088,6 +3122,7 @@ impl App {
             return;
         };
         if auth::global().is_signed_in(platform) {
+            self.flush_watch_time();
             if let Some(points) = self.points.borrow().as_ref() {
                 points.stop_site(platform.site());
             }
@@ -3125,6 +3160,7 @@ impl App {
         }
         let site = platform.site();
         let currently_playing = self.active_live_target().is_some_and(|(p, _)| p == platform);
+        self.flush_watch_time();
         let next_pinned = {
             let mut states = self.watch_states.borrow_mut();
             let Some(st) = states.get_mut(&platform) else {
@@ -3250,16 +3286,17 @@ impl App {
                     );
                 }
                 AuthEvent::ProfileLoaded { platform, avatar } => {
-                    if let Some((w, h, raw)) = avatar {
+                    if let Some((w, h, raw)) = avatar
+                        && let Some(img) = rgba_to_slint_image(w, h, &raw)
+                    {
                         if let Some(storage) = self.storage.get() {
                             storage.save_cached_image(
                                 &format!("user:{}", platform.slug()),
                                 w,
                                 h,
-                                raw.clone(),
+                                raw,
                             );
                         }
-                        let img = rgba_to_slint_image(w, h, &raw);
                         self.user_avatars.borrow_mut().insert(platform, img);
                     }
                 }
@@ -3280,7 +3317,10 @@ impl App {
         for event in events {
             match event {
                 PointsEvent::AutoStarted { site, channel } => {
-                    if let Some(platform) = Platform::from_site(site) {
+                    if let Some(platform) = Platform::from_site(site)
+                        && auth::global().is_signed_in(platform)
+                    {
+                        self.flush_watch_time();
                         {
                             let mut states = self.watch_states.borrow_mut();
                             states.insert(
@@ -3320,49 +3360,53 @@ impl App {
                     channel,
                     balance,
                 } => {
-                    if let Some(platform) = Platform::from_site(site) {
-                        {
+                    if let Some(platform) = Platform::from_site(site)
+                        && auth::global().is_signed_in(platform)
+                    {
+                        let matched = {
                             let mut states = self.watch_states.borrow_mut();
-                            let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
-                                channel: channel.clone(),
-                                balance: None,
-                                initial_balance: None,
-                                earned: 0,
-                                persisted_earned: 0,
-                                persisted_watch_secs: 0,
-                                health: None,
-                                pinned: false,
-                                started_at: Instant::now(),
-                            });
-                            if entry.initial_balance.is_none() {
-                                entry.initial_balance = Some(balance);
-                            }
-                            if let Some(init) = entry.initial_balance {
-                                entry.earned = entry.earned.max(balance.saturating_sub(init));
-                            }
-                            entry.balance = Some(balance);
-                            if entry.earned > entry.persisted_earned
-                                && !entry.channel.is_empty()
-                                && let Some(storage) = self.storage.get()
+                            if let Some(entry) = states.get_mut(&platform)
+                                && (entry.channel.is_empty()
+                                    || entry.channel.eq_ignore_ascii_case(&channel))
                             {
-                                let delta = entry.earned - entry.persisted_earned;
-                                entry.persisted_earned = entry.earned;
-                                storage.add_channel_points(site.id(), &entry.channel, delta);
+                                if entry.channel.is_empty() && !channel.is_empty() {
+                                    entry.channel = channel.clone();
+                                }
+                                if entry.initial_balance.is_none() {
+                                    entry.initial_balance = Some(balance);
+                                }
+                                if let Some(init) = entry.initial_balance {
+                                    entry.earned = entry.earned.max(balance.saturating_sub(init));
+                                }
+                                entry.balance = Some(balance);
+                                if entry.earned > entry.persisted_earned
+                                    && !entry.channel.is_empty()
+                                    && let Some(storage) = self.storage.get()
+                                {
+                                    let delta = entry.earned - entry.persisted_earned;
+                                    entry.persisted_earned = entry.earned;
+                                    storage.add_channel_points(site.id(), &entry.channel, delta);
+                                }
+                                if entry.earned > 0 && !entry.channel.is_empty() {
+                                    let mut sess = self.session_earned.borrow_mut();
+                                    let prev = sess
+                                        .entry((platform, entry.channel.to_ascii_lowercase()))
+                                        .or_insert(0);
+                                    *prev = (*prev).max(entry.earned);
+                                }
+                                true
+                            } else {
+                                false
                             }
-                            if entry.earned > 0 && !entry.channel.is_empty() {
-                                let mut sess = self.session_earned.borrow_mut();
-                                let prev = sess
-                                    .entry((platform, entry.channel.to_ascii_lowercase()))
-                                    .or_insert(0);
-                                *prev = (*prev).max(entry.earned);
+                        };
+                        if matched {
+                            self.refresh_session_points_hud();
+                            if matches!(*self.modal.borrow(), ActiveModal::Options) {
+                                self.refresh_options_lists();
                             }
-                        }
-                        self.refresh_session_points_hud();
-                        if matches!(*self.modal.borrow(), ActiveModal::Options) {
-                            self.refresh_options_lists();
+                            self.update_user_badges();
                         }
                     }
-                    self.update_user_badges();
                 }
                 PointsEvent::Health {
                     site,
@@ -3372,49 +3416,50 @@ impl App {
                 } => {
                     let mut auth_error_new = false;
                     let mut became_active = false;
-                    if let Some(platform) = Platform::from_site(site) {
+                    let mut matched = false;
+                    if let Some(platform) = Platform::from_site(site)
+                        && auth::global().is_signed_in(platform)
+                    {
                         let mut states = self.watch_states.borrow_mut();
-                        let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
-                            channel: channel.clone(),
-                            balance: None,
-                            initial_balance: None,
-                            earned: 0,
-                            persisted_earned: 0,
-                            persisted_watch_secs: 0,
-                            health: None,
-                            pinned: false,
-                            started_at: Instant::now(),
-                        });
-                        if !channel.is_empty() {
-                            entry.channel = channel.clone();
+                        if let Some(entry) = states.get_mut(&platform)
+                            && (channel.is_empty()
+                                || entry.channel.is_empty()
+                                || entry.channel.eq_ignore_ascii_case(&channel))
+                        {
+                            if entry.channel.is_empty() && !channel.is_empty() {
+                                entry.channel = channel.clone();
+                            }
+                            let prev = entry.health.replace(health);
+                            auth_error_new = health == WatchHealth::AuthError
+                                && prev != Some(WatchHealth::AuthError);
+                            became_active =
+                                health == WatchHealth::Active && prev != Some(WatchHealth::Active);
+                            matched = true;
                         }
-                        let prev = entry.health.replace(health);
-                        auth_error_new =
-                            health == WatchHealth::AuthError && prev != Some(WatchHealth::AuthError);
-                        became_active =
-                            health == WatchHealth::Active && prev != Some(WatchHealth::Active);
                     }
-                    self.refresh_session_points_hud();
-                    self.update_user_badges();
-                    if became_active && let Some(overlay) = self.overlay.get() {
-                        overlay.hud().trigger_badge_reveal();
-                    }
-                    if auth_error_new {
-                        let site_name = match site {
-                            stream::Site::Twitch => "Twitch",
-                            stream::Site::Kick => "Kick",
-                            _ => "Stream",
-                        };
-                        let suffix = detail
-                            .as_deref()
-                            .map(|d| format!(" ({d})"))
-                            .unwrap_or_default();
-                        self.toast(
-                            &format!(
-                                "{site_name}: Session expired{suffix} — press Ctrl+U to sign in again"
-                            ),
-                            ERROR_TOAST,
-                        );
+                    if matched {
+                        self.refresh_session_points_hud();
+                        self.update_user_badges();
+                        if became_active && let Some(overlay) = self.overlay.get() {
+                            overlay.hud().trigger_badge_reveal();
+                        }
+                        if auth_error_new {
+                            let site_name = match site {
+                                stream::Site::Twitch => "Twitch",
+                                stream::Site::Kick => "Kick",
+                                _ => "Stream",
+                            };
+                            let suffix = detail
+                                .as_deref()
+                                .map(|d| format!(" ({d})"))
+                                .unwrap_or_default();
+                            self.toast(
+                                &format!(
+                                    "{site_name}: Session expired{suffix} — press Ctrl+U to sign in again"
+                                ),
+                                ERROR_TOAST,
+                            );
+                        }
                     }
                 }
                 PointsEvent::Claimed {
@@ -3423,85 +3468,99 @@ impl App {
                     amount,
                     total_balance,
                 } => {
-                    if let Some(platform) = Platform::from_site(site) {
+                    let mut matched = false;
+                    if let Some(platform) = Platform::from_site(site)
+                        && auth::global().is_signed_in(platform)
+                    {
                         {
                             let mut states = self.watch_states.borrow_mut();
-                            let entry = states.entry(platform).or_insert_with(|| WatchTrackState {
-                                channel: channel.clone(),
-                                balance: None,
-                                initial_balance: None,
-                                earned: 0,
-                                persisted_earned: 0,
-                                persisted_watch_secs: 0,
-                                health: None,
-                                pinned: false,
-                                started_at: Instant::now(),
-                            });
-                            if let Some(bal) = total_balance {
-                                if entry.initial_balance.is_none() {
-                                    entry.initial_balance = Some(bal);
-                                }
-                                entry.balance = Some(bal);
-                                if let Some(init) = entry.initial_balance {
-                                    entry.earned = entry.earned.max(bal.saturating_sub(init));
-                                }
-                            } else if let Some(added) = amount {
-                                entry.earned = entry.earned.saturating_add(added);
-                            }
-                            if entry.earned > entry.persisted_earned
-                                && !entry.channel.is_empty()
-                                && let Some(storage) = self.storage.get()
+                            if let Some(entry) = states.get_mut(&platform)
+                                && (entry.channel.is_empty()
+                                    || entry.channel.eq_ignore_ascii_case(&channel))
                             {
-                                let delta = entry.earned - entry.persisted_earned;
-                                entry.persisted_earned = entry.earned;
-                                storage.add_channel_points(site.id(), &entry.channel, delta);
-                            }
-                            if entry.earned > 0 && !entry.channel.is_empty() {
-                                let mut sess = self.session_earned.borrow_mut();
-                                let prev = sess
-                                    .entry((platform, entry.channel.to_ascii_lowercase()))
-                                    .or_insert(0);
-                                *prev = (*prev).max(entry.earned);
+                                if entry.channel.is_empty() && !channel.is_empty() {
+                                    entry.channel = channel.clone();
+                                }
+                                if let Some(bal) = total_balance {
+                                    if entry.initial_balance.is_none() {
+                                        entry.initial_balance = Some(bal);
+                                    }
+                                    entry.balance = Some(bal);
+                                    if let Some(init) = entry.initial_balance {
+                                        entry.earned = entry.earned.max(bal.saturating_sub(init));
+                                    }
+                                } else if let Some(added) = amount {
+                                    entry.earned = entry.earned.saturating_add(added);
+                                }
+                                if entry.earned > entry.persisted_earned
+                                    && !entry.channel.is_empty()
+                                    && let Some(storage) = self.storage.get()
+                                {
+                                    let delta = entry.earned - entry.persisted_earned;
+                                    entry.persisted_earned = entry.earned;
+                                    storage.add_channel_points(site.id(), &entry.channel, delta);
+                                }
+                                if entry.earned > 0 && !entry.channel.is_empty() {
+                                    let mut sess = self.session_earned.borrow_mut();
+                                    let prev = sess
+                                        .entry((platform, entry.channel.to_ascii_lowercase()))
+                                        .or_insert(0);
+                                    *prev = (*prev).max(entry.earned);
+                                }
+                                matched = true;
                             }
                         }
-                        self.refresh_session_points_hud();
-                        self.update_user_badges();
-                        if matches!(*self.modal.borrow(), ActiveModal::Options) {
-                            self.refresh_options_lists();
+                        if matched {
+                            self.refresh_session_points_hud();
+                            self.update_user_badges();
+                            if matches!(*self.modal.borrow(), ActiveModal::Options) {
+                                self.refresh_options_lists();
+                            }
                         }
                     }
-                    let site_name = match site {
-                        stream::Site::Twitch => "Twitch",
-                        stream::Site::Kick => "Kick",
-                        _ => "Stream",
-                    };
-                    let msg = match (amount, total_balance) {
-                        (Some(added), Some(bal)) => format!(
-                            "{site_name} ({channel}): Claimed +{added} pts (Balance: {bal})"
-                        ),
-                        (None, Some(bal)) => {
-                            format!("{site_name} ({channel}): Claimed bonus (Balance: {bal})")
-                        }
-                        (Some(added), None) => {
-                            format!("{site_name} ({channel}): Claimed +{added} channel points")
-                        }
-                        (None, None) => {
-                            format!("{site_name} ({channel}): Claimed bonus channel points")
-                        }
-                    };
-                    self.toast(&msg, Duration::from_secs(4));
+                    if matched {
+                        let site_name = match site {
+                            stream::Site::Twitch => "Twitch",
+                            stream::Site::Kick => "Kick",
+                            _ => "Stream",
+                        };
+                        let msg = match (amount, total_balance) {
+                            (Some(added), Some(bal)) => format!(
+                                "{site_name} ({channel}): Claimed +{added} pts (Balance: {bal})"
+                            ),
+                            (None, Some(bal)) => {
+                                format!("{site_name} ({channel}): Claimed bonus (Balance: {bal})")
+                            }
+                            (Some(added), None) => {
+                                format!("{site_name} ({channel}): Claimed +{added} channel points")
+                            }
+                            (None, None) => {
+                                format!("{site_name} ({channel}): Claimed bonus channel points")
+                            }
+                        };
+                        self.toast(&msg, Duration::from_secs(4));
+                    }
                 }
             }
         }
     }
 
-    fn request_user_profile(&self, platform: Platform) {
-        if !self.user_avatars.borrow().contains_key(&platform)
-            && let Some(storage) = self.storage.get()
+    fn load_cached_user_avatar(&self, platform: Platform) -> bool {
+        if self.user_avatars.borrow().contains_key(&platform) {
+            return true;
+        }
+        if let Some(storage) = self.storage.get()
             && let Some(cached) = storage.cached_image(&format!("user:{}", platform.slug()))
+            && let Some(img) = rgba_to_slint_image(cached.width, cached.height, &cached.rgba)
         {
-            let img = rgba_to_slint_image(cached.width, cached.height, &cached.rgba);
             self.user_avatars.borrow_mut().insert(platform, img);
+            return true;
+        }
+        false
+    }
+
+    fn request_user_profile(&self, platform: Platform) {
+        if self.load_cached_user_avatar(platform) {
             self.refresh_accounts_hud();
             self.update_user_badges();
             return;
@@ -3563,8 +3622,11 @@ impl App {
         let mut items = Vec::with_capacity(platforms.len());
         let states = self.watch_states.borrow();
         for platform in platforms {
-            if !self.user_avatars.borrow().contains_key(&platform) {
-                self.request_user_profile(platform);
+            if !self.load_cached_user_avatar(platform)
+                && self.user_avatar_requested.borrow_mut().insert(platform)
+                && let Some(auth) = self.auth.borrow().as_ref()
+            {
+                auth.fetch_profile(platform);
             }
             let name = store
                 .username(platform)
@@ -3723,6 +3785,7 @@ impl App {
             Some((site, s.info.page_url.clone(), handle))
         });
 
+        self.flush_watch_time();
         match target {
             Some((site, page_url, handle)) => {
                 if let Some(platform) = Platform::from_site(site) {
@@ -3839,12 +3902,13 @@ impl App {
                         "kick"
                     };
                     let key = format!("channel:{site_slug}:{}", handle.to_ascii_lowercase());
-                    if let Some(storage) = self.storage.get() {
-                        storage.save_cached_image(&key, *w, *h, raw.clone());
+                    if let Some(img) = rgba_to_slint_image(*w, *h, raw) {
+                        if let Some(storage) = self.storage.get() {
+                            storage.save_cached_image(&key, *w, *h, raw.clone());
+                        }
+                        self.channel_avatars.borrow_mut().insert(key, img);
+                        any_channel_cached = true;
                     }
-                    let img = rgba_to_slint_image(*w, *h, raw);
-                    self.channel_avatars.borrow_mut().insert(key, img);
-                    any_channel_cached = true;
                 }
             }
             if current_url.as_deref() != Some(outcome.page_url.as_str()) {
@@ -3854,7 +3918,7 @@ impl App {
             let avatar = outcome
                 .avatar
                 .as_ref()
-                .map(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
+                .and_then(|(w, h, raw)| rgba_to_slint_image(*w, *h, raw));
             if (!name.is_empty() || avatar.is_some())
                 && let Some(overlay) = self.overlay.get()
             {
@@ -3883,25 +3947,33 @@ impl App {
         let queue = std::sync::Arc::new(parking_lot::Mutex::new(
             std::collections::VecDeque::from(pending),
         ));
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::unbounded::<(usize, String, u32, u32, Vec<u8>)>();
         for i in 0..workers {
             let queue = std::sync::Arc::clone(&queue);
+            let cancelled = std::sync::Arc::clone(&cancelled);
             let tx = tx.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("channel-thumbs-{i}"))
                 .spawn(move || {
                     loop {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let next = queue.lock().pop_front();
                         let Some((idx, id, url)) = next else {
                             break;
                         };
                         if let Ok(bytes) = stream::http::get_bytes(&url, &[])
+                            && !cancelled.load(std::sync::atomic::Ordering::Acquire)
                             && let Ok(decoded) = image::load_from_memory(&bytes)
                         {
                             let rgba = decoded.to_rgba8();
                             let w = rgba.width();
                             let h = rgba.height();
-                            let _ = tx.send((idx, id, w, h, rgba.into_raw()));
+                            if tx.send((idx, id, w, h, rgba.into_raw())).is_err() {
+                                break;
+                            }
                         }
                     }
                 });
@@ -3913,21 +3985,27 @@ impl App {
             Duration::from_millis(16),
             move || {
                 let Some(app) = weak.upgrade() else {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
                     return;
                 };
                 if !matches!(*app.modal.borrow(), ActiveModal::ChannelVideos) {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
                     app.channel_thumb_timer.stop();
                     return;
                 }
                 loop {
                     match rx.try_recv() {
                         Ok((idx, id, w, h, raw)) => {
-                            let pixels =
-                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                                    &raw, w, h,
-                                );
-                            let img = slint::Image::from_rgba8(pixels);
-                            app.channel_thumbs.borrow_mut().insert(id, img.clone());
+                            let Some(img) = rgba_to_slint_image(w, h, &raw) else {
+                                continue;
+                            };
+                            {
+                                let mut cache = app.channel_thumbs.borrow_mut();
+                                if cache.len() >= 200 {
+                                    cache.clear();
+                                }
+                                cache.insert(id, img.clone());
+                            }
                             if let (Some(v), Some(overlay)) = (
                                 app.channel_videos.borrow().get(idx),
                                 app.overlay.get(),
@@ -4540,15 +4618,23 @@ impl App {
     }
 
     fn edit_pick_thumb(&self) {
-        let (path, title) = match &*self.modal.borrow() {
-            ActiveModal::EditItem(edit) => (edit.path.clone(), edit.title.clone()),
-            _ => return,
-        };
+        if !matches!(*self.modal.borrow(), ActiveModal::EditItem(_)) {
+            return;
+        }
         let Some(raw) = self.host_hwnd.get() else {
             return;
         };
-        let Some(picked) = win32::pick_image_file(HWND(raw as *mut std::ffi::c_void)) else {
-            return;
+        // Post asynchronously so `GetOpenFileNameW` never spins a modal loop inside a Slint callback.
+        win32::request(
+            HWND(raw as *mut std::ffi::c_void),
+            win32::WindowAction::PickImageFile,
+        );
+    }
+
+    fn apply_picked_thumb(&self, picked: String) {
+        let (path, title) = match &*self.modal.borrow() {
+            ActiveModal::EditItem(edit) => (edit.path.clone(), edit.title.clone()),
+            _ => return,
         };
         let Some(dest) = storage::history_thumb_path(&path) else {
             return;
@@ -4672,6 +4758,15 @@ fn format_history_item(
     now_unix: i64,
     thumbnail: Option<slint::Image>,
 ) -> HistoryItem {
+    format_history_item_with_cache(entry, now_unix, thumbnail, true)
+}
+
+fn format_history_item_with_cache(
+    entry: &HistoryEntry,
+    now_unix: i64,
+    thumbnail: Option<slint::Image>,
+    include_cache_size: bool,
+) -> HistoryItem {
     let site = stream::Site::from_url(&entry.path);
     let title = entry
         .title
@@ -4721,9 +4816,13 @@ fn format_history_item(
         (None, None) => (String::new(), 0.0),
     };
     let has_thumbnail = thumbnail.is_some();
-    let cache_size = stream::youtube::extract_video_id(&entry.path)
-        .map(|vid| stream::disk_cache::format_bytes(stream::disk_cache::video_cache_bytes(&vid)))
-        .unwrap_or_default();
+    let cache_size = if include_cache_size {
+        stream::youtube::extract_video_id(&entry.path)
+            .map(|vid| stream::disk_cache::format_bytes(stream::disk_cache::video_cache_bytes(&vid)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     HistoryItem {
         title: title.into(),
         subtitle: subtitle.into(),
@@ -4760,7 +4859,10 @@ fn download_history_thumbnail(page_url: String, thumb_url: String) {
             if !valid_image {
                 return;
             }
-            let tmp = dest.with_extension("tmp");
+            static THUMB_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = THUMB_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
             if std::fs::write(&tmp, &bytes).is_ok() {
                 if std::fs::rename(&tmp, &dest).is_err() {
                     let _ = std::fs::remove_file(&tmp);
@@ -4771,9 +4873,17 @@ fn download_history_thumbnail(page_url: String, thumb_url: String) {
         });
 }
 
-fn rgba_to_slint_image(width: u32, height: u32, raw: &[u8]) -> slint::Image {
-    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(raw, width, height);
-    slint::Image::from_rgba8(pixels)
+fn rgba_to_slint_image(width: u32, height: u32, raw: &[u8]) -> Option<slint::Image> {
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))?;
+    if width == 0 || height == 0 || raw.len() != expected {
+        return None;
+    }
+    let pixels =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(raw, width, height);
+    Some(slint::Image::from_rgba8(pixels))
 }
 
 fn format_relative_time(elapsed_secs: i64) -> String {

@@ -66,7 +66,7 @@ impl<T> Inbox<T> {
     /// Everything sent so far. Clears the flag first, so that anything sent meanwhile posts a new
     /// message.
     pub fn drain(&self) -> Vec<T> {
-        self.pending.store(false, Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
         self.receiver.try_iter().collect()
     }
 }

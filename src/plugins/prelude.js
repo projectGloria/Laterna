@@ -5,7 +5,14 @@
 (function (native, initial) {
     "use strict";
 
-    const state = Object.assign(Object.create(null), initial);
+    // Cache primordials before any user plugin code runs so scripts cannot bypass checks.
+    const isFiniteNumber = Number.isFinite;
+    const jsonStringify = JSON.stringify;
+    const objectFreeze = Object.freeze;
+    const objectAssign = Object.assign;
+    const objectCreate = Object.create;
+
+    const state = objectAssign(objectCreate(null), initial);
     const handlers = new Map(
         ["load", "end", "pause", "time", "duration", "volume", "mute", "title"].map((event) => [
             event,
@@ -40,7 +47,7 @@
     };
 
     const finite = (value, what) => {
-        if (typeof value !== "number" || !Number.isFinite(value)) {
+        if (typeof value !== "number" || !isFiniteNumber(value)) {
             throw new TypeError(`${what} must be a finite number`);
         }
         return value;
@@ -54,7 +61,7 @@
             return stack ? `${value}\n${stack}` : String(value);
         }
         try {
-            const json = JSON.stringify(value);
+            const json = jsonStringify(value);
             return json === undefined ? String(value) : json;
         } catch {
             return String(value);
@@ -74,7 +81,7 @@
         return list;
     };
 
-    const player = Object.freeze({
+    const player = objectFreeze({
         play() {
             native.command("play", 0, "");
         },

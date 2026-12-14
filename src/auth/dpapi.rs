@@ -33,10 +33,14 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         return Err("CryptProtectData returned null buffer".to_owned());
     }
     // SAFETY: `output.pbData` is valid for `output.cbData` bytes and was allocated by DPAPI
-    // via LocalAlloc; we copy it and immediately release it with `LocalFree`.
+    // via LocalAlloc; we copy it, zero the OS buffer, and immediately release it with `LocalFree`.
     let result = unsafe {
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let len = output.cbData as usize;
+        let slice = std::slice::from_raw_parts(output.pbData, len);
         let vec = slice.to_vec();
+        for i in 0..len {
+            std::ptr::write_volatile(output.pbData.add(i), 0);
+        }
         let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
         vec
     };
@@ -70,10 +74,14 @@ pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
         return Err("CryptUnprotectData returned null buffer".to_owned());
     }
     // SAFETY: `output.pbData` is valid for `output.cbData` bytes and was allocated by DPAPI
-    // via LocalAlloc; we copy it and immediately release it with `LocalFree`.
+    // via LocalAlloc; we copy it, zero the OS buffer, and immediately release it with `LocalFree`.
     let result = unsafe {
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let len = output.cbData as usize;
+        let slice = std::slice::from_raw_parts(output.pbData, len);
         let vec = slice.to_vec();
+        for i in 0..len {
+            std::ptr::write_volatile(output.pbData.add(i), 0);
+        }
         let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
         vec
     };
@@ -87,9 +95,10 @@ mod tests {
     #[test]
     fn roundtrip_encrypt_decrypt() {
         let secret = br#"{"platform":"twitch","token":"super_secret_123"}"#;
-        let encrypted = protect(secret).expect("DPAPI protect should succeed");
+        let encrypted = protect(secret).unwrap_or_else(|e| panic!("DPAPI protect failed: {e}"));
         assert_ne!(encrypted.as_slice(), secret);
-        let decrypted = unprotect(&encrypted).expect("DPAPI unprotect should succeed");
+        let decrypted =
+            unprotect(&encrypted).unwrap_or_else(|e| panic!("DPAPI unprotect failed: {e}"));
         assert_eq!(decrypted.as_slice(), secret);
     }
 

@@ -17,7 +17,7 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler, NavigationCompletedEventHandler,
 };
-use windows_core::{BOOL as WvBool, Interface as WvInterface};
+use windows_core::{BOOL as WvBool, Interface as WvInterface, PWSTR as WvPwstr};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -45,14 +45,46 @@ const CHECK_INTERVAL_MS: u32 = 1500;
 const POPUP_WIDTH_DIP: i32 = 520;
 const POPUP_HEIGHT_DIP: i32 = 740;
 
+/// RAII guard for a COM-allocated `PWSTR` out-parameter, ensuring `CoTaskMemFree` on all paths.
+struct OwnedPwstr(WvPwstr);
+
+impl OwnedPwstr {
+    fn null() -> Self {
+        Self(WvPwstr::null())
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut WvPwstr {
+        &raw mut self.0
+    }
+
+    fn into_string(mut self) -> String {
+        if self.0.is_null() {
+            return String::new();
+        }
+        let ptr = std::mem::replace(&mut self.0, WvPwstr::null());
+        webview2_com::take_pwstr(ptr)
+    }
+}
+
+impl Drop for OwnedPwstr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let ptr = std::mem::replace(&mut self.0, WvPwstr::null());
+            let _ = webview2_com::take_pwstr(ptr);
+        }
+    }
+}
+
 struct PopupState {
     platform: Platform,
     hwnd: HWND,
     outbox: Outbox<AuthEvent>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
+    nav_token: Cell<Option<i64>>,
     checking: Cell<bool>,
     finished: Cell<bool>,
+    closed: Cell<bool>,
     kick_login_clicked: Cell<bool>,
     user_agent: RefCell<Option<String>>,
 }
@@ -63,11 +95,19 @@ thread_local! {
 
 /// Spawns a dedicated STA thread that opens a WebView2 sign-in window for `platform`.
 pub fn launch_login(platform: Platform, parent_hwnd: Option<isize>, outbox: Outbox<AuthEvent>) {
-    let _ = thread::Builder::new()
+    let outbox_err = outbox.clone();
+    if let Err(err) = thread::Builder::new()
         .name(format!("auth-{}", platform.slug()))
         .spawn(move || {
             run_popup_thread(platform, parent_hwnd, outbox);
+        })
+    {
+        error!(platform = platform.slug(), %err, "could not spawn WebView2 login thread");
+        outbox_err.send(AuthEvent::Failed {
+            platform,
+            error: format!("could not start login window: {err}"),
         });
+    }
 }
 
 fn run_popup_thread(platform: Platform, parent_hwnd: Option<isize>, outbox: Outbox<AuthEvent>) {
@@ -150,8 +190,10 @@ fn run_popup_inner(
         outbox: outbox.clone(),
         controller: RefCell::new(None),
         webview: RefCell::new(None),
+        nav_token: Cell::new(None),
         checking: Cell::new(false),
         finished: Cell::new(false),
+        closed: Cell::new(false),
         kick_login_clicked: Cell::new(false),
         user_agent: RefCell::new(None),
     });
@@ -254,13 +296,33 @@ fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
                 }
                 return Ok(());
             }
+            if state_for_env.closed.get() {
+                return Ok(());
+            }
             let Some(env) = env else {
+                if !state_for_env.finished.replace(true) {
+                    state_for_env.outbox.send(AuthEvent::Failed {
+                        platform: state_for_env.platform,
+                        error: "WebView2 environment was null".to_owned(),
+                    });
+                }
+                // SAFETY: `state_for_env.hwnd` is valid on this UI thread.
+                unsafe {
+                    let _ = DestroyWindow(state_for_env.hwnd);
+                }
                 return Ok(());
             };
             let state_for_ctrl = Rc::clone(&state_for_env);
             let hwnd_ptr = state_for_env.hwnd.0;
             let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                 move |res, controller: Option<ICoreWebView2Controller>| {
+                    if state_for_ctrl.closed.get() {
+                        if let Some(ctrl) = controller {
+                            // SAFETY: Closing orphaned controller after popup window closed.
+                            let _ = unsafe { ctrl.Close() };
+                        }
+                        return Ok(());
+                    }
                     if let Err(err) = res {
                         let msg = format!("WebView2 controller failed: {err}");
                         error!(platform = state_for_ctrl.platform.slug(), %msg);
@@ -277,6 +339,16 @@ fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
                         return Ok(());
                     }
                     let Some(controller) = controller else {
+                        if !state_for_ctrl.finished.replace(true) {
+                            state_for_ctrl.outbox.send(AuthEvent::Failed {
+                                platform: state_for_ctrl.platform,
+                                error: "WebView2 controller was null".to_owned(),
+                            });
+                        }
+                        // SAFETY: `state_for_ctrl.hwnd` is valid on this UI thread.
+                        unsafe {
+                            let _ = DestroyWindow(state_for_ctrl.hwnd);
+                        }
                         return Ok(());
                     };
                     on_controller_created(Rc::clone(&state_for_ctrl), controller);
@@ -286,9 +358,22 @@ fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
             // SAFETY: `hwnd_ptr` is the valid HWND created on this STA thread, and `webview2-com`'s
             // `HWND` is `#[repr(transparent)]` over `*mut c_void`.
             #[allow(clippy::missing_transmute_annotations)]
-            let _ = unsafe {
+            if let Err(err) = unsafe {
                 env.CreateCoreWebView2Controller(std::mem::transmute(hwnd_ptr), &ctrl_handler)
-            };
+            } {
+                let msg = format!("CreateCoreWebView2Controller failed: {err}");
+                error!(platform = state_for_env.platform.slug(), %msg);
+                if !state_for_env.finished.replace(true) {
+                    state_for_env.outbox.send(AuthEvent::Failed {
+                        platform: state_for_env.platform,
+                        error: msg,
+                    });
+                }
+                // SAFETY: `state_for_env.hwnd` is valid on this UI thread.
+                unsafe {
+                    let _ = DestroyWindow(state_for_env.hwnd);
+                }
+            }
             Ok(())
         },
     ));
@@ -314,10 +399,31 @@ fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
 }
 
 fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Controller) {
+    if state.closed.get() {
+        // SAFETY: Closing controller because window was destroyed before callback ran.
+        let _ = unsafe { controller.Close() };
+        return;
+    }
     resize_controller(&controller, state.hwnd);
     // SAFETY: `controller` is a valid ICoreWebView2Controller on this STA thread.
-    let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
-        return;
+    let webview = match unsafe { controller.CoreWebView2() } {
+        Ok(wv) => wv,
+        Err(err) => {
+            let msg = format!("CoreWebView2 failed: {err}");
+            error!(platform = state.platform.slug(), %msg);
+            if !state.finished.replace(true) {
+                state.outbox.send(AuthEvent::Failed {
+                    platform: state.platform,
+                    error: msg,
+                });
+            }
+            // SAFETY: Closing controller and destroying popup window on STA thread.
+            unsafe {
+                let _ = controller.Close();
+                let _ = DestroyWindow(state.hwnd);
+            }
+            return;
+        }
     };
 
     // SAFETY: `webview` is a valid ICoreWebView2 on this STA thread.
@@ -329,10 +435,10 @@ fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Control
             let _ = settings.SetIsWebMessageEnabled(false);
         }
         if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
-            let mut ua = webview2_com::pwstr_from_str("");
+            let mut ua = OwnedPwstr::null();
             // SAFETY: `UserAgent` writes a CoTaskMemAlloc PWSTR.
-            if unsafe { settings2.UserAgent(&mut ua) }.is_ok() {
-                let text = webview2_com::take_pwstr(ua);
+            if unsafe { settings2.UserAgent(ua.as_mut_ptr()) }.is_ok() {
+                let text = ua.into_string();
                 if !text.is_empty() {
                     *state.user_agent.borrow_mut() = Some(text);
                 }
@@ -348,7 +454,9 @@ fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Control
         Ok(())
     }));
     // SAFETY: `webview` is valid on this STA thread.
-    let _ = unsafe { webview.add_NavigationCompleted(&nav_handler, &mut token) };
+    if unsafe { webview.add_NavigationCompleted(&nav_handler, &mut token) }.is_ok() {
+        state.nav_token.set(Some(token));
+    }
 
     let url = CoTaskMemPWSTR::from(state.platform.login_url());
     let url_ref = CoTaskMemRef::from(&url);
@@ -406,10 +514,10 @@ fn trigger_cookie_check(state: Rc<PopupState>) {
     };
 
     let current_url = {
-        let mut raw = webview2_com::pwstr_from_str("");
+        let mut raw = OwnedPwstr::null();
         // SAFETY: `Source` writes a CoTaskMemAlloc PWSTR.
-        if unsafe { webview.Source(&mut raw) }.is_ok() {
-            webview2_com::take_pwstr(raw)
+        if unsafe { webview.Source(raw.as_mut_ptr()) }.is_ok() {
+            raw.into_string()
         } else {
             String::new()
         }
@@ -487,29 +595,30 @@ fn collect_cookie_list(
 }
 
 fn read_cookie(cookie: &ICoreWebView2Cookie) -> Option<StoredCookie> {
-    let mut name_ptr = webview2_com::pwstr_from_str("");
-    let mut val_ptr = webview2_com::pwstr_from_str("");
-    let mut dom_ptr = webview2_com::pwstr_from_str("");
-    let mut path_ptr = webview2_com::pwstr_from_str("");
+    let mut name_ptr = OwnedPwstr::null();
+    let mut val_ptr = OwnedPwstr::null();
+    let mut dom_ptr = OwnedPwstr::null();
+    let mut path_ptr = OwnedPwstr::null();
     let mut expires = 0.0f64;
     let mut is_secure = WvBool::from(false);
     let mut _same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND::default();
 
-    // SAFETY: All pointers/out-params are valid stack variables; PWSTRs are freed via `take_pwstr`.
+    // SAFETY: All out-params are null-initialized stack variables wrapped in `OwnedPwstr` so
+    // any COM-allocated string is freed even on early `?` returns.
     unsafe {
-        cookie.Name(&mut name_ptr).ok()?;
-        cookie.Value(&mut val_ptr).ok()?;
-        cookie.Domain(&mut dom_ptr).ok()?;
-        cookie.Path(&mut path_ptr).ok()?;
+        cookie.Name(name_ptr.as_mut_ptr()).ok()?;
+        cookie.Value(val_ptr.as_mut_ptr()).ok()?;
+        cookie.Domain(dom_ptr.as_mut_ptr()).ok()?;
+        cookie.Path(path_ptr.as_mut_ptr()).ok()?;
         let _ = cookie.Expires(&mut expires);
         let _ = cookie.IsSecure(&mut is_secure);
         let _ = cookie.SameSite(&mut _same_site);
     }
 
-    let name = webview2_com::take_pwstr(name_ptr);
-    let value = webview2_com::take_pwstr(val_ptr);
-    let domain = webview2_com::take_pwstr(dom_ptr);
-    let path = webview2_com::take_pwstr(path_ptr);
+    let name = name_ptr.into_string();
+    let value = val_ptr.into_string();
+    let domain = dom_ptr.into_string();
+    let path = path_ptr.into_string();
     if name.is_empty() || domain.is_empty() {
         return None;
     }
@@ -749,13 +858,16 @@ unsafe extern "system" fn popup_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_SIZE => {
-            POPUP_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref()
-                    && let Some(ctrl) = state.controller.borrow().as_ref()
-                {
-                    resize_controller(ctrl, hwnd);
-                }
+            // Clone the COM pointer out of `POPUP_STATE`/`RefCell` before calling `SetBounds` so
+            // any re-entrant Win32 message cannot panic on a borrowed `RefCell`.
+            let ctrl = POPUP_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|state| state.controller.borrow().clone())
             });
+            if let Some(ctrl) = ctrl {
+                resize_controller(&ctrl, hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -780,14 +892,21 @@ unsafe extern "system" fn popup_wnd_proc(
             unsafe {
                 let _ = KillTimer(Some(hwnd), CHECK_TIMER_ID);
             }
-            POPUP_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref()
-                    && let Some(ctrl) = state.controller.borrow_mut().take()
+            let state = POPUP_STATE.with(|slot| slot.borrow().clone());
+            if let Some(state) = state {
+                state.closed.set(true);
+                let webview = state.webview.borrow_mut().take();
+                if let Some(wv) = webview
+                    && let Some(token) = state.nav_token.take()
                 {
+                    // SAFETY: Unregistering NavigationCompleted breaks the `Rc<PopupState>` cycle.
+                    let _ = unsafe { wv.remove_NavigationCompleted(token) };
+                }
+                if let Some(ctrl) = state.controller.borrow_mut().take() {
                     // SAFETY: Closing the WebView2 controller on its owning STA thread.
                     let _ = unsafe { ctrl.Close() };
                 }
-            });
+            }
             // SAFETY: Ends the popup thread's message loop.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

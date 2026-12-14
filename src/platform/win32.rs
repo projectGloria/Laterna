@@ -42,7 +42,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
-    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
@@ -102,6 +102,8 @@ pub enum HostEvent {
     /// Percentage `0..=90` from pressing `0`–`9`.
     SeekPercent(u8),
     OpenFile(String),
+    /// A thumbnail image picked asynchronously via `WindowAction::PickImageFile`.
+    ImagePicked(String),
     /// A move requested through [`request_move`] is over.
     MoveFinished,
     CloseRequested,
@@ -174,6 +176,7 @@ pub enum WindowAction {
     Minimize,
     ToggleMaximize,
     OpenFile,
+    PickImageFile,
 }
 
 impl WindowAction {
@@ -184,6 +187,7 @@ impl WindowAction {
             Self::Minimize,
             Self::ToggleMaximize,
             Self::OpenFile,
+            Self::PickImageFile,
         ]
         .into_iter()
         .find(|action| *action as usize == wparam.0)
@@ -514,10 +518,6 @@ pub fn set_input_mode(host: HWND, mode: InputMode) {
     }
 }
 
-pub fn pick_image_file(host: HWND) -> Option<String> {
-    let state = host_state(host)?;
-    pick_with_filter(host, state, IMAGE_FILTER, w!("Choose Thumbnail"))
-}
 /// Sets the aspect ratio that resizing by the edges keeps. Call on the window's own thread.
 pub fn set_video_aspect(host: HWND, aspect: Option<f64>) {
     if let Some(state) = host_state(host) {
@@ -715,7 +715,7 @@ pub fn keep_awake(awake: Awake) {
     let flags = match awake {
         Awake::Nothing => ES_CONTINUOUS,
         Awake::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
-        Awake::Display => ES_CONTINUOUS | ES_DISPLAY_REQUIRED,
+        Awake::Display => ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
     };
     // SAFETY: takes only flags.
     let previous = unsafe { SetThreadExecutionState(flags) };
@@ -787,7 +787,7 @@ fn register_class(instance: HINSTANCE, name: PCWSTR, proc: WindowProc) -> Result
     // Load the embedded app icon (resource ID 1) for the taskbar and Alt+Tab.
     // SAFETY: `instance` is our module handle; resource ID 1 is optional if absent (e.g. tests).
     let (hicon, hicon_sm) = unsafe {
-        let id = PCWSTR(1usize as *const u16);
+        let id = PCWSTR(std::ptr::without_provenance::<u16>(1));
         let big = LoadImageW(
             Some(instance),
             id,
@@ -946,8 +946,10 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         // Alt+F4 and the window menu.
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let repeated = lparam.0 & (1 << 30) != 0;
-            // The context code: Alt is down. Read from the message, as it is for every key.
-            let alt = message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0;
+            // On Windows, `Ctrl+Alt+<key>` arrives as `WM_KEYDOWN` rather than `WM_SYSKEYDOWN`,
+            // so also check `VK_MENU` to detect Alt in combination with Ctrl.
+            let alt = (message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0)
+                || is_key_down(VK_MENU);
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let handled = on_key(hwnd, state, key, alt, repeated);
             if message == WM_SYSKEYDOWN {
@@ -958,10 +960,11 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         // Otherwise DefWindowProcW looks for a menu shortcut, and beeps.
         WM_SYSCHAR => state.swallow_sys_char.replace(false).then_some(LRESULT(0)),
         WM_CHAR if state.input_mode.get() == InputMode::TextInput => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if ch >= ' ' && ch != '\u{7f}' {
-                    (state.handler)(hwnd, HostEvent::TextChar(ch));
-                }
+            if let Some(ch) = char::from_u32(wparam.0 as u32)
+                && ch >= ' '
+                && ch != '\u{7f}'
+            {
+                (state.handler)(hwnd, HostEvent::TextChar(ch));
             }
             Some(LRESULT(0))
         }
@@ -1094,10 +1097,15 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
     let config = config::get();
     let mode = state.input_mode.get();
     let normal = mode == InputMode::Normal;
+    let menu_mod = if mode == InputMode::TextInput {
+        chord.ctrl || chord.alt
+    } else {
+        chord.has_modifiers()
+    };
     let configured = config.shortcut(chord);
-    let action = if normal {
-        configured
-    } else if configured.is_some_and(|action| action.available_in_menu() && chord.has_modifiers()) {
+    let action = if normal
+        || configured.is_some_and(|action| action.available_in_menu() && menu_mod)
+    {
         configured
     } else {
         let writes_text = matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69);
@@ -1108,7 +1116,7 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         }
     };
     let Some(action) = action else {
-        if (normal || chord.has_modifiers()) && state.plugin_keys.borrow().contains(&chord) {
+        if (normal || menu_mod) && state.plugin_keys.borrow().contains(&chord) {
             (state.handler)(hwnd, HostEvent::PluginKey { key: chord, repeat: repeated });
             return true;
         }
@@ -1204,6 +1212,11 @@ fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
                 (state.handler)(hwnd, HostEvent::OpenFile(path));
             }
         }
+        WindowAction::PickImageFile => {
+            if let Some(path) = pick_with_filter(hwnd, state, IMAGE_FILTER, w!("Choose Thumbnail")) {
+                (state.handler)(hwnd, HostEvent::ImagePicked(path));
+            }
+        }
     }
 }
 
@@ -1218,9 +1231,11 @@ fn pick_with_filter(
     filter: PCWSTR,
     title: PCWSTR,
 ) -> Option<String> {
+    if state.dialog_open.replace(true) {
+        return None;
+    }
     // The dialog disables its owner, but the overlay is a window of its own.
     let overlay = state.overlay.get();
-    state.dialog_open.set(true);
     if let Some(overlay) = overlay {
         // SAFETY: `overlay` is our window; a stale handle is ignored.
         unsafe {

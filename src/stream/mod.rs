@@ -358,6 +358,8 @@ fn net_thread(
         }
     };
     runtime.block_on(serve(jobs, outbox, ch_outbox, owner_outbox));
+    // Don't block app shutdown waiting for stalled `spawn_blocking` network calls (up to 75s+).
+    runtime.shutdown_timeout(Duration::from_millis(200));
     debug!("net thread finished");
 }
 
@@ -374,6 +376,8 @@ async fn serve(
     tasks
         .run_until(async move {
             let mut current: Option<TaskHandle<()>> = None;
+            let prefetch_inflight =
+                std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::<String>::new()));
             while let Some(job) = jobs.recv().await {
                 match job {
                     Job::Cancel => {
@@ -410,9 +414,15 @@ async fn serve(
                         }));
                     }
                     Job::Prefetch { url } => {
-                        tokio::task::spawn_local(async move {
-                            let _ = resolve(&url, false).await;
-                        });
+                        let mut inflight = prefetch_inflight.borrow_mut();
+                        if inflight.len() < 2 && inflight.insert(url.clone()) {
+                            drop(inflight);
+                            let inflight_ref = std::rc::Rc::clone(&prefetch_inflight);
+                            tokio::task::spawn_local(async move {
+                                let _ = resolve(&url, false).await;
+                                inflight_ref.borrow_mut().remove(&url);
+                            });
+                        }
                     }
                     Job::ChannelVideos {
                         request,
@@ -538,7 +548,20 @@ pub fn cache_put(key: &str, info: &StreamInfo) {
 }
 
 pub fn cache_invalidate(key: &str) {
-    shared_cache().lock().remove(key);
+    let mut cache = shared_cache().lock();
+    let removed_page = cache.remove(key).map(|(info, _)| info.page_url);
+    if let Some(ref page_url) = removed_page {
+        cache.remove(page_url);
+    }
+    let canonical = youtube::extract_video_id(key).map(|id| youtube::canonical_url(&id));
+    if let Some(ref canon) = canonical {
+        cache.remove(canon);
+    }
+    cache.retain(|_, (info, _)| {
+        info.page_url != key
+            && removed_page.as_deref() != Some(info.page_url.as_str())
+            && canonical.as_deref() != Some(info.page_url.as_str())
+    });
 }
 
 pub fn clear_cache() {
@@ -949,6 +972,9 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| failed(format!("could not run yt-dlp: {err}")))?;
+    // Assign yt-dlp (and any PyInstaller inner child processes) to a Job Object that terminates
+    // the entire process tree if this future is timed out or aborted.
+    let _job = child.id().and_then(ChildJob::attach_pid);
     let output = tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| failed("yt-dlp took too long".into()))?
@@ -1002,6 +1028,116 @@ fn error_line(stderr: &str) -> String {
         text.push('…');
     }
     text
+}
+
+/// RAII Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that PyInstaller
+/// `yt-dlp.exe` child trees are terminated cleanly when the resolve future is cancelled or times out.
+struct ChildJob(usize);
+
+impl ChildJob {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        use std::ffi::c_void;
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const PROCESS_SET_QUOTA: u32 = 0x0100;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                class: u32,
+                info: *const c_void,
+                len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        // SAFETY: All Win32 pointers and struct sizes match `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, proc);
+            let _ = CloseHandle(proc);
+            if assigned == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as usize))
+        }
+    }
+}
+
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: `self.0` is a valid Job Object handle owned exclusively by `ChildJob`.
+        unsafe {
+            let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
+        }
+    }
 }
 
 /// `LATERNA_YTDLP`, then next to Laterna, then on PATH.

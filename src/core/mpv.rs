@@ -247,7 +247,7 @@ impl EventSender {
 /// The main thread's side of the player.
 pub struct PlayerClient {
     commands: Sender<PlayerCommand>,
-    events: Receiver<PlayerEvent>,
+    events: RefCell<Option<Receiver<PlayerEvent>>>,
     wakeup_pending: Arc<AtomicBool>,
     wake: RefCell<Option<WakeHandle>>,
     thread: RefCell<Option<JoinHandle<()>>>,
@@ -273,7 +273,7 @@ impl PlayerClient {
             .spawn(move || mpv_thread(command_rx, api, video, sender, storage))?;
         Ok(Self {
             commands: command_tx,
-            events: event_rx,
+            events: RefCell::new(Some(event_rx)),
             wakeup_pending,
             wake: RefCell::new(None),
             thread: RefCell::new(Some(thread)),
@@ -311,7 +311,7 @@ impl PlayerClient {
     }
 
     pub fn next_event(&self) -> Option<PlayerEvent> {
-        self.events.try_recv().ok()
+        self.events.borrow().as_ref()?.try_recv().ok()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -323,6 +323,10 @@ impl PlayerClient {
 
     /// Waits for the mpv thread. Only for use after the message loop has ended.
     pub fn join(&self) {
+        // Drop both `wake` and `events` so an unread `PlayerEvent::Ready(wake)` cannot keep
+        // `WakeHandle` alive and deadlock `Mpv::drop` on cold-start shutdown.
+        self.wake.replace(None);
+        self.events.replace(None);
         let thread = self.thread.take();
         if let Some(thread) = thread
             && thread.join().is_err()
@@ -458,6 +462,10 @@ enum Event {
     },
     VideoReconfig,
     PlaybackRestart,
+    CommandReply {
+        userdata: u64,
+        error: c_int,
+    },
     TracksChanged,
     CacheTime(Option<f64>),
     CacheState {
@@ -485,8 +493,11 @@ struct Mpv<'a> {
     file_loaded: Cell<bool>,
     output_checked: Cell<bool>,
     thumb_captured: Cell<bool>,
-    /// From a seek command until playback restarts. Positions in between are outdated.
-    seeking: Cell<bool>,
+    /// From a seek command until playback restarts (with timeout fallback). Positions in between
+    /// are outdated.
+    seeking_since: Cell<Option<Instant>>,
+    /// Target timestamp of the most recent in-flight seek so rapid relative seeks accumulate.
+    seek_target: Cell<Option<f64>>,
     time_pos_sent: Cell<Option<Instant>>,
     cache_sent: Cell<Option<Instant>>,
     repeat: Cell<RepeatMode>,
@@ -510,7 +521,13 @@ struct Mpv<'a> {
     cache_ranges_sent: Cell<Option<Instant>>,
     is_network_stream: Cell<bool>,
     is_live_stream: Cell<bool>,
-    intro_pending: Cell<bool>,
+    /// Path of the launch intro clip, so it is never recorded to Watch History even if another
+    /// file is queued while the intro is loading.
+    intro_path: RefCell<Option<String>>,
+    /// Whether a `loadfile` is currently in flight (between `load()` and `FileLoaded`/`EndFile`).
+    pending_load: Cell<bool>,
+    /// Number of superseded `EndFile` events expected from replaced files.
+    pending_replace_ends: Cell<u32>,
     buffer_forward_secs: Cell<u32>,
     buffer_backward_secs: Cell<u32>,
 }
@@ -563,7 +580,8 @@ impl<'a> Mpv<'a> {
             file_loaded: Cell::new(false),
             output_checked: Cell::new(false),
             thumb_captured: Cell::new(false),
-            seeking: Cell::new(false),
+            seeking_since: Cell::new(None),
+            seek_target: Cell::new(None),
             time_pos_sent: Cell::new(None),
             cache_sent: Cell::new(None),
             repeat: Cell::new(RepeatMode::Off),
@@ -581,7 +599,9 @@ impl<'a> Mpv<'a> {
             cache_ranges_sent: Cell::new(None),
             is_network_stream: Cell::new(false),
             is_live_stream: Cell::new(false),
-            intro_pending: Cell::new(false),
+            intro_path: RefCell::new(None),
+            pending_load: Cell::new(false),
+            pending_replace_ends: Cell::new(0),
             buffer_forward_secs: Cell::new(DEFAULT_BUFFER_FORWARD_SECS),
             buffer_backward_secs: Cell::new(DEFAULT_BUFFER_BACKWARD_SECS),
         };
@@ -809,6 +829,10 @@ impl<'a> Mpv<'a> {
     }
 
     fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        self.command_async_with_id(0, args)
+    }
+
+    fn command_async_with_id(&self, reply_userdata: u64, args: &[&str]) -> Result<(), String> {
         let what = format!("command_async {args:?}");
         let args = args
             .iter()
@@ -822,7 +846,8 @@ impl<'a> Mpv<'a> {
         pointers.push(ptr::null());
         // SAFETY: the array is null-terminated, `args` keeps its strings alive for the call,
         // and mpv copies async command arguments before returning.
-        let code = unsafe { (self.api.command_async)(self.ctx, 0, pointers.as_mut_ptr()) };
+        let code =
+            unsafe { (self.api.command_async)(self.ctx, reply_userdata, pointers.as_mut_ptr()) };
         self.check(&what, code)
     }
 
@@ -902,7 +927,6 @@ impl<'a> Mpv<'a> {
         match command {
             PlayerCommand::LoadFile(path) => {
                 // Reopening the same file picks up where it is now.
-                self.intro_pending.set(false);
                 self.save_progress();
                 self.reset_stream_cache_state(false, false);
                 let resume = self.storage.resume_point(&path);
@@ -919,13 +943,12 @@ impl<'a> Mpv<'a> {
                 self.pending_playlist.replace(None);
                 self.stream.replace(None);
                 self.current.replace(None);
-                self.intro_pending.set(true);
+                self.intro_path.replace(Some(path.clone()));
                 self.reset_stream_cache_state(false, false);
                 info!("loading intro {path}");
                 self.load(&path, "aid=no,loop-file=inf", None);
             }
             PlayerCommand::LoadStream(stream) => {
-                self.intro_pending.set(false);
                 self.pending_playlist.replace(None);
                 self.save_progress();
                 self.reset_stream_cache_state(true, stream.live);
@@ -981,8 +1004,9 @@ impl<'a> Mpv<'a> {
                 self.load(&stream.video_url, &options.join(","), announce);
             }
             PlayerCommand::Stop => {
-                self.intro_pending.set(false);
                 self.pending_playlist.replace(None);
+                self.pending_load.set(false);
+                self.pending_replace_ends.set(0);
                 self.save_progress();
                 self.reset_stream_cache_state(false, false);
                 let _ = self.command_async(&["stop"]);
@@ -1033,19 +1057,24 @@ impl<'a> Mpv<'a> {
                 }
             }
             PlayerCommand::SeekRelative(seconds) => {
-                let current = self.current_pos.get();
-                if current > 0.0 || self.file_loaded.get() {
-                    let target = (current + f64::from(seconds)).max(0.0);
-                    let mode = self.seek_mode_for(target);
-                    let _ = self.seek(&format!("{target:.3}"), mode);
-                } else {
-                    let _ = self.seek(&seconds.to_string(), "relative");
+                let base = self
+                    .seek_target
+                    .get()
+                    .unwrap_or_else(|| self.current_pos.get());
+                let target = (base + f64::from(seconds)).max(0.0);
+                let mode = self.seek_mode_for(target);
+                if self.seek(&format!("{target:.3}"), mode).is_ok() {
+                    self.seek_target.set(Some(target));
+                    self.current_pos.set(target);
                 }
             }
             PlayerCommand::SeekAbsolute(seconds) => {
                 let target = seconds.max(0.0);
                 let mode = self.seek_mode_for(target);
-                let _ = self.seek(&format!("{target:.3}"), mode);
+                if self.seek(&format!("{target:.3}"), mode).is_ok() {
+                    self.seek_target.set(Some(target));
+                    self.current_pos.set(target);
+                }
             }
             PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
             PlayerCommand::SetVolume(volume) => {
@@ -1158,10 +1187,10 @@ impl<'a> Mpv<'a> {
         let (window, local_index) = playlist_window(files.len(), index, MAX_PLAYLIST_FILES);
         let files = &files[window];
         let mut count: usize = 1;
-        // Append files after the current item.
+        // Append files after the current item asynchronously so `wait_event` isn't blocked.
         for file in &files[local_index + 1..] {
             if let Some(s) = file.to_str()
-                && self.command(&["loadfile", s, "append"]).is_ok()
+                && self.command_async(&["loadfile", s, "append"]).is_ok()
             {
                 count += 1;
             }
@@ -1170,11 +1199,11 @@ impl<'a> Mpv<'a> {
         let mut inserted = 0usize;
         for file in &files[..local_index] {
             if let Some(s) = file.to_str()
-                && self.command(&["loadfile", s, "append"]).is_ok()
+                && self.command_async(&["loadfile", s, "append"]).is_ok()
             {
                 let from = count.to_string();
                 let to = inserted.to_string();
-                let _ = self.command(&["playlist-move", &from, &to]);
+                let _ = self.command_async(&["playlist-move", &from, &to]);
                 count += 1;
                 inserted += 1;
             }
@@ -1190,7 +1219,14 @@ impl<'a> Mpv<'a> {
         // The index is only used by other flags; the options apply to this file only.
         match self.command_async(&["loadfile", url, "replace", "-1", options]) {
             Ok(()) => {
+                if self.file_loaded.get() || self.pending_load.get() {
+                    self.pending_replace_ends
+                        .set(self.pending_replace_ends.get().saturating_add(1));
+                }
+                self.pending_load.set(true);
                 self.resuming.set(resume);
+                self.current_pos.set(resume.unwrap_or(0.0));
+                self.seek_target.set(None);
                 // `keep-open` leaves the player paused at the end of the previous file.
                 self.set_paused(false);
                 true
@@ -1239,6 +1275,18 @@ impl<'a> Mpv<'a> {
             .collect()
     }
 
+    fn is_seeking(&self) -> bool {
+        match self.seeking_since.get() {
+            Some(since) if since.elapsed() < Duration::from_secs(3) => true,
+            Some(_) => {
+                self.seeking_since.set(None);
+                self.seek_target.set(None);
+                false
+            }
+            None => false,
+        }
+    }
+
     fn seek(&self, target: &str, mode: &str) -> Result<(), String> {
         if crate::core::perf::enabled() {
             let label = if mode.contains("keyframes") {
@@ -1248,8 +1296,9 @@ impl<'a> Mpv<'a> {
             };
             self.perf_timing.set(Some((label, Instant::now())));
         }
-        self.command_async(&["seek", target, mode])?;
-        self.seeking.set(true);
+        const SEEK_REPLY_ID: u64 = 0x5EED;
+        self.command_async_with_id(SEEK_REPLY_ID, &["seek", target, mode])?;
+        self.seeking_since.set(Some(Instant::now()));
         Ok(())
     }
 
@@ -1291,7 +1340,7 @@ impl<'a> Mpv<'a> {
             .time_pos_sent
             .get()
             .is_none_or(|sent| sent.elapsed() >= TIME_POS_INTERVAL);
-        if position.is_none() || (due && !self.seeking.get()) {
+        if position.is_none() || (due && !self.is_seeking()) {
             self.send_time_pos(position);
         }
     }
@@ -1327,7 +1376,7 @@ impl<'a> Mpv<'a> {
     }
 
     fn refresh_time_pos(&self) {
-        if !self.seeking.get() {
+        if !self.is_seeking() {
             self.send_time_pos(self.get_double(c"time-pos"));
         }
     }
@@ -1388,6 +1437,10 @@ impl<'a> Mpv<'a> {
                 }
                 ffi::MPV_EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
                 ffi::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
+                ffi::MPV_EVENT_COMMAND_REPLY => Event::CommandReply {
+                    userdata: event.reply_userdata,
+                    error: event.error,
+                },
                 ffi::MPV_EVENT_PROPERTY_CHANGE => {
                     match event.data.cast::<ffi::MpvEventProperty>().as_ref() {
                         Some(property) => property_event(event.reply_userdata, property),
@@ -1417,8 +1470,12 @@ impl<'a> Mpv<'a> {
                 }
             }
             Event::FileLoaded => {
+                self.pending_load.set(false);
                 self.file_loaded.set(true);
                 let raw_path = self.get_string(c"path");
+                let is_intro = raw_path
+                    .as_deref()
+                    .is_some_and(|p| self.intro_path.borrow().as_deref() == Some(p));
                 let (path, channel, channel_id, is_personal) = match raw_path {
                     Some(path) => match &*self.stream.borrow() {
                         Some(meta) if meta.video_url == path => (
@@ -1432,7 +1489,7 @@ impl<'a> Mpv<'a> {
                     None => (None, None, None, false),
                 };
                 match path {
-                    Some(path) if !self.intro_pending.get() => {
+                    Some(path) if !is_intro => {
                         let title = self.get_string(c"media-title");
                         self.events.send(PlayerEvent::Path(path.clone()));
                         self.current.replace(Some(Current {
@@ -1445,13 +1502,14 @@ impl<'a> Mpv<'a> {
                             duration: None,
                             saved: Instant::now(),
                         }));
-                        // Record immediately so newly opened videos appear in Watch History right away.
-                        self.storage.save_progress(Progress {
+                        // Record immediately so newly opened videos appear in Watch History right
+                        // away without wiping an existing resume position.
+                        self.storage.touch_history(Progress {
                             path,
                             title,
                             channel,
                             channel_id,
-                            position: 0.0,
+                            position: self.resuming.get().unwrap_or(0.0),
                             duration: self.get_double(c"duration"),
                             ended: false,
                             is_personal,
@@ -1476,27 +1534,39 @@ impl<'a> Mpv<'a> {
                 info!("file loaded");
             }
             Event::EndFile { reason, error } => {
-                // A file that failed to load doesn't resume.
-                self.resuming.set(None);
-                // The file is gone, and `eof-reached` with it.
+                // Save progress for the outgoing file before clearing `current`.
                 self.save_progress_ended(reason == ffi::MPV_END_FILE_REASON_EOF);
                 self.current.replace(None);
                 self.file_loaded.set(false);
-                self.seeking.set(false);
+                self.seeking_since.set(None);
+                self.seek_target.set(None);
                 self.cache_sent.set(None);
-                self.cached_ranges_union.borrow_mut().clear();
-                self.cache_ranges_sent.set(None);
                 self.events.send(PlayerEvent::CacheDuration(None));
-                self.events.send(PlayerEvent::CacheRanges(Vec::new()));
                 self.events.send(PlayerEvent::VideoResolution(None));
                 self.events.send(PlayerEvent::FileLoaded(false));
-                if reason == ffi::MPV_END_FILE_REASON_ERROR {
-                    self.pending_playlist.replace(None);
-                    let message = self.error_text(error);
-                    error!("playback failed: {message} ({error})");
-                    self.events.send(PlayerEvent::LoadFailed(message));
+
+                // If a newer `loadfile replace` already queued state (`resuming`,
+                // `cached_ranges_union`, `pending_playlist`), don't let the superseded file's
+                // `EndFile` wipe it or emit a misattributed `LoadFailed`.
+                let pending_replaces = self.pending_replace_ends.get();
+                if pending_replaces > 0 {
+                    self.pending_replace_ends.set(pending_replaces - 1);
+                    debug!(reason, error, "superseded file ended");
                 } else {
-                    debug!(reason, "file ended");
+                    self.pending_load.set(false);
+                    // A file that failed to load doesn't resume.
+                    self.resuming.set(None);
+                    self.cached_ranges_union.borrow_mut().clear();
+                    self.cache_ranges_sent.set(None);
+                    self.events.send(PlayerEvent::CacheRanges(Vec::new()));
+                    if reason == ffi::MPV_END_FILE_REASON_ERROR {
+                        self.pending_playlist.replace(None);
+                        let message = self.error_text(error);
+                        error!("playback failed: {message} ({error})");
+                        self.events.send(PlayerEvent::LoadFailed(message));
+                    } else {
+                        debug!(reason, "file ended");
+                    }
                 }
             }
             Event::VideoReconfig => {
@@ -1507,6 +1577,14 @@ impl<'a> Mpv<'a> {
                 self.log_pipeline();
             }
             Event::TracksChanged => self.events.send(PlayerEvent::Tracks(self.tracks())),
+            Event::CommandReply { userdata, error } => {
+                const SEEK_REPLY_ID: u64 = 0x5EED;
+                if userdata == SEEK_REPLY_ID && error < 0 {
+                    self.seeking_since.set(None);
+                    self.seek_target.set(None);
+                    self.refresh_time_pos();
+                }
+            }
             Event::PlaybackRestart => {
                 if crate::core::perf::enabled()
                     && let Some((action, started)) = self.perf_timing.take()
@@ -1516,7 +1594,8 @@ impl<'a> Mpv<'a> {
                         started.elapsed().as_millis()
                     );
                 }
-                self.seeking.set(false);
+                self.seeking_since.set(None);
+                self.seek_target.set(None);
                 self.refresh_time_pos();
                 self.check_video_output();
                 self.capture_history_thumbnail();
@@ -1597,7 +1676,7 @@ impl<'a> Mpv<'a> {
             .filter(|aspect| aspect.is_finite() && *aspect > 0.0)?;
         // The output applies the rotation, so `aspect` doesn't include it.
         let rotation = self.get_int(c"video-out-params/rotate").unwrap_or(0);
-        Some(if rotation % 180 == 90 {
+        Some(if rotation.rem_euclid(180) == 90 {
             1.0 / aspect
         } else {
             aspect
@@ -1740,10 +1819,10 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                     other => return other,
                 }
             }
-            (Some(_), Some(_)) => {
-                let ac = ai.next().unwrap().to_ascii_lowercase();
-                let bc = bi.next().unwrap().to_ascii_lowercase();
-                match ac.cmp(&bc) {
+            (Some(&&ac), Some(&&bc)) => {
+                ai.next();
+                bi.next();
+                match ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase()) {
                     std::cmp::Ordering::Equal => {}
                     other => return other,
                 }
@@ -1838,6 +1917,21 @@ fn playback_cache_dir() -> std::path::PathBuf {
 /// - Collapses consecutive `SeekAbsolute` to the last one.
 /// - Sums consecutive `SeekRelative` deltas.
 /// - Collapses consecutive `SetVolume` to the last one.
+fn is_global_state_command(cmd: &PlayerCommand) -> bool {
+    matches!(
+        cmd,
+        PlayerCommand::SetPersonalMode(_)
+            | PlayerCommand::SetVolume(_)
+            | PlayerCommand::AdjustVolume(_)
+            | PlayerCommand::SetMute(_)
+            | PlayerCommand::ToggleMute
+            | PlayerCommand::SetSpeed(_)
+            | PlayerCommand::CycleRepeat
+            | PlayerCommand::SetBuffer { .. }
+            | PlayerCommand::AdjustSubtitleDelay(_)
+    )
+}
+
 fn coalesce_commands(commands: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
     let start = commands
         .iter()
@@ -1845,14 +1939,17 @@ fn coalesce_commands(commands: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
             matches!(
                 c,
                 PlayerCommand::LoadFile(_)
-                | PlayerCommand::LoadIntro(_)
-                | PlayerCommand::LoadStream(_)
-                | PlayerCommand::Stop
+                    | PlayerCommand::LoadIntro(_)
+                    | PlayerCommand::LoadStream(_)
+                    | PlayerCommand::Stop
             )
         })
         .unwrap_or(0);
-    let mut out: Vec<PlayerCommand> = Vec::with_capacity(commands.len() - start);
-    for cmd in commands.into_iter().skip(start) {
+    let mut out: Vec<PlayerCommand> = Vec::with_capacity(commands.len());
+    for (idx, cmd) in commands.into_iter().enumerate() {
+        if idx < start && !is_global_state_command(&cmd) {
+            continue;
+        }
         match (out.last_mut(), &cmd) {
             (Some(PlayerCommand::SeekAbsolute(prev)), PlayerCommand::SeekAbsolute(next)) => {
                 *prev = *next;

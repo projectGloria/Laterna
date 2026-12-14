@@ -20,14 +20,21 @@ pub struct StoredCookie {
     pub value: String,
 }
 
-/// Formats cookies as an HTTP `Cookie` request header value (`name=value; ...`).
+/// Returns `true` if `cookie` is expired at `now_unix_secs` (`expires == 0` means session cookie).
+pub fn is_expired(cookie: &StoredCookie, now_unix_secs: i64) -> bool {
+    cookie.expires > 0 && cookie.expires <= now_unix_secs
+}
+
+/// Formats cookies as an HTTP `Cookie` request header value (`name=value; ...`),
+/// deduplicating by cookie name and skipping empty names.
 pub fn to_cookie_header(cookies: &[StoredCookie]) -> String {
+    let mut seen = std::collections::HashSet::new();
     let mut out = String::new();
-    for (idx, c) in cookies.iter().enumerate() {
-        if c.name.is_empty() {
+    for c in cookies {
+        if c.name.is_empty() || !seen.insert(c.name.as_str()) {
             continue;
         }
-        if idx > 0 && !out.is_empty() {
+        if !out.is_empty() {
             out.push_str("; ");
         }
         out.push_str(&c.name);
@@ -35,6 +42,20 @@ pub fn to_cookie_header(cookies: &[StoredCookie]) -> String {
         out.push_str(&c.value);
     }
     out
+}
+
+/// Removes orphaned `laterna_cookies_*` temp files left behind by prior crashes/aborts.
+pub fn cleanup_stale_temp_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("laterna_cookies_") && name.ends_with(".txt") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Formats cookies in Netscape HTTP Cookie File format for `yt-dlp --cookies`.
@@ -188,14 +209,15 @@ mod tests {
         assert!(h.starts_with("SAPISIDHASH 1700000000_"));
         assert_eq!(h.len(), "SAPISIDHASH 1700000000_".len() + 40);
 
-        let multi = youtube_auth_header(
+        let Some(multi) = youtube_auth_header(
             Some("a"),
             Some("b"),
             Some("c"),
             "https://www.youtube.com",
             1_700_000_000,
-        )
-        .expect("should build multi-scheme header");
+        ) else {
+            panic!("should build multi-scheme header");
+        };
         assert!(multi.contains("SAPISIDHASH "));
         assert!(multi.contains("SAPISID1PHASH "));
         assert!(multi.contains("SAPISID3PHASH "));
@@ -204,7 +226,8 @@ mod tests {
     #[test]
     fn temp_cookie_file_cleans_up_on_drop() {
         let path = {
-            let guard = TempCookieFile::write("test", &sample_cookies()).expect("write temp jar");
+            let guard = TempCookieFile::write("test", &sample_cookies())
+                .unwrap_or_else(|e| panic!("write temp jar: {e}"));
             assert!(guard.path().is_file());
             guard.path().to_path_buf()
         };

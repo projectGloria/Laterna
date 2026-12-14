@@ -13,7 +13,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tracing::{debug, error, info, warn};
 
 /// How long a caller waits for an answer before going on without one.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Must exceed SQLite's `busy_timeout` (2s) so contended reads don't spuriously time out as `None`.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum number of decoded RGBA avatars/thumbnails retained in SQLite `image_cache`.
+const MAX_IMAGE_CACHE_ROWS: i64 = 256;
 /// Positions closer to the start than this aren't worth resuming from.
 const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
@@ -69,6 +72,8 @@ pub struct HistoryEntry {
 
 enum Command {
     Progress(Progress),
+    /// Inserts or refreshes metadata/timestamp without clobbering an existing resume `position`.
+    TouchHistory(Progress),
     ResumePoint {
         path: String,
         reply: Sender<Option<f64>>,
@@ -130,6 +135,7 @@ enum Command {
         channel: String,
         delta_secs: u64,
     },
+    #[allow(dead_code)]
     ChannelStats {
         site_id: i32,
         channel: String,
@@ -171,6 +177,11 @@ impl Storage {
 
     pub fn save_progress(&self, progress: Progress) {
         self.send(Command::Progress(progress));
+    }
+
+    /// Inserts or refreshes a history entry on load without overwriting an existing resume point.
+    pub fn touch_history(&self, progress: Progress) {
+        self.send(Command::TouchHistory(progress));
     }
 
     /// Where to start `path`, if it was left partway through.
@@ -302,6 +313,7 @@ impl Storage {
         });
     }
 
+    #[allow(dead_code)]
     pub fn channel_stats(&self, site_id: i32, channel: &str) -> (u32, u64) {
         self.ask(|reply| Command::ChannelStats {
             site_id,
@@ -325,7 +337,7 @@ impl Storage {
     }
 
     pub fn save_cached_image(&self, key: &str, width: u32, height: u32, rgba: Vec<u8>) {
-        if width == 0 || height == 0 || rgba.is_empty() {
+        if !valid_rgba_len(width, height, rgba.len()) {
             return;
         }
         self.send(Command::SaveCachedImage {
@@ -635,6 +647,47 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                 personal
             ])?;
         }
+        Command::TouchHistory(progress) => {
+            let resume = resume_point(&progress);
+            let title = progress
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let channel = progress
+                .channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            let channel_id = progress
+                .channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let personal = i64::from(progress.is_personal);
+            debug!(path = progress.path, ?resume, "touching history");
+            db.prepare_cached(
+                "INSERT INTO history (path, title, channel, channel_id, position, duration, last_played, is_personal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7)
+                 ON CONFLICT (path) DO UPDATE SET
+                     title = CASE WHEN custom_title = 1 THEN title ELSE coalesce(excluded.title, title) END,
+                     channel = coalesce(excluded.channel, channel),
+                     channel_id = coalesce(excluded.channel_id, channel_id),
+                     position = coalesce(excluded.position, position),
+                     duration = coalesce(excluded.duration, duration),
+                     last_played = excluded.last_played,
+                     is_personal = CASE WHEN excluded.is_personal = 1 THEN 1 ELSE is_personal END",
+            )?
+            .execute(params![
+                progress.path,
+                title,
+                channel,
+                channel_id,
+                resume,
+                progress.duration,
+                personal
+            ])?;
+        }
         Command::ResumePoint { path, reply } => {
             let position = db
                 .prepare_cached("SELECT position FROM history WHERE path = ?1")?
@@ -703,7 +756,7 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                 "UPDATE history
                  SET title = coalesce(?2, title),
                      channel = coalesce(?3, channel),
-                     custom_title = ?4
+                     custom_title = CASE WHEN ?2 IS NOT NULL THEN ?4 ELSE custom_title END
                  WHERE path = ?1",
             )?
             .execute(params![path, title, channel, i64::from(custom_title)])?;
@@ -715,6 +768,9 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
         Command::RemoveHistory { path } => {
             db.prepare_cached("DELETE FROM history WHERE path = ?1")?
                 .execute([&path])?;
+            if let Some(thumb) = history_thumb_path(&path) {
+                let _ = std::fs::remove_file(thumb);
+            }
         }
         Command::Preference { key, reply } => {
             let value = db
@@ -841,6 +897,9 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
             let out = img.and_then(|(w, h, rgba)| {
                 let width = u32::try_from(w).ok()?;
                 let height = u32::try_from(h).ok()?;
+                if !valid_rgba_len(width, height, rgba.len()) {
+                    return None;
+                }
                 Some(CachedImage {
                     width,
                     height,
@@ -855,6 +914,9 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
             height,
             rgba,
         } => {
+            if !valid_rgba_len(width, height, rgba.len()) {
+                return Ok(());
+            }
             db.prepare_cached(
                 "INSERT INTO image_cache (cache_key, width, height, rgba, updated_at)
                  VALUES (?1, ?2, ?3, ?4, unixepoch())
@@ -865,10 +927,29 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                      updated_at = excluded.updated_at",
             )?
             .execute(params![key, i64::from(width), i64::from(height), rgba])?;
+            db.prepare_cached(
+                "DELETE FROM image_cache
+                 WHERE cache_key IN (
+                     SELECT cache_key FROM image_cache
+                     ORDER BY updated_at DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+            )?
+            .execute([MAX_IMAGE_CACHE_ROWS])?;
         }
         Command::Close => {}
     }
     Ok(())
+}
+
+fn valid_rgba_len(width: u32, height: u32, len: usize) -> bool {
+    width > 0
+        && height > 0
+        && usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            == Some(len)
 }
 
 /// Where to pick `progress` up again: `None` near the start, at the end, or close to it.

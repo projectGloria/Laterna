@@ -237,7 +237,7 @@ impl Overlay {
             }
         });
         component.on_seek_hovered(move |fraction| preview(f64::from(fraction)));
-        component.on_toggle_history(move || history_toggle());
+        component.on_toggle_history(history_toggle);
         component.on_history_picked(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 history_pick(index);
@@ -263,20 +263,20 @@ impl Overlay {
                 history_move_personal(index);
             }
         });
-        component.on_history_toggle_private_mode(move || history_toggle_private_mode());
+        component.on_history_toggle_private_mode(history_toggle_private_mode);
         component.on_history_clear_cache(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 history_clear_cache(index);
             }
         });
-        component.on_history_clear_all_cache(move || history_clear_all_cache());
-        component.on_history_closed(move || history_close());
+        component.on_history_clear_all_cache(history_clear_all_cache);
+        component.on_history_closed(history_close);
         component.on_search_picked(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 search_pick(index);
             }
         });
-        component.on_search_closed(move || search_close());
+        component.on_search_closed(search_close);
         component.on_channel_picked(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 channel_pick(index);
@@ -304,11 +304,11 @@ impl Overlay {
                 save_video_channel(index, from_search);
             }
         });
-        component.on_password_closed(move || password_close());
-        component.on_edit_pick_thumb(move || edit_pick_thumb());
-        component.on_edit_reset_thumb(move || edit_reset_thumb());
-        component.on_edit_save(move || edit_save());
-        component.on_edit_cancel(move || edit_cancel());
+        component.on_password_closed(password_close);
+        component.on_edit_pick_thumb(edit_pick_thumb);
+        component.on_edit_reset_thumb(edit_reset_thumb);
+        component.on_edit_save(edit_save);
+        component.on_edit_cancel(edit_cancel);
         component.on_toggle_accounts(accounts_toggle);
         component.on_account_action(move |index| {
             if let Ok(index) = usize::try_from(index) {

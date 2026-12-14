@@ -2,7 +2,7 @@
 //!
 //! Ranking order:
 //! - Tier 0: Channel name (or live-stream handle like `twitch.tv/<name>`) starts with query.
-//!           Both live streams and YouTube/other videos from that channel appear at the top.
+//!   Both live streams and YouTube/other videos from that channel appear at the top.
 //! - Tier 1: Channel name / live handle contains query.
 //! - Tier 2: Title starts with query or any word in title starts with query.
 //! - Tier 3: Title or URL contains query.

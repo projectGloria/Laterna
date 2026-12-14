@@ -26,6 +26,8 @@ const MEMORY_LIMIT: usize = 64 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 /// How many player commands one call into a plugin may make.
 const COMMAND_LIMIT: u32 = 100;
+/// How many log lines one call into a plugin may emit.
+const LOG_COUNT_LIMIT: u32 = 200;
 /// Longer log lines are cut.
 const LOG_LIMIT: usize = 2000;
 /// How many keys one plugin may bind.
@@ -58,6 +60,7 @@ struct Limits {
     timed_out: Cell<bool>,
     commands: Cell<u32>,
     writes: Cell<u32>,
+    logs: Cell<u32>,
     stop: Arc<AtomicBool>,
 }
 
@@ -106,6 +109,7 @@ impl Plugin {
             timed_out: Cell::new(false),
             commands: Cell::new(0),
             writes: Cell::new(0),
+            logs: Cell::new(0),
             stop: Arc::clone(&services.stop),
         });
         {
@@ -203,7 +207,13 @@ impl Plugin {
 
     /// Calls the handler of one of its buttons.
     pub fn click(&self, id: u32) -> Result<(), Failure> {
-        self.call(|ctx| Ok(("click", Value::new_int(ctx.clone(), id as i32))))
+        self.call(|ctx| {
+            let val = i32::try_from(id).map_or_else(
+                |_| Value::new_float(ctx.clone(), f64::from(id)),
+                |n| Value::new_int(ctx.clone(), n),
+            );
+            Ok(("click", val))
+        })
     }
 
     /// Calls the handler bound to the key.
@@ -338,11 +348,21 @@ impl Limits {
         Ok(())
     }
 
+    fn count_log(&self) -> bool {
+        let count = self.logs.get() + 1;
+        if count > LOG_COUNT_LIMIT {
+            return false;
+        }
+        self.logs.set(count);
+        true
+    }
+
     /// Runs a call into the plugin under the time and command limits.
     fn guard<R>(&self, call: impl FnOnce() -> R) -> R {
         self.deadline.set(Some(Instant::now() + TIME_LIMIT));
         self.commands.set(0);
         self.writes.set(0);
+        self.logs.set(0);
         let result = call();
         self.deadline.set(None);
         result
@@ -463,6 +483,12 @@ fn native<'js>(ctx: &Ctx<'js>, shared: &Shared<'_>) -> rquickjs::Result<Object<'
         let plugin = Rc::clone(plugin);
         move |ctx: Ctx<'js>, text: String, seconds: f64| -> rquickjs::Result<()> {
             limits.count_command(&ctx)?;
+            if !seconds.is_finite() {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "seconds must be a finite number",
+                ));
+            }
             requests.send(Request::Toast(Toast {
                 plugin: plugin.to_string(),
                 text: cut(text, TOAST_LIMIT),
@@ -483,7 +509,10 @@ fn native<'js>(ctx: &Ctx<'js>, shared: &Shared<'_>) -> rquickjs::Result<Object<'
                     &format!("a plugin may add {BUTTON_LIMIT} buttons"),
                 ));
             }
-            let id = buttons.next_id.get();
+            let mut id = buttons.next_id.get();
+            while list.iter().any(|(existing, _)| *existing == id) {
+                id = id.wrapping_add(1);
+            }
             buttons.next_id.set(id.wrapping_add(1));
             list.push((id, label));
             Ok(id)
@@ -521,7 +550,11 @@ fn native<'js>(ctx: &Ctx<'js>, shared: &Shared<'_>) -> rquickjs::Result<Object<'
     native.set("removeButton", Function::new(ctx.clone(), remove_button)?)?;
     let log = {
         let plugin = Rc::clone(plugin);
+        let limits = Rc::clone(limits);
         move |level: i32, text: String| {
+            if !limits.count_log() {
+                return;
+            }
             let text = cut(text, LOG_LIMIT);
             match level {
                 0 => debug!(target: "plugin", "[{plugin}] {text}"),
@@ -542,8 +575,18 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
         "pause" => PlayerCommand::SetPaused(true),
         "togglePause" => PlayerCommand::TogglePause,
         // Saturates, as a seek that far ends up at either end anyway.
-        "seek" => PlayerCommand::SeekRelative(number.round() as i32),
-        "seekTo" => PlayerCommand::SeekAbsolute(number.max(0.0)),
+        "seek" => {
+            if !number.is_finite() {
+                return Err("seconds must be a finite number".into());
+            }
+            PlayerCommand::SeekRelative(number.round() as i32)
+        }
+        "seekTo" => {
+            if !number.is_finite() {
+                return Err("seconds must be a finite number".into());
+            }
+            PlayerCommand::SeekAbsolute(number.max(0.0))
+        }
         "open" => {
             // A local file or a web link, but none of mpv's other protocols.
             if !Path::new(&text).is_absolute() && !crate::stream::is_link(&text) {
@@ -551,7 +594,12 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
             }
             PlayerCommand::LoadFile(text)
         }
-        "setVolume" => PlayerCommand::SetVolume(number.clamp(0.0, 100.0)),
+        "setVolume" => {
+            if !number.is_finite() {
+                return Err("volume must be a finite number".into());
+            }
+            PlayerCommand::SetVolume(number.clamp(0.0, 100.0))
+        }
         "setMuted" => PlayerCommand::SetMute(number != 0.0),
         _ => return Err(format!("unknown command '{name}'")),
     })

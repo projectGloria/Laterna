@@ -117,8 +117,9 @@ fn handle_message(
         }
         // Let the host handle resizing along its outer edges even though the overlay covers the
         // full client area.
-        WM_NCHITTEST => win32::is_resize_border(host, lparam)
-            .then_some(LRESULT(HTTRANSPARENT as i32 as isize)),
+        WM_NCHITTEST => {
+            win32::is_resize_border(host, lparam).then_some(LRESULT(HTTRANSPARENT as isize))
+        }
         WM_MOUSEACTIVATE => {
             activate_host(host);
             Some(LRESULT(MA_NOACTIVATE as isize))

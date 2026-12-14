@@ -258,7 +258,7 @@ fn plugin_thread(messages: Receiver<Message>, services: Services) {
         Ok(watcher)
     });
     // Kept alive for the whole loop. Without it, nothing is ever received from `changes`.
-    let (_watcher, changes) = match watcher {
+    let (_watcher, mut changes) = match watcher {
         Ok(watcher) => (Some(watcher), change_rx),
         Err(err) => {
             error!(
@@ -278,8 +278,11 @@ fn plugin_thread(messages: Receiver<Message>, services: Services) {
         keys: BTreeSet::new(),
         buttons: Vec::new(),
     };
-    plugins.rescan();
-    let mut reload_at = None;
+    let mut reload_at = if plugins.rescan() {
+        Some(Instant::now() + RELOAD_DELAY)
+    } else {
+        None
+    };
     loop {
         let reload = reload_at.map_or_else(never, at);
         select! {
@@ -291,20 +294,28 @@ fn plugin_thread(messages: Receiver<Message>, services: Services) {
             },
             recv(changes) -> change => match change {
                 Ok(Ok(event)) => {
-                    if event.paths.iter().any(|path| is_script(path)) {
+                    if event.paths.iter().any(|path| is_script(path)) && reload_at.is_none() {
                         reload_at = Some(Instant::now() + RELOAD_DELAY);
                     }
                 }
                 // Events may have been lost, so look at every file.
                 Ok(Err(err)) => {
                     warn!(%err, "watching the plugins folder");
-                    reload_at = Some(Instant::now() + RELOAD_DELAY);
+                    if reload_at.is_none() {
+                        reload_at = Some(Instant::now() + RELOAD_DELAY);
+                    }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    warn!("plugins folder watcher stopped; hot-reload disabled");
+                    changes = never();
+                }
             },
             recv(reload) -> _ => {
-                reload_at = None;
-                plugins.rescan();
+                reload_at = if plugins.rescan() {
+                    Some(Instant::now() + RELOAD_DELAY)
+                } else {
+                    None
+                };
             }
         }
     }
@@ -342,7 +353,9 @@ struct Plugins {
 
 impl Plugins {
     /// Loads new and changed files, and unloads those that are gone.
-    fn rescan(&mut self) {
+    /// Returns `true` if a transient file read error occurred and another scan should be retried.
+    fn rescan(&mut self) -> bool {
+        let mut retry_needed = false;
         let found = self.scripts();
         let gone: Vec<String> = self
             .loaded
@@ -367,12 +380,43 @@ impl Plugins {
             {
                 continue;
             }
+            // Read the file before unloading the previous instance so a transient Windows sharing
+            // violation doesn't permanently disable the plugin with the new `stamp`.
+            if stamp.len > SIZE_LIMIT {
+                warn!(
+                    "plugin {name} is larger than {} MiB, not loading it",
+                    SIZE_LIMIT >> 20
+                );
+                let reloading = self
+                    .loaded
+                    .remove(&name)
+                    .is_some_and(|entry| entry.plugin.is_some());
+                if reloading {
+                    info!("unloaded plugin {name}");
+                }
+                self.loaded.insert(
+                    name,
+                    Entry {
+                        stamp,
+                        plugin: None,
+                    },
+                );
+                continue;
+            }
+            let source = match fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(err) => {
+                    warn!("could not read plugin {name} (will retry): {err}");
+                    retry_needed = true;
+                    continue;
+                }
+            };
             // Gone before the new one starts, as plugins share nothing.
             let reloading = self
                 .loaded
                 .remove(&name)
                 .is_some_and(|entry| entry.plugin.is_some());
-            let plugin = self.load(&name, &path, stamp);
+            let plugin = self.load_source(&name, source);
             if plugin.is_some() {
                 info!(
                     "{} plugin {name}",
@@ -384,6 +428,7 @@ impl Plugins {
             self.loaded.insert(name, Entry { stamp, plugin });
         }
         self.sync();
+        retry_needed
     }
 
     /// The `*.js` files in the folder.
@@ -423,21 +468,7 @@ impl Plugins {
         found
     }
 
-    fn load(&self, name: &str, path: &Path, stamp: Stamp) -> Option<Plugin> {
-        if stamp.len > SIZE_LIMIT {
-            warn!(
-                "plugin {name} is larger than {} MiB, not loading it",
-                SIZE_LIMIT >> 20
-            );
-            return None;
-        }
-        let source = match fs::read_to_string(path) {
-            Ok(source) => source,
-            Err(err) => {
-                warn!("could not read plugin {name}: {err}");
-                return None;
-            }
-        };
+    fn load_source(&self, name: &str, source: String) -> Option<Plugin> {
         // Read before every start, as the plugin may have been storing until it was unloaded.
         let data = self.services.storage.plugin_data(name);
         if data.is_none() {

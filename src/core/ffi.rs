@@ -31,6 +31,7 @@ pub type MpvEventId = c_int;
 pub const MPV_EVENT_NONE: MpvEventId = 0;
 pub const MPV_EVENT_SHUTDOWN: MpvEventId = 1;
 pub const MPV_EVENT_LOG_MESSAGE: MpvEventId = 2;
+pub const MPV_EVENT_COMMAND_REPLY: MpvEventId = 5;
 pub const MPV_EVENT_END_FILE: MpvEventId = 7;
 pub const MPV_EVENT_FILE_LOADED: MpvEventId = 8;
 pub const MPV_EVENT_VIDEO_RECONFIG: MpvEventId = 17;
