@@ -1,0 +1,76 @@
+// Data passed between Rust and the HUD. Re-exported by overlay.slint for the generated Rust code.
+
+export struct MenuRow {
+    label: string,
+    heading: bool,
+    checked: bool,
+}
+
+// One cached/buffered time interval on the seekbar, in seconds.
+export struct CacheRange {
+    start: float,
+    end: float,
+}
+
+// One entry in the Watch History overlay.
+export struct HistoryItem {
+    title: string,
+    subtitle: string,
+    time-text: string,
+    progress: float,
+    site-id: int,
+    thumbnail: image,
+    has-thumbnail: bool,
+    cache-size: string,
+}
+
+export struct SavedChannelRow {
+    title: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
+// One platform row in the Accounts overlay.
+export struct AccountRow {
+    platform-id: int,
+    name: string,
+    status: string,
+    signed-in: bool,
+    busy: bool,
+    avatar: image,
+    has-avatar: bool,
+    can-pin: bool,
+    pinned: bool,
+    pin-label: string,
+}
+
+// Per-channel earned points & watch time shown in the Accounts footer.
+export struct SessionPointsItem {
+    site-id: int,
+    channel: string,
+    points-text: string,
+    watch-time-text: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
+// One channel row in Options watch orders or points history.
+export struct WatchChannelRow {
+    site-id: int,
+    channel: string,
+    points-text: string,
+    watch-time-text: string,
+    avatar: image,
+    has-avatar: bool,
+}
+
+// One badge in the bottom-right stack.
+export struct UserBadgeItem {
+    site-id: int,
+    name: string,
+    subtitle: string,
+    channel: string,
+    avatar: image,
+    has-avatar: bool,
+    health: int,
+}

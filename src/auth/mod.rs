@@ -140,8 +140,8 @@ impl StoredAccount {
             .get("platform")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing platform field".to_owned())?;
-        let platform = Platform::from_slug(slug)
-            .ok_or_else(|| format!("unknown platform slug: {slug}"))?;
+        let platform =
+            Platform::from_slug(slug).ok_or_else(|| format!("unknown platform slug: {slug}"))?;
         let username = root
             .get("username")
             .and_then(Value::as_str)
@@ -154,10 +154,7 @@ impl StoredAccount {
             .get("user_agent")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let updated_at = root
-            .get("updated_at")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let updated_at = root.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
         let cookies_arr = root
             .get("cookies")
             .and_then(Value::as_array)
@@ -229,14 +226,21 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
+    // `rename` replaces the old file atomically on Windows. It fails mostly while something such
+    // as an antivirus scanner briefly holds the file, so it is retried, and the old file is never
+    // deleted first: on failure the account stays as it was saved last.
+    let mut last_err = None;
+    for attempt in 0..4u64 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
         }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 impl AuthStore {
@@ -361,7 +365,11 @@ impl AuthStore {
             .map(|c| c.value.clone())
     }
 
-    pub fn cookie_header_for_domain(&self, platform: Platform, domain_suffix: &str) -> Option<String> {
+    pub fn cookie_header_for_domain(
+        &self,
+        platform: Platform,
+        domain_suffix: &str,
+    ) -> Option<String> {
         let now = now_unix_secs();
         let guard = self.accounts.read();
         let (_, account) = guard.get(&platform)?;
@@ -464,7 +472,9 @@ impl AuthStore {
         let session_gen = self
             .next_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.accounts.write().insert(platform, (session_gen, account));
+        self.accounts
+            .write()
+            .insert(platform, (session_gen, account));
         Ok(())
     }
 
@@ -587,10 +597,7 @@ impl AuthController {
                 if global().session_gen(platform) != Some(expected_gen) {
                     return;
                 }
-                outbox.send(AuthEvent::ProfileLoaded {
-                    platform,
-                    avatar,
-                });
+                outbox.send(AuthEvent::ProfileLoaded { platform, avatar });
             });
     }
 
@@ -659,9 +666,10 @@ fn fetch_platform_profile(platform: Platform) -> (Option<String>, Option<String>
             if !bearer.is_empty() {
                 headers.push(("Authorization", bearer.as_str()));
             }
-            let Ok(bytes) =
-                crate::stream::http::get_bytes_with_fallback("https://kick.com/api/v1/user", &headers)
-            else {
+            let Ok(bytes) = crate::stream::http::get_bytes_with_fallback(
+                "https://kick.com/api/v1/user",
+                &headers,
+            ) else {
                 return (None, None);
             };
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
@@ -692,7 +700,8 @@ fn fetch_platform_profile(platform: Platform) -> (Option<String>, Option<String>
             else {
                 return (None, None);
             };
-            let sapisid = store.cookie_value_for_domain(Platform::YouTube, "SAPISID", "youtube.com");
+            let sapisid =
+                store.cookie_value_for_domain(Platform::YouTube, "SAPISID", "youtube.com");
             let sapisid1p = store.cookie_value_for_domain(
                 Platform::YouTube,
                 "__Secure-1PAPISID",
@@ -822,13 +831,11 @@ pub fn parse_youtube_account_menu(resp: &Value) -> (Option<String>, Option<Strin
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| {
-                    v.get("runs")
-                        .and_then(Value::as_array)
-                        .map(|runs| {
-                            runs.iter()
-                                .filter_map(|r| r.get("text").and_then(Value::as_str))
-                                .collect::<String>()
-                        })
+                    v.get("runs").and_then(Value::as_array).map(|runs| {
+                        runs.iter()
+                            .filter_map(|r| r.get("text").and_then(Value::as_str))
+                            .collect::<String>()
+                    })
                 })
         })
         .map(|s| s.trim().to_owned())
@@ -987,6 +994,9 @@ mod tests {
         let html = r#"<html><script>var ytInitialData = {"topbar":{"desktopTopbarRenderer":{"topbarButtons":[{"topbarMenuButtonRenderer":{"avatar":{"thumbnails":[{"url":"https://yt3.ggpht.com/avatar88.jpg","width":88,"height":88}]}}}]}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"title":{"dynamicTextViewModel":{"text":{"content":"Nihil"}}}}}}}};</script></html>"#;
         let (name, avatar) = parse_youtube_feed_you_html(html);
         assert_eq!(name.as_deref(), Some("Nihil"));
-        assert_eq!(avatar.as_deref(), Some("https://yt3.ggpht.com/avatar88.jpg"));
+        assert_eq!(
+            avatar.as_deref(),
+            Some("https://yt3.ggpht.com/avatar88.jpg")
+        );
     }
 }

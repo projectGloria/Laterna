@@ -8,13 +8,14 @@ use slint::platform::WindowEvent;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
-    ComponentHandle, Image, LogicalPosition, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+    ComponentHandle, Image, LogicalPosition, Model, ModelRc, SharedString, Timer, TimerMode,
+    VecModel,
 };
 use tracing::{debug, warn};
 
 use super::generated::{
-    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SavedChannelRow, SessionPointsItem, UserBadgeItem,
-    WatchChannelRow,
+    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SavedChannelRow,
+    SessionPointsItem, UserBadgeItem, WatchChannelRow,
 };
 use crate::core::mpv::{PlayerCommand, RepeatMode};
 use crate::platform::win32::{self, WindowMode};
@@ -64,6 +65,11 @@ pub struct Hud {
     duration: Cell<Option<f64>>,
     paused: Cell<bool>,
     speed: Cell<f64>,
+    /// mpv reports these twice a second; they are shown only while the HUD is visible.
+    cache_duration: Cell<Option<f64>>,
+    cache_ranges: RefCell<Vec<(f64, f64)>>,
+    /// Whether the cache state changed since it was last given to the component.
+    cache_dirty: Cell<bool>,
     history_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     search_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     channel_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
@@ -87,6 +93,9 @@ impl Hud {
             duration: Cell::new(None),
             paused: Cell::new(false),
             speed: Cell::new(1.0),
+            cache_duration: Cell::new(None),
+            cache_ranges: RefCell::new(Vec::new()),
+            cache_dirty: Cell::new(false),
             history_model: RefCell::new(None),
             search_model: RefCell::new(None),
             channel_model: RefCell::new(None),
@@ -333,8 +342,8 @@ impl Hud {
         let weak_timer = Rc::downgrade(&self.indicator_timer);
         self.indicator_timer
             .start(TimerMode::Repeated, INDICATOR_FRAME, move || {
-                let p = (started.elapsed().as_secs_f32() / INDICATOR_DURATION.as_secs_f32())
-                    .min(1.0);
+                let p =
+                    (started.elapsed().as_secs_f32() / INDICATOR_DURATION.as_secs_f32()).min(1.0);
                 if p >= 1.0 {
                     if let Some(component) = weak_comp.upgrade() {
                         component.set_indicator_kind(0);
@@ -357,25 +366,41 @@ impl Hud {
         }
     }
 
+    // Like the position, the cache is only shown in the bars, and changes often: it is kept here
+    // while the HUD is hidden, so that the overlay isn't repainted for nothing.
     pub fn set_cache_duration(&self, seconds: Option<f64>) {
-        if let Some(component) = self.component.upgrade() {
-            let text = seconds.map(format_cache).unwrap_or_default();
-            component.set_cache_text(text.into());
-            component.set_cache_duration(seconds.unwrap_or(0.0).max(0.0) as f32);
+        if self.cache_duration.replace(seconds) != seconds {
+            self.cache_dirty.set(true);
+            self.update();
         }
     }
 
     pub fn set_cache_ranges(&self, ranges: &[(f64, f64)]) {
-        if let Some(component) = self.component.upgrade() {
-            let items: Vec<CacheRange> = ranges
-                .iter()
-                .map(|&(start, end)| CacheRange {
-                    start: start as f32,
-                    end: end as f32,
-                })
-                .collect();
-            component.set_cache_ranges(ModelRc::new(VecModel::from(items)));
+        if self.cache_ranges.borrow().as_slice() != ranges {
+            *self.cache_ranges.borrow_mut() = ranges.to_vec();
+            self.cache_dirty.set(true);
+            self.update();
         }
+    }
+
+    fn apply_cache(&self, component: &OverlayWindow) {
+        if !self.cache_dirty.replace(false) {
+            return;
+        }
+        let seconds = self.cache_duration.get();
+        let text = seconds.map(format_cache).unwrap_or_default();
+        component.set_cache_text(text.into());
+        component.set_cache_duration(seconds.unwrap_or(0.0).max(0.0) as f32);
+        let items: Vec<CacheRange> = self
+            .cache_ranges
+            .borrow()
+            .iter()
+            .map(|&(start, end)| CacheRange {
+                start: start as f32,
+                end: end as f32,
+            })
+            .collect();
+        component.set_cache_ranges(ModelRc::new(VecModel::from(items)));
     }
 
     pub fn set_has_playlist(&self, has_playlist: bool) {
@@ -578,8 +603,7 @@ impl Hud {
                             }
                             return;
                         };
-                        let pulse =
-                            0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
+                        let pulse = 0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
                         component.set_connecting_pulse(pulse);
                     },
                 );
@@ -711,6 +735,14 @@ impl Hud {
         }
     }
 
+    pub fn update_search_item(&self, index: usize, item: HistoryItem) {
+        if let Some(model) = self.search_model.borrow().as_ref()
+            && index < slint::Model::row_count(model.as_ref())
+        {
+            slint::Model::set_row_data(model.as_ref(), index, item);
+        }
+    }
+
     pub fn set_search_selected(&self, index: usize) {
         if let Some(component) = self.component.upgrade() {
             component.set_search_selected(index as i32);
@@ -766,8 +798,13 @@ impl Hud {
             let top = selected as f32 * row_height;
             let bottom = top + row_height;
             let scroll = -component.get_saved_channels_scroll_y();
-            let max_scroll = (component.get_saved_channels().row_count() as f32 * row_height - viewport).max(0.0);
-            let scroll = scroll.max(bottom - viewport).min(top).clamp(0.0, max_scroll);
+            let max_scroll = (component.get_saved_channels().row_count() as f32 * row_height
+                - viewport)
+                .max(0.0);
+            let scroll = scroll
+                .max(bottom - viewport)
+                .min(top)
+                .clamp(0.0, max_scroll);
             component.set_saved_channels_scroll_y(-scroll);
         }
     }
@@ -964,6 +1001,7 @@ impl Hud {
         component.set_duration(self.duration.get().unwrap_or(0.0) as f32);
         // Without a file, mpv isn't paused either.
         component.set_playing(position.is_some() && !self.paused.get());
+        self.apply_cache(&component);
     }
 }
 

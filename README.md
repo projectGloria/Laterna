@@ -7,7 +7,7 @@
 Frameless Windows media player built with Rust, libmpv, and Slint.
 
 <img src="https://img.shields.io/badge/Rust-2024-E70000?style=flat-square" alt="Rust 2024" />
-<img src="https://img.shields.io/badge/version-0.9.2-2b2d34?style=flat-square" alt="Version 0.9.2" />
+<img src="https://img.shields.io/badge/version-0.9.10-2b2d34?style=flat-square" alt="Version 0.9.10" />
 <img src="https://img.shields.io/badge/platform-Windows-2b2d34?style=flat-square" alt="Platform Windows" />
 <img src="https://img.shields.io/github/last-commit/projectGloria/Laterna?style=flat-square&color=E70000" alt="Last commit" />
 
@@ -32,7 +32,9 @@ Laterna is a Windows desktop media player written in Rust that pairs a frameless
 - **Web streaming via `yt-dlp`** — Open links via `Ctrl+V` or drag-and-drop with branded site icons (YouTube, Twitch, Kick, X, Vimeo, Reddit, TikTok, Bilibili, Dailymotion), a corner-bracket link status card (`Opening`, `Opened`, `Failed`), and seekbar network cache visualization (`demuxer-cache-duration`).
 - **Watch History (`Ctrl+H`)** — Corner-bracket overlay accessible via `Ctrl+H` or the bottom-bar clock button, displaying 16:9 cached thumbnails, site badges, playback progress bars, relative timestamps, click-to-play, and per-item removal.
 - **Responsive HUD & animations** — Scales top/bottom bars, seekbar, preview thumbnails, status card, and history overlay from Picture-in-Picture through windowed to fullscreen, with asymmetric hover/idle fade transitions and Montserrat Bold typography.
-- **Sandboxed QuickJS plugins** — Hot-reloads `*.js` scripts from `%APPDATA%\Laterna\plugins` with custom keybindings, bottom-bar buttons, toasts, and isolated per-plugin SQLite storage.
+- **Sandboxed QuickJS plugins** — Hot-reloads `*.js` scripts from `%APPDATA%\Laterna\plugins` with custom keybindings, bottom-bar buttons, toasts, and isolated per-plugin SQLite storage. Plugins can open local files and web links, but not network (UNC) paths.
+- **Personal History (`Ctrl+N`)** — A password-locked view of private watch history. The password (PBKDF2-HMAC-SHA256) only locks the view: the history itself is stored unencrypted with the rest of the database.
+- **Channel points (opt-in)** — When turned on in the Accounts panel, Laterna claims Twitch and Kick channel-point bonuses for signed-in accounts. It is off by default.
 
 ## Screenshots
 
@@ -55,7 +57,7 @@ flowchart LR
 
 ### Installer (Windows)
 
-Download `Laterna_0.9.2_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
+Download `Laterna_0.9.10_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
 
 ### Build from source
 
@@ -95,7 +97,7 @@ Drop an `.srt` file onto Laterna while a video is open to load and select it as 
 The installer places [Laterna.cfg](Laterna.cfg) next to `laterna.exe`. Laterna reads it on startup and creates a default copy if it is missing. Edit the file in a text editor and restart Laterna to apply changes.
 
 - `[preferences]` contains startup overrides for the options Laterna normally remembers. Leave an option commented out to use your saved value.
-- `[playback]` controls the initial playback settings, seek and volume increments, speed presets, and subtitle delay step.
+- `[playback]` controls the initial playback settings, seek and volume increments, speed presets, and subtitle delay step. `fast_render = true` switches to cheaper video scaling (mpv's `fast` profile) for busy or weak GPUs.
 - `[keys]` and `[menu_keys]` list the built-in shortcuts. Use commas for alternate keys and an empty string to disable a shortcut. Invalid or duplicate shortcuts restore the defaults for that section.
 - `[environment]` configures diagnostics and custom paths. An environment variable takes precedence over the corresponding file entry.
 

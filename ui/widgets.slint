@@ -1,0 +1,158 @@
+// Small reusable controls of the HUD.
+
+import { MenuRow } from "types.slint";
+
+// Branded SVG icon for known streaming sites (1=YouTube, 2=Twitch, 3=Kick, etc.).
+export component SiteIcon inherits Image {
+    in property <int> site-id;
+    image-fit: contain;
+    source: site-id == 1 ? @image-url("icons/youtube.svg")
+        : site-id == 2 ? @image-url("icons/twitch.svg")
+        : site-id == 3 ? @image-url("icons/kick.svg")
+        : site-id == 4 ? @image-url("icons/x.svg")
+        : site-id == 5 ? @image-url("icons/vimeo.svg")
+        : site-id == 6 ? @image-url("icons/reddit.svg")
+        : site-id == 7 ? @image-url("icons/tiktok.svg")
+        : site-id == 8 ? @image-url("icons/bilibili.svg")
+        : site-id == 9 ? @image-url("icons/dailymotion.svg")
+        : @image-url("icons/link.svg");
+}
+
+// Monochrome vector glyph for minimal HUD profile badges.
+export component MinimalSiteGlyph inherits Path {
+    in property <int> site-id;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill-rule: evenodd;
+    commands: site-id == 1
+        ? "M23.5 6.19a3.02 3.02 0 0 0-2.12-2.14C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.38.55A3.02 3.02 0 0 0 .5 6.19C0 8.07 0 12 0 12s0 3.93.5 5.81a3.02 3.02 0 0 0 2.12 2.14c1.88.55 9.38.55 9.38.55s7.5 0 9.38-.55a3.02 3.02 0 0 0 2.12-2.14C24 15.93 24 12 24 12s0-3.93-.5-5.81z M9.6 15.57V8.43L15.82 12 9.6 15.57z"
+        : site-id == 2
+        ? "M4.265 3 3 6.236v13.223h4.502V22l2.531-2.541h3.937L21 12.429V3H4.265zm14.907 8.59-3.094 3.094h-4.782l-2.671 2.671v-2.671H5.53V4.687h13.642v6.903z M15.656 7.5h1.688v4.781h-1.688V7.5zm-4.5 0h1.688v4.781h-1.688V7.5z"
+        : site-id == 3
+        ? "M3 2h5.5v5.5H11V5h2.5V2.5H21V8h-2.5v2.5H16v3h2.5V16H21v5.5h-7.5V19H11v-2.5H8.5V22H3V2z"
+        : "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z";
+}
+
+// A 16px (scaled) icon on a button of the bottom bar. An icon is a filled path, a stroked one, or both.
+export component BarButton inherits TouchArea {
+    in property <string> fill-commands;
+    in property <string> stroke-commands;
+    in property <float> ui-scale: 1.0;
+    width: 40px * self.ui-scale;
+    height: 48px * self.ui-scale;
+
+    Rectangle {
+        width: 34px * root.ui-scale;
+        height: 34px * root.ui-scale;
+        border-radius: 4px * root.ui-scale;
+        background: root.has-hover ? #ffffff24 : transparent;
+    }
+
+    Path {
+        visible: root.fill-commands != "";
+        width: 16px * root.ui-scale;
+        height: 16px * root.ui-scale;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: root.has-hover ? #ffffff : #ffffffd0;
+        commands: root.fill-commands;
+    }
+
+    Path {
+        visible: root.stroke-commands != "";
+        width: 16px * root.ui-scale;
+        height: 16px * root.ui-scale;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: root.has-hover ? #ffffff : #ffffffd0;
+        stroke-width: 1.5px;
+        commands: root.stroke-commands;
+    }
+}
+
+// A plugin's button on the bar: its label, on a faint background so that it reads as a button.
+export component PluginButton inherits TouchArea {
+    in property <string> label;
+    preferred-width: min(text.preferred-width + 20px, 160px);
+    horizontal-stretch: 0;
+    height: 28px;
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.pressed ? #ffffff40 : root.has-hover ? #ffffff2c : #ffffff14;
+    }
+
+    text := Text {
+        x: 10px;
+        width: parent.width - 20px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        text: root.label;
+        overflow: elide;
+        color: root.has-hover ? #ffffff : #ffffffe0;
+        font-size: 12px;
+    }
+}
+
+// A row of the quality and track menu: a heading, or a choice that may be ticked.
+export component MenuItem inherits TouchArea {
+    in property <MenuRow> entry;
+    height: self.entry.heading ? 26px : 28px;
+    enabled: !self.entry.heading;
+
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        border-radius: 4px;
+        background: root.entry.heading ? transparent : root.has-hover ? #ffffff24 : transparent;
+    }
+
+    Path {
+        visible: root.entry.checked;
+        x: 12px;
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        fill: transparent;
+        stroke: white;
+        stroke-width: 1.5px;
+        commands: "M 1.5 6.5 L 4.5 9.5 L 10.5 2.5";
+    }
+
+    Text {
+        x: root.entry.heading ? 12px : 32px;
+        width: parent.width - self.x - 12px;
+        vertical-alignment: center;
+        text: root.entry.label;
+        overflow: elide;
+        color: root.entry.heading ? #ffffff90 : white;
+        font-size: root.entry.heading ? 11px : 13px;
+    }
+}
+
+// A caption button as Windows draws them: 46 by 32, with a 10px glyph.
+export component CaptionButton inherits TouchArea {
+    in property <string> glyph;
+    in property <brush> hover-background: #ffffff24;
+    width: 46px;
+    height: 32px;
+
+    Rectangle {
+        background: root.pressed ? root.hover-background.darker(20%)
+            : root.has-hover ? root.hover-background : transparent;
+    }
+
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        fill: transparent;
+        stroke: white;
+        stroke-width: 1px;
+        commands: root.glyph;
+    }
+}
+

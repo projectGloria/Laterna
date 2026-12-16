@@ -7,8 +7,7 @@ use std::time::Duration;
 use serde_json::Value;
 use ureq::config::IpFamily;
 
-pub const BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
@@ -131,7 +130,9 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let mut resp = req.send(payload).map_err(|err| format!("POST {url}: {err}"))?;
+    let mut resp = req
+        .send(payload)
+        .map_err(|err| format!("POST {url}: {err}"))?;
     let status = resp.status().as_u16();
     let text = resp
         .body_mut()
@@ -157,9 +158,7 @@ pub fn post_raw_with_headers(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let resp = req
-        .send(body)
-        .map_err(|err| format!("POST {url}: {err}"))?;
+    let resp = req.send(body).map_err(|err| format!("POST {url}: {err}"))?;
     Ok(resp.status().as_u16())
 }
 

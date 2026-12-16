@@ -684,6 +684,10 @@ impl<'a> Mpv<'a> {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
         }
+        if crate::config::get().fast_render {
+            info!("fast_render: using mpv's fast profile");
+            let _ = self.set_option(c"profile", c"fast");
+        }
         let forward_secs = crate::config::startup_preference(&self.storage, BUFFER_FORWARD_KEY)
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(DEFAULT_BUFFER_FORWARD_SECS)
@@ -794,16 +798,8 @@ impl<'a> Mpv<'a> {
                 c"demuxer-cache-duration",
                 ffi::MPV_FORMAT_DOUBLE,
             ),
-            (
-                ID_CACHE_TIME,
-                c"demuxer-cache-time",
-                ffi::MPV_FORMAT_DOUBLE,
-            ),
-            (
-                ID_CACHE_STATE,
-                c"demuxer-cache-state",
-                ffi::MPV_FORMAT_NODE,
-            ),
+            (ID_CACHE_TIME, c"demuxer-cache-time", ffi::MPV_FORMAT_DOUBLE),
+            (ID_CACHE_STATE, c"demuxer-cache-state", ffi::MPV_FORMAT_NODE),
         ] {
             // SAFETY: `ctx` is valid and `name` is a C string.
             let code = unsafe { (self.api.observe_property)(self.ctx, id, name.as_ptr(), format) };
@@ -954,7 +950,8 @@ impl<'a> Mpv<'a> {
                 self.reset_stream_cache_state(true, stream.live);
                 if !stream.live && !stream.initial_cache_ranges.is_empty() {
                     *self.cached_ranges_union.borrow_mut() = stream.initial_cache_ranges.clone();
-                    self.events.send(PlayerEvent::CacheRanges(stream.initial_cache_ranges));
+                    self.events
+                        .send(PlayerEvent::CacheRanges(stream.initial_cache_ranges));
                 }
                 let resume = match stream.start {
                     _ if stream.live => None,
@@ -1904,7 +1901,11 @@ pub(crate) unsafe fn copy_str(text: *const c_char) -> String {
 
 fn playback_cache_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("Laterna").join("playback-cache"))
+        .map(|d| {
+            std::path::PathBuf::from(d)
+                .join("Laterna")
+                .join("playback-cache")
+        })
         .unwrap_or_else(|| std::env::temp_dir().join("laterna-playback-cache"));
     if std::fs::create_dir_all(&base).is_err() {
         return std::env::temp_dir();
@@ -2119,7 +2120,9 @@ mod tests {
         let out = coalesce_commands(cmds);
         assert_eq!(out.len(), 4);
         assert!(matches!(&out[0], PlayerCommand::LoadFile(p) if p == "new.mp4"));
-        assert!(matches!(out[1], PlayerCommand::SeekAbsolute(t) if (t - 35.0).abs() < f64::EPSILON));
+        assert!(
+            matches!(out[1], PlayerCommand::SeekAbsolute(t) if (t - 35.0).abs() < f64::EPSILON)
+        );
         assert!(matches!(out[2], PlayerCommand::SeekRelative(10)));
         assert!(matches!(out[3], PlayerCommand::SetVolume(v) if (v - 75.0).abs() < f64::EPSILON));
     }
@@ -2127,13 +2130,29 @@ mod tests {
     #[test]
     fn chooses_adaptive_seek_mode() {
         // Local files & live streams always exact
-        assert_eq!(choose_seek_mode(300.0, 10.0, false, false, 0.0, &[]), "absolute+exact");
-        assert_eq!(choose_seek_mode(300.0, 10.0, true, true, 0.0, &[]), "absolute+exact");
+        assert_eq!(
+            choose_seek_mode(300.0, 10.0, false, false, 0.0, &[]),
+            "absolute+exact"
+        );
+        assert_eq!(
+            choose_seek_mode(300.0, 10.0, true, true, 0.0, &[]),
+            "absolute+exact"
+        );
         // Short network jumps (< 8s) are exact
-        assert_eq!(choose_seek_mode(15.0, 10.0, true, false, 12.0, &[]), "absolute+exact");
+        assert_eq!(
+            choose_seek_mode(15.0, 10.0, true, false, 12.0, &[]),
+            "absolute+exact"
+        );
         // Buffered network jumps are exact
         assert_eq!(
-            choose_seek_mode(120.0, 10.0, true, false, 30.0, &[(0.0, 30.0), (100.0, 150.0)]),
+            choose_seek_mode(
+                120.0,
+                10.0,
+                true,
+                false,
+                30.0,
+                &[(0.0, 30.0), (100.0, 150.0)]
+            ),
             "absolute+exact"
         );
         // Unbuffered distant network jumps use keyframes

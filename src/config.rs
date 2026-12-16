@@ -76,6 +76,8 @@ pub struct Config {
     pub initial_subtitle_delay: f64,
     pub repeat: RepeatMode,
     pub speeds: [f64; 3],
+    /// mpv's `fast` profile: cheaper scaling, for a GPU that is busy or weak.
+    pub fast_render: bool,
 }
 
 pub fn get() -> &'static Config {
@@ -198,7 +200,16 @@ impl Config {
                 }
             },
         };
+        let fast_render = match values.get("playback").and_then(|v| v.get("fast_render")) {
+            None => false,
+            Some(Value::Boolean(value)) => *value,
+            Some(_) => {
+                warnings.push("Invalid playback setting fast_render in Laterna.cfg".into());
+                false
+            }
+        };
         Self {
+            fast_render,
             values,
             keys,
             menu_keys,
@@ -408,6 +419,7 @@ mod tests {
             [playback]
             volume_step = 3
             repeat = "playlist"
+            fast_render = true
         "#
         .parse()
         .unwrap_or_else(|err| panic!("{err}"));
@@ -424,6 +436,7 @@ mod tests {
         assert_eq!(config.shortcut(chord("Ctrl+V")), Some(Shortcut::Paste));
         assert_eq!(config.volume_step, 3.0);
         assert_eq!(config.repeat, RepeatMode::Playlist);
+        assert!(config.fast_render);
     }
 
     #[test]

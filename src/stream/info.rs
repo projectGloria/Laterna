@@ -644,8 +644,8 @@ mod tests {
             "url": "https://stream.m3u8"
         })
         .to_string();
-        let info =
-            StreamInfo::parse(&kick_full, "https://kick.com/eslcs").unwrap_or_else(|e| panic!("{e}"));
+        let info = StreamInfo::parse(&kick_full, "https://kick.com/eslcs")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(info.title, "RERUN: IEM Beijing 2026");
 
         let kick_no_full = serde_json::json!({

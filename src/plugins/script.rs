@@ -592,6 +592,11 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
             if !Path::new(&text).is_absolute() && !crate::stream::is_link(&text) {
                 return Err(format!("not an absolute path nor a link: {text}"));
             }
+            // Opening `\\host\share\…` makes Windows sign in to that host over SMB, which hands
+            // it the user's NTLM hash. Plugins may only open paths on this machine.
+            if is_network_path(&text) {
+                return Err(format!("network paths are not allowed: {text}"));
+            }
             PlayerCommand::LoadFile(text)
         }
         "setVolume" => {
@@ -603,6 +608,26 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
         "setMuted" => PlayerCommand::SetMute(number != 0.0),
         _ => return Err(format!("unknown command '{name}'")),
     })
+}
+
+/// Whether `path` names a file on another machine (UNC), in any of the spellings Windows takes.
+fn is_network_path(path: &str) -> bool {
+    let is_sep = |c: char| c == '\\' || c == '/';
+    let mut chars = path.chars();
+    if !(chars.next().is_some_and(is_sep) && chars.next().is_some_and(is_sep)) {
+        return false;
+    }
+    // `\\?\C:\…` and `\\.\C:\…` are local paths in long or device form; `\\?\UNC\…` is not.
+    let rest = &path[2..];
+    let Some(after_prefix) = rest
+        .strip_prefix('?')
+        .or_else(|| rest.strip_prefix('.'))
+        .and_then(|r| r.strip_prefix(is_sep))
+    else {
+        return true;
+    };
+    let bytes = after_prefix.as_bytes();
+    !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 fn snapshot<'js>(ctx: &Ctx<'js>, state: &PlayerState) -> rquickjs::Result<Object<'js>> {
@@ -671,5 +696,22 @@ fn describe_value(value: Value<'_>) -> String {
     match value.get::<rquickjs::Coerced<String>>() {
         Ok(text) => text.0.chars().take(LOG_LIMIT).collect(),
         Err(_) => format!("a thrown {}", value.type_name()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_refuses_network_paths() {
+        assert!(is_network_path(r"\\attacker\share\x.mkv"));
+        assert!(is_network_path("//attacker/share/x.mkv"));
+        assert!(is_network_path(r"\\?\UNC\attacker\share\x.mkv"));
+        assert!(!is_network_path(r"C:\videos\x.mkv"));
+        assert!(!is_network_path(r"\\?\C:\videos\x.mkv"));
+        assert!(!is_network_path("https://example.com/x"));
+        assert!(player_command("open", 0.0, r"\\host\s\x.mkv".into()).is_err());
+        assert!(player_command("open", 0.0, r"C:\videos\x.mkv".into()).is_ok());
     }
 }

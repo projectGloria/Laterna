@@ -24,6 +24,8 @@ use crate::platform::win32::{HostNotifier, Notice};
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `CREATE_NO_WINDOW`: yt-dlp is a console program, and Laterna has no console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// `CREATE_SUSPENDED`: yt-dlp is put in a Job Object before it runs.
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// Errors longer than this are cut, as they are shown in a toast.
 const ERROR_LIMIT: usize = 160;
 
@@ -192,11 +194,24 @@ pub enum ChannelDetails {
 }
 
 enum Job {
-    Resolve { request: u64, url: String },
-    ResolveYtDlp { request: u64, url: String },
-    Prefetch { url: String },
-    ChannelVideos { request: u64, channel_id: String },
-    YouTubeChannelProfile { reference: String },
+    Resolve {
+        request: u64,
+        url: String,
+    },
+    ResolveYtDlp {
+        request: u64,
+        url: String,
+    },
+    Prefetch {
+        url: String,
+    },
+    ChannelVideos {
+        request: u64,
+        channel_id: String,
+    },
+    YouTubeChannelProfile {
+        reference: String,
+    },
     FetchChannelOwner {
         page_url: String,
         site: Site,
@@ -285,10 +300,13 @@ impl Resolver {
     pub fn fetch_channel_videos(&self, channel_id: String) -> Option<u64> {
         let request = self.next_channel.get() + 1;
         self.next_channel.set(request);
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(Job::ChannelVideos { request, channel_id }).is_ok());
+        let sent = self.jobs.as_ref().is_some_and(|jobs| {
+            jobs.send(Job::ChannelVideos {
+                request,
+                channel_id,
+            })
+            .is_ok()
+        });
         sent.then_some(request)
     }
 
@@ -317,9 +335,9 @@ impl Resolver {
     }
 
     pub fn fetch_youtube_channel_profile(&self, reference: String) -> bool {
-        self.jobs.as_ref().is_some_and(|jobs| {
-            jobs.send(Job::YouTubeChannelProfile { reference }).is_ok()
-        })
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(Job::YouTubeChannelProfile { reference }).is_ok())
     }
 
     pub fn drain_channel_owner(&self) -> Vec<ChannelDetails> {
@@ -376,8 +394,9 @@ async fn serve(
     tasks
         .run_until(async move {
             let mut current: Option<TaskHandle<()>> = None;
-            let prefetch_inflight =
-                std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::<String>::new()));
+            let prefetch_inflight = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::HashSet::<String>::new(),
+            ));
             while let Some(job) = jobs.recv().await {
                 match job {
                     Job::Cancel => {
@@ -460,9 +479,11 @@ async fn serve(
                         let owner_outbox = std::rc::Rc::clone(&owner_outbox);
                         tokio::task::spawn_local(async move {
                             let target = reference.clone();
-                            let result = tokio::task::spawn_blocking(move || youtube_channel_profile(&target))
-                                .await
-                                .unwrap_or_else(|err| Err(format!("channel task failed: {err}")));
+                            let result = tokio::task::spawn_blocking(move || {
+                                youtube_channel_profile(&target)
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(format!("channel task failed: {err}")));
                             owner_outbox.send(ChannelDetails::YouTube { reference, result });
                         });
                     }
@@ -511,7 +532,8 @@ fn stream_cache_ttl(info: &StreamInfo) -> Duration {
     }
 }
 
-fn shared_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>> {
+fn shared_cache()
+-> &'static parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>> {
     static CACHE: std::sync::OnceLock<
         parking_lot::Mutex<std::collections::HashMap<String, (StreamInfo, Instant)>>,
     > = std::sync::OnceLock::new();
@@ -669,7 +691,8 @@ fn extract_og_image(html: &str) -> Option<String> {
         };
         let tag = &html[start..start + end_rel + 1];
         let tag_lower = &lower[start..start + end_rel + 1];
-        if (tag_lower.contains("property=\"og:image\"") || tag_lower.contains("property='og:image'"))
+        if (tag_lower.contains("property=\"og:image\"")
+            || tag_lower.contains("property='og:image'"))
             && let Some(content) = extract_meta_content(tag, tag_lower)
         {
             return Some(content);
@@ -770,7 +793,8 @@ fn fetch_channel_owner_blocking(
             let avatar = channel_avatar_cache_get(&cache_key).or_else(|| {
                 let img_url = fetch_twitch_avatar_gql(&login).or_else(|| {
                     let url = format!("https://www.twitch.tv/{login}");
-                    let html = match http::get_text_with_fallback(&url, &[("Accept", "text/html")]) {
+                    let html = match http::get_text_with_fallback(&url, &[("Accept", "text/html")])
+                    {
                         Ok(html) => html,
                         Err(err) => {
                             debug!(%login, %err, "twitch channel page fetch failed");
@@ -781,7 +805,8 @@ fn fetch_channel_owner_blocking(
                         debug!(%login, len = html.len(), "twitch og:image not found");
                         return None;
                     };
-                    if !img_url.contains("jtv_user_pictures") && !img_url.contains("profile_image") {
+                    if !img_url.contains("jtv_user_pictures") && !img_url.contains("profile_image")
+                    {
                         debug!(%login, %img_url, "twitch og:image is not a user avatar");
                         return None;
                     }
@@ -937,8 +962,8 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     info!("resolving {url} with {}", program.display());
     let started = Instant::now();
     let site = Site::from_url(url);
-    let _cookie_guard =
-        crate::auth::Platform::from_site(site).and_then(|p| crate::auth::global().temp_cookie_file(p));
+    let _cookie_guard = crate::auth::Platform::from_site(site)
+        .and_then(|p| crate::auth::global().temp_cookie_file(p));
     let kick_ua = (site == Site::Kick)
         .then(|| crate::auth::global().user_agent(crate::auth::Platform::Kick))
         .flatten();
@@ -969,12 +994,18 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .map_err(|err| failed(format!("could not run yt-dlp: {err}")))?;
-    // Assign yt-dlp (and any PyInstaller inner child processes) to a Job Object that terminates
-    // the entire process tree if this future is timed out or aborted.
-    let _job = child.id().and_then(ChildJob::attach_pid);
+    // Assign yt-dlp to a Job Object that terminates the entire process tree if this future is
+    // timed out or aborted. It starts suspended, so it is in the job before it can start its
+    // PyInstaller inner child, which then inherits the job too.
+    let pid = child.id();
+    let _job = pid.and_then(ChildJob::attach_pid);
+    if !pid.is_some_and(resume_suspended) {
+        // `kill_on_drop` ends the suspended process.
+        return Err(failed("could not start yt-dlp".into()));
+    }
     let output = tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| failed("yt-dlp took too long".into()))?
@@ -1127,6 +1158,32 @@ impl ChildJob {
     }
 }
 
+/// Resumes a process started with `CREATE_SUSPENDED`. Returns whether it now runs.
+fn resume_suspended(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: *mut c_void) -> i32;
+    }
+    // SAFETY: the handle is checked for null, used for one call, and closed exactly once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let status = NtResumeProcess(process);
+        let _ = CloseHandle(process);
+        status >= 0
+    }
+}
+
 impl Drop for ChildJob {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
@@ -1179,20 +1236,41 @@ mod tests {
 
     #[test]
     fn detects_known_sites_from_urls() {
-        assert_eq!(Site::from_url("https://www.youtube.com/watch?v=abc"), Site::YouTube);
+        assert_eq!(
+            Site::from_url("https://www.youtube.com/watch?v=abc"),
+            Site::YouTube
+        );
         assert_eq!(Site::from_url("https://youtu.be/abc"), Site::YouTube);
-        assert_eq!(Site::from_url("https://music.youtube.com/watch?v=abc"), Site::YouTube);
+        assert_eq!(
+            Site::from_url("https://music.youtube.com/watch?v=abc"),
+            Site::YouTube
+        );
         assert_eq!(Site::from_url("https://www.twitch.tv/shroud"), Site::Twitch);
         assert_eq!(Site::from_url("https://kick.com/xqc"), Site::Kick);
         assert_eq!(Site::from_url("https://x.com/user/status/1"), Site::X);
         assert_eq!(Site::from_url("https://vimeo.com/12345"), Site::Vimeo);
-        assert_eq!(Site::from_url("https://www.reddit.com/r/videos/"), Site::Reddit);
-        assert_eq!(Site::from_url("https://www.tiktok.com/@a/video/1"), Site::TikTok);
-        assert_eq!(Site::from_url("https://www.bilibili.com/video/BV1"), Site::Bilibili);
-        assert_eq!(Site::from_url("https://www.dailymotion.com/video/x1"), Site::Dailymotion);
+        assert_eq!(
+            Site::from_url("https://www.reddit.com/r/videos/"),
+            Site::Reddit
+        );
+        assert_eq!(
+            Site::from_url("https://www.tiktok.com/@a/video/1"),
+            Site::TikTok
+        );
+        assert_eq!(
+            Site::from_url("https://www.bilibili.com/video/BV1"),
+            Site::Bilibili
+        );
+        assert_eq!(
+            Site::from_url("https://www.dailymotion.com/video/x1"),
+            Site::Dailymotion
+        );
         assert_eq!(Site::from_url("https://streamable.com/abc"), Site::Generic);
         assert_eq!(Site::from_url("C:\\videos\\a.mkv"), Site::None);
-        assert_eq!(Site::YouTube.opening_label("https://youtu.be/abc"), "Opening YouTube");
+        assert_eq!(
+            Site::YouTube.opening_label("https://youtu.be/abc"),
+            "Opening YouTube"
+        );
         assert_eq!(
             Site::Generic.opening_label("https://www.streamable.com/abc"),
             "Opening streamable.com"

@@ -52,9 +52,42 @@ pub fn cleanup_stale_temp_files() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("laterna_cookies_") && name.ends_with(".txt") {
+        if name.starts_with("laterna_cookies_")
+            && name.ends_with(".txt")
+            // Another Laterna may be running and have handed this file to yt-dlp right now.
+            && !temp_file_pid(&name).is_some_and(process_is_running)
+        {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// The process ID in `laterna_cookies_<platform>_<pid>_<seq>.txt`.
+fn temp_file_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".txt")?;
+    let mut parts = stem.rsplit('_');
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse().ok()
+}
+
+fn process_is_running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == std::process::id() {
+        return true;
+    }
+    // SAFETY: plain Win32 calls; the handle is checked before use and closed exactly once.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let running =
+            GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        running
     }
 }
 
@@ -103,13 +136,28 @@ pub fn youtube_auth_header(
 ) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(s) = sapisid.filter(|v| !v.is_empty()) {
-        parts.push(youtube_scheme_hash("SAPISIDHASH", s, origin, timestamp_secs));
+        parts.push(youtube_scheme_hash(
+            "SAPISIDHASH",
+            s,
+            origin,
+            timestamp_secs,
+        ));
     }
     if let Some(s) = sapisid1p.filter(|v| !v.is_empty()) {
-        parts.push(youtube_scheme_hash("SAPISID1PHASH", s, origin, timestamp_secs));
+        parts.push(youtube_scheme_hash(
+            "SAPISID1PHASH",
+            s,
+            origin,
+            timestamp_secs,
+        ));
     }
     if let Some(s) = sapisid3p.filter(|v| !v.is_empty()) {
-        parts.push(youtube_scheme_hash("SAPISID3PHASH", s, origin, timestamp_secs));
+        parts.push(youtube_scheme_hash(
+            "SAPISID3PHASH",
+            s,
+            origin,
+            timestamp_secs,
+        ));
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -139,7 +187,8 @@ impl TempCookieFile {
     pub fn write(platform_tag: &str, cookies: &[StoredCookie]) -> Result<Self, String> {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("laterna_cookies_{platform_tag}_{pid}_{seq}.txt"));
+        let path =
+            std::env::temp_dir().join(format!("laterna_cookies_{platform_tag}_{pid}_{seq}.txt"));
         let content = to_netscape_jar(cookies);
         std::fs::write(&path, content.as_bytes())
             .map_err(|err| format!("could not write temp cookie file: {err}"))?;
@@ -160,6 +209,17 @@ impl Drop for TempCookieFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_cleanup_keeps_files_of_running_processes() {
+        assert_eq!(
+            temp_file_pid("laterna_cookies_twitch_1234_7.txt"),
+            Some(1234)
+        );
+        assert_eq!(temp_file_pid("laterna_cookies_youtube_99_1.txt"), Some(99));
+        assert_eq!(temp_file_pid("laterna_cookies_.txt"), None);
+        assert!(process_is_running(std::process::id()));
+    }
 
     fn sample_cookies() -> Vec<StoredCookie> {
         vec![

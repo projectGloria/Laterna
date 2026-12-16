@@ -1,0 +1,360 @@
+// One row of the Watch History, search and channel-video lists.
+
+import { HistoryItem } from "types.slint";
+import { SiteIcon, MinimalSiteGlyph } from "widgets.slint";
+
+export component HistoryRow inherits TouchArea {
+    in property <HistoryItem> entry;
+    in property <float> ui-scale: 1.0;
+    in property <bool> selected: false;
+    in property <bool> editable: true;
+    in property <bool> show-personal-move: false;
+    in property <bool> history-result: false;
+    property <bool> can-save-channel: self.history-result && self.entry.site-id == 1;
+    property <bool> row-hovered: self.has-hover || save-channel-btn.has-hover
+        || remove-btn.has-hover || edit-btn.has-hover || move-btn.has-hover || clear-cache-btn.has-hover;
+    property <bool> show-watch-time: self.history-result && self.row-hovered && self.entry.time-text != "";
+    callback save-channel();
+    callback removed();
+    callback edited();
+    callback moved-personal();
+    callback cleared-cache();
+    callback hovered();
+    changed has-hover => {
+        if (self.has-hover) {
+            root.hovered();
+        }
+    }
+
+    property <color> accent: entry.site-id == 1 ? #ff0033
+        : entry.site-id == 2 ? #9146ff
+        : entry.site-id == 3 ? #53fc18
+        : entry.site-id == 5 ? #1ab7ea
+        : entry.site-id == 6 ? #ff4500
+        : entry.site-id == 7 ? #fe2c55
+        : entry.site-id == 8 ? #00a1d6
+        : entry.site-id == 9 ? #0066dc
+        : #ffffff80;
+
+    property <bool> has-cache-btn: self.editable && self.entry.cache-size != "";
+
+    height: 76px * self.ui-scale;
+    mouse-cursor: pointer;
+
+    Rectangle {
+        background: root.selected ? #232733 : root.row-hovered ? #1b1e26 : #12141a;
+        border-width: 1px;
+        border-color: root.selected ? #ffffff48 : root.row-hovered ? #ffffff26 : #ffffff0e;
+        clip: true;
+
+        // Left brand accent stripe
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: 3px;
+            height: parent.height;
+            background: root.accent;
+            opacity: root.selected || root.has-hover ? 1.0 : 0.65;
+        }
+
+        // 16:9 thumbnail box with fallback site/file icon and progress bar (no corner badge)
+        thumb-box := Rectangle {
+            x: 10px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 112px * root.ui-scale;
+            height: 63px * root.ui-scale;
+            background: #0a0b0e;
+            border-width: 1px;
+            border-color: #ffffff18;
+            clip: true;
+
+            Image {
+                visible: root.entry.has-thumbnail;
+                width: 100%;
+                height: 100%;
+                source: root.entry.thumbnail;
+                image-fit: cover;
+            }
+
+            // Fallback centered icon when no thumbnail is cached yet
+            SiteIcon {
+                visible: !root.entry.has-thumbnail && root.entry.site-id > 0;
+                site-id: root.entry.site-id;
+                width: 26px * root.ui-scale;
+                height: 26px * root.ui-scale;
+            }
+
+            Path {
+                visible: !root.entry.has-thumbnail && root.entry.site-id == 0;
+                width: 22px * root.ui-scale;
+                height: 22px * root.ui-scale;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                fill: transparent;
+                stroke: #ffffff60;
+                stroke-width: 1.4px;
+                commands: "M 1.5 3 H 14.5 V 13 H 1.5 Z M 6.5 5.8 L 10.5 8 L 6.5 10.2 Z";
+            }
+
+            // Playback progress bar along the bottom edge of the thumbnail
+            Rectangle {
+                visible: root.entry.progress > 0;
+                x: 0;
+                y: parent.height - 2.5px;
+                width: parent.width;
+                height: 2.5px;
+                background: #00000090;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width * clamp(root.entry.progress, 0, 1);
+                    height: parent.height;
+                    background: root.accent;
+                }
+            }
+        }
+
+        property <length> action-width: (root.editable
+            ? 32px + 26px * (1 + (root.show-personal-move ? 1 : 0) + (root.has-cache-btn ? 1 : 0))
+            : 6px) * root.ui-scale;
+        property <length> right-reserve: root.history-result
+            ? action-width + (root.can-save-channel ? 26px * root.ui-scale : 0px) + 12px * root.ui-scale
+            : 122px * root.ui-scale;
+        property <length> content-right: self.width - right-reserve;
+        property <length> time-gap: 12px * root.ui-scale;
+        property <length> text-limit: content-right - (root.show-watch-time ? watch-time.preferred-width + 2 * time-gap : 0px);
+        property <length> text-end: card-title.x + min(card-title.width, max(card-title.preferred-width, card-metadata.preferred-width));
+
+        card-title := Text {
+            x: 134px * root.ui-scale;
+            y: 15px * root.ui-scale;
+            width: max(text-limit - self.x, 0px);
+            text: root.entry.title;
+            overflow: elide;
+            color: #ffffff;
+            font-size: max(13.5px * root.ui-scale, 11px);
+        }
+
+        // Inline site icon before source & channel metadata
+        card-metadata := HorizontalLayout {
+            x: 134px * root.ui-scale;
+            y: 41px * root.ui-scale;
+            width: max(text-limit - self.x, 0px);
+            height: 18px * root.ui-scale;
+            spacing: 5px * root.ui-scale;
+            alignment: start;
+
+            Rectangle {
+                visible: root.entry.site-id > 0;
+                width: 13px * root.ui-scale;
+                height: parent.height;
+
+                SiteIcon {
+                    site-id: root.entry.site-id;
+                    width: 13px * root.ui-scale;
+                    height: 13px * root.ui-scale;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            Text {
+                vertical-alignment: center;
+                text: root.entry.subtitle;
+                overflow: elide;
+                color: #ffffff88;
+                font-size: max(11px * root.ui-scale, 9.5px);
+            }
+
+            Rectangle {
+                visible: root.entry.cache-size != "";
+                width: cache-pill-text.preferred-width + 10px * root.ui-scale;
+                height: 16px * root.ui-scale;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                background: #5cb8ff22;
+                border-width: 1px;
+                border-color: #5cb8ff45;
+
+                cache-pill-text := Text {
+                    text: root.entry.cache-size;
+                    color: #5cb8ff;
+                    font-size: max(9.5px * root.ui-scale, 8.5px);
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            visible: !root.history-result && root.entry.time-text != "";
+            x: parent.width - right-reserve + 4px * root.ui-scale;
+            y: 0;
+            width: 104px * root.ui-scale;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: root.entry.time-text;
+            color: #ffffffa8;
+            font-size: max(11px * root.ui-scale, 9.5px);
+        }
+
+        watch-time := Text {
+            visible: root.show-watch-time;
+            x: (min(text-end, text-limit) + content-right - self.width) / 2;
+            y: 0;
+            width: self.preferred-width;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            text: root.entry.time-text;
+            color: #ffffffd0;
+            font-size: max(11px * root.ui-scale, 9.5px);
+        }
+
+        save-channel-btn := TouchArea {
+            visible: root.can-save-channel && root.row-hovered;
+            x: parent.width - action-width - 26px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Add to channels";
+            clicked => { root.save-channel(); }
+
+            Rectangle {
+                background: save-channel-btn.has-hover ? #ffffff20 : transparent;
+                border-radius: 3px;
+            }
+
+            Path {
+                width: 13px * root.ui-scale;
+                height: 13px * root.ui-scale;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                fill: transparent;
+                stroke: save-channel-btn.has-hover ? #ffffff : #ffffff88;
+                stroke-width: 1.4px;
+                commands: "M 1.5 4 H 8 M 1.5 8 H 7 M 1.5 12 H 8 M 11.5 6 V 12 M 8.5 9 H 14.5";
+            }
+        }
+
+        clear-cache-btn := TouchArea {
+            visible: root.has-cache-btn && root.row-hovered;
+            x: parent.width - (root.show-personal-move ? 110px : 84px) * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.cleared-cache();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: clear-cache-btn.has-hover ? #5cb8ff2c : transparent;
+            }
+
+            // Trash / clear cached segments icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: clear-cache-btn.has-hover ? #5cb8ff : (root.has-hover ? #5cb8ffa0 : #5cb8ff55);
+                stroke-width: 1.4px;
+                commands: "M 2 3.5 H 10 M 4.5 3.5 V 2 H 7.5 V 3.5 M 3.2 3.5 L 3.7 10.2 H 8.3 L 8.8 3.5";
+            }
+        }
+
+        move-btn := TouchArea {
+            visible: root.editable && root.show-personal-move && root.row-hovered;
+            x: parent.width - 84px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.moved-personal();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: move-btn.has-hover ? #ffffff20 : transparent;
+            }
+
+            // Lock icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: move-btn.has-hover ? #ffffff : (root.has-hover ? #ffffff88 : #ffffff30);
+                stroke-width: 1.4px;
+                commands: "M 2.5 5.5 H 9.5 V 10.5 H 2.5 Z M 4 5.5 V 3.8 A 2 2 0 0 1 8 3.8 V 5.5";
+            }
+        }
+
+        edit-btn := TouchArea {
+            visible: root.editable && root.row-hovered;
+            x: parent.width - 58px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.edited();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: edit-btn.has-hover ? #ffffff20 : transparent;
+            }
+
+            // Pencil icon
+            Path {
+                width: 11px * root.ui-scale;
+                height: 11px * root.ui-scale;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: edit-btn.has-hover ? #ffffff : (root.has-hover ? #ffffff88 : #ffffff30);
+                stroke-width: 1.4px;
+                commands: "M 2 10 L 2.5 7.5 L 8.2 1.8 L 10.2 3.8 L 4.5 9.5 Z";
+            }
+        }
+
+        remove-btn := TouchArea {
+            visible: root.editable && root.row-hovered;
+            x: parent.width - 32px * root.ui-scale;
+            y: (parent.height - self.height) / 2;
+            width: 24px * root.ui-scale;
+            height: 24px * root.ui-scale;
+            mouse-cursor: pointer;
+            clicked => {
+                root.removed();
+            }
+
+            Rectangle {
+                border-radius: 3px;
+                background: remove-btn.has-hover ? #e06c6c30 : transparent;
+            }
+
+            Path {
+                width: 9px * root.ui-scale;
+                height: 9px * root.ui-scale;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                fill: transparent;
+                stroke: remove-btn.has-hover ? #e06c6c
+                    : root.has-hover ? #ffffff88 : #ffffff30;
+                stroke-width: 1.5px;
+                commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+            }
+        }
+    }
+}
+

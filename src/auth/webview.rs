@@ -8,16 +8,15 @@ use std::thread;
 
 use tracing::{debug, error, info, warn};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COOKIE_SAME_SITE_KIND, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_2, ICoreWebView2Controller, ICoreWebView2Cookie,
-    ICoreWebView2CookieList, ICoreWebView2Environment, ICoreWebView2Settings2,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2,
+    ICoreWebView2_2, ICoreWebView2Controller, ICoreWebView2Cookie, ICoreWebView2CookieList,
+    ICoreWebView2Environment, ICoreWebView2Settings2,
 };
 use webview2_com::{
     CoTaskMemPWSTR, CoTaskMemRef, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler, NavigationCompletedEventHandler,
 };
-use windows_core::{BOOL as WvBool, Interface as WvInterface, PWSTR as WvPwstr};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -28,12 +27,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowRect, KillTimer, MSG, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetWindowRect, KillTimer, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+use windows_core::{BOOL as WvBool, Interface as WvInterface, PWSTR as WvPwstr};
 
 use super::cookies::StoredCookie;
 use super::{AuthEvent, Platform, StoredAccount, global, now_unix_secs, webview_profile_dir};
@@ -268,8 +268,8 @@ fn center_popup(hwnd: HWND, owner: Option<HWND>) {
 }
 
 fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
-    let profile_dir = webview_profile_dir(state.platform)
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
+    let profile_dir =
+        webview_profile_dir(state.platform).ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?;
     std::fs::create_dir_all(&profile_dir)
         .map_err(|err| format!("could not create WebView2 profile dir: {err}"))?;
     let user_data_str = profile_dir.to_string_lossy();
@@ -392,7 +392,9 @@ fn init_webview2(state: Rc<PopupState>) -> Result<(), String> {
         )
     }
     .map_err(|err| {
-        format!("WebView2 failed to start ({err}). Ensure Microsoft Edge WebView2 Runtime is installed.")
+        format!(
+            "WebView2 failed to start ({err}). Ensure Microsoft Edge WebView2 Runtime is installed."
+        )
     })?;
 
     Ok(())
@@ -468,10 +470,7 @@ fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Control
 }
 
 fn maybe_open_kick_login_modal(state: &Rc<PopupState>) {
-    if state.platform != Platform::Kick
-        || state.finished.get()
-        || state.kick_login_clicked.get()
-    {
+    if state.platform != Platform::Kick || state.finished.get() || state.kick_login_clicked.get() {
         return;
     }
     let Some(webview) = state.webview.borrow().clone() else {
@@ -548,8 +547,7 @@ fn trigger_cookie_check(state: Rc<PopupState>) {
                 let left = remaining_cb.get().saturating_sub(1);
                 remaining_cb.set(left);
                 if left == 0 {
-                    let cookies: Vec<StoredCookie> =
-                        collected.borrow().values().cloned().collect();
+                    let cookies: Vec<StoredCookie> = collected.borrow().values().cloned().collect();
                     evaluate_login(state_cb, webview_cb, &url_snapshot, cookies);
                 }
                 Ok(())
@@ -665,9 +663,7 @@ fn evaluate_login(
             let login = cookie_val(&cookies, "login")
                 .or_else(|| cookie_val(&cookies, "name"))
                 .map(str::to_owned)
-                .or_else(|| {
-                    cookie_val(&cookies, "twilight-user").and_then(parse_twilight_login)
-                });
+                .or_else(|| cookie_val(&cookies, "twilight-user").and_then(parse_twilight_login));
             let off_login_page = !current_url.contains("/login");
             if auth_token.is_some_and(|v| !v.is_empty()) && (login.is_some() || off_login_page) {
                 finish_login(
@@ -696,16 +692,17 @@ fn evaluate_login(
                 );
                 let script_ref = CoTaskMemRef::from(&script);
                 let state_cb = Rc::clone(&state);
-                let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
-                    let (u, a) = parse_js_profile_result(&json_res);
-                    finish_login(
-                        state_cb,
-                        cookies,
-                        u.or_else(|| Some("YouTube Account".to_owned())),
-                        a,
-                    );
-                    Ok(())
-                }));
+                let handler =
+                    ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
+                        let (u, a) = parse_js_profile_result(&json_res);
+                        finish_login(
+                            state_cb,
+                            cookies,
+                            u.or_else(|| Some("YouTube Account".to_owned())),
+                            a,
+                        );
+                        Ok(())
+                    }));
                 // SAFETY: `webview`, `script_ref`, and `handler` are valid on this STA thread.
                 if unsafe { webview.ExecuteScript(*script_ref.as_pcwstr(), &handler) }.is_err() {
                     state.checking.set(false);
@@ -739,17 +736,18 @@ fn evaluate_login(
                 let script_ref = CoTaskMemRef::from(&script);
                 let state_cb = Rc::clone(&state);
                 let cookies_cb = cookies.clone();
-                let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
-                    let (u, a) = parse_js_profile_result(&json_res);
-                    if let Some(username) = u {
-                        finish_login(state_cb, cookies_cb, Some(username), a);
-                    } else if has_bearer {
-                        finish_login(state_cb, cookies_cb, Some("Kick Account".to_owned()), a);
-                    } else {
-                        state_cb.checking.set(false);
-                    }
-                    Ok(())
-                }));
+                let handler =
+                    ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
+                        let (u, a) = parse_js_profile_result(&json_res);
+                        if let Some(username) = u {
+                            finish_login(state_cb, cookies_cb, Some(username), a);
+                        } else if has_bearer {
+                            finish_login(state_cb, cookies_cb, Some("Kick Account".to_owned()), a);
+                        } else {
+                            state_cb.checking.set(false);
+                        }
+                        Ok(())
+                    }));
                 // SAFETY: `webview`, `script_ref`, and `handler` are valid on this STA thread.
                 if unsafe { webview.ExecuteScript(*script_ref.as_pcwstr(), &handler) }.is_err() {
                     if has_bearer {
@@ -791,11 +789,16 @@ fn finish_login(
                 user = username.as_deref().unwrap_or(""),
                 "WebView2 sign-in complete"
             );
-            state.outbox.send(AuthEvent::SignedIn { platform, username });
+            state
+                .outbox
+                .send(AuthEvent::SignedIn { platform, username });
         }
         Err(err) => {
             warn!(platform = platform.slug(), %err, "failed to save account");
-            state.outbox.send(AuthEvent::Failed { platform, error: err });
+            state.outbox.send(AuthEvent::Failed {
+                platform,
+                error: err,
+            });
         }
     }
     // SAFETY: `state.hwnd` is valid on this UI thread.
@@ -847,8 +850,6 @@ fn parse_js_profile_result(raw: &str) -> (Option<String>, Option<String>) {
         .map(str::to_owned);
     (u, a)
 }
-
-
 
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,

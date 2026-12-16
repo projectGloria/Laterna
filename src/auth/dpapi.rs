@@ -1,7 +1,5 @@
 //! Windows DPAPI encryption/decryption for persisted account sessions.
 
-use std::ptr;
-
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -44,7 +42,6 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
         vec
     };
-    let _ = ptr::NonNull::new(output.pbData);
     Ok(result)
 }
 

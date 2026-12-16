@@ -889,9 +889,7 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
         }
         Command::CachedImage { key, reply } => {
             let img: Option<(i64, i64, Vec<u8>)> = db
-                .prepare_cached(
-                    "SELECT width, height, rgba FROM image_cache WHERE cache_key = ?1",
-                )?
+                .prepare_cached("SELECT width, height, rgba FROM image_cache WHERE cache_key = ?1")?
                 .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .optional()?;
             let out = img.and_then(|(w, h, rgba)| {
@@ -1039,8 +1037,14 @@ mod tests {
             },
         )?;
         let entry = answer.try_recv().ok().flatten().flatten();
-        assert_eq!(entry.as_ref().and_then(|e| e.title.as_deref()), Some("Custom Title"));
-        assert_eq!(entry.as_ref().and_then(|e| e.channel.as_deref()), Some("Nihil"));
+        assert_eq!(
+            entry.as_ref().and_then(|e| e.title.as_deref()),
+            Some("Custom Title")
+        );
+        assert_eq!(
+            entry.as_ref().and_then(|e| e.channel.as_deref()),
+            Some("Nihil")
+        );
 
         // Move to personal history and verify isolation.
         execute(
@@ -1059,7 +1063,10 @@ mod tests {
                 reply,
             },
         )?;
-        assert_eq!(ans_norm.try_recv().ok().flatten().unwrap_or_default().len(), 0);
+        assert_eq!(
+            ans_norm.try_recv().ok().flatten().unwrap_or_default().len(),
+            0
+        );
 
         let (reply, ans_priv) = bounded(1);
         execute(
@@ -1070,7 +1077,10 @@ mod tests {
                 reply,
             },
         )?;
-        assert_eq!(ans_priv.try_recv().ok().flatten().unwrap_or_default().len(), 1);
+        assert_eq!(
+            ans_priv.try_recv().ok().flatten().unwrap_or_default().len(),
+            1
+        );
         Ok(())
     }
 

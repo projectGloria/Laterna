@@ -19,8 +19,7 @@ use crate::auth::{Platform, global};
 use crate::core::mailbox::Outbox;
 use crate::stream::{Site, http};
 
-const KICK_CLIENT_TOKEN: &str =
-    "e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823";
+const KICK_CLIENT_TOKEN: &str = "e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823";
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(120);
 const USER_EVENT_INTERVAL: Duration = Duration::from_secs(60);
@@ -221,8 +220,12 @@ fn run_ws_loop(
 
         let handshake = build_channel_handshake(channel_id);
         let mut user_event = livestream_id.map(|ls_id| build_watch_user_event(channel_id, ls_id));
-        if socket.send(Message::Text(handshake.clone().into())).is_err()
-            || socket.send(Message::Text(r#"{"type":"ping"}"#.into())).is_err()
+        if socket
+            .send(Message::Text(handshake.clone().into()))
+            .is_err()
+            || socket
+                .send(Message::Text(r#"{"type":"ping"}"#.into()))
+                .is_err()
             || user_event
                 .as_ref()
                 .is_some_and(|ev| socket.send(Message::Text(ev.clone().into())).is_err())
@@ -256,13 +259,19 @@ fn run_ws_loop(
                 break;
             }
             if last_ping.elapsed() >= PING_INTERVAL {
-                if socket.send(Message::Text(r#"{"type":"ping"}"#.into())).is_err() {
+                if socket
+                    .send(Message::Text(r#"{"type":"ping"}"#.into()))
+                    .is_err()
+                {
                     break;
                 }
                 last_ping = Instant::now();
             }
             if last_handshake.elapsed() >= HANDSHAKE_INTERVAL {
-                if socket.send(Message::Text(handshake.clone().into())).is_err() {
+                if socket
+                    .send(Message::Text(handshake.clone().into()))
+                    .is_err()
+                {
                     break;
                 }
                 last_handshake = Instant::now();
@@ -389,9 +398,7 @@ where
 {
     match stream {
         MaybeTlsStream::Plain(tcp) => {
-            if let Some(sock) =
-                (tcp as &dyn std::any::Any).downcast_ref::<std::net::TcpStream>()
-            {
+            if let Some(sock) = (tcp as &dyn std::any::Any).downcast_ref::<std::net::TcpStream>() {
                 let _ = sock.set_read_timeout(timeout);
             }
         }
@@ -427,8 +434,8 @@ fn fetch_channel_meta(slug: &str, cookie: &str, bearer: &str) -> Result<KickChan
         headers.push(("Authorization", bearer));
     }
     let bytes = http::get_bytes_with_fallback(&url, &headers)?;
-    let val: Value =
-        serde_json::from_slice(&bytes).map_err(|err| format!("invalid Kick channel JSON: {err}"))?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("invalid Kick channel JSON: {err}"))?;
     let channel_id = val
         .get("id")
         .and_then(Value::as_u64)
@@ -558,11 +565,14 @@ mod tests {
     #[test]
     fn builds_channel_handshake_json() {
         let raw = build_channel_handshake(4242);
-        let val: Value =
-            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
-        assert_eq!(val.get("type").and_then(Value::as_str), Some("channel_handshake"));
+        let val: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
         assert_eq!(
-            val.pointer("/data/message/channelId").and_then(Value::as_u64),
+            val.get("type").and_then(Value::as_str),
+            Some("channel_handshake")
+        );
+        assert_eq!(
+            val.pointer("/data/message/channelId")
+                .and_then(Value::as_u64),
             Some(4242)
         );
     }
@@ -570,19 +580,20 @@ mod tests {
     #[test]
     fn builds_watch_user_event_json() {
         let raw = build_watch_user_event(4242, 987654);
-        let val: Value =
-            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+        let val: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
         assert_eq!(val.get("type").and_then(Value::as_str), Some("user_event"));
         assert_eq!(
             val.pointer("/data/message/name").and_then(Value::as_str),
             Some("tracking.user.watch.livestream")
         );
         assert_eq!(
-            val.pointer("/data/message/channel_id").and_then(Value::as_u64),
+            val.pointer("/data/message/channel_id")
+                .and_then(Value::as_u64),
             Some(4242)
         );
         assert_eq!(
-            val.pointer("/data/message/livestream_id").and_then(Value::as_u64),
+            val.pointer("/data/message/livestream_id")
+                .and_then(Value::as_u64),
             Some(987654)
         );
     }

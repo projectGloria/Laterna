@@ -20,6 +20,15 @@ static RANGES_IO_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
+/// When each video's [`LAST_USED_FILE`] was last touched by this process.
+static LAST_TOUCHED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+/// Touched whenever a video's segments are read back. A folder's own modification time changes
+/// only when files are added or removed, so without it a video that is watched again from the
+/// cache would look old and be evicted first.
+const LAST_USED_FILE: &str = "last-used";
+/// How often a video's [`LAST_USED_FILE`] is touched at most.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Maximum persistent on-disk media cache size (2 GiB) before LRU eviction.
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -73,7 +82,8 @@ fn is_valid_seg_key(key: &str) -> bool {
 
 /// Root directory for persistent media segments: `%LOCALAPPDATA%\Laterna\media-cache`.
 pub fn cache_root() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Laterna").join("media-cache"))
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("Laterna").join("media-cache"))
 }
 
 fn video_dir_in(root: &Path, video_id: &str) -> Option<PathBuf> {
@@ -141,10 +151,12 @@ fn evict_if_over_budget(root: &Path, keep_video_id: &str, max_bytes: u64) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let size = dir_size(&path);
         total = total.saturating_add(size);
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let modified = |p: &Path| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        };
+        let mtime = modified(&path).max(modified(&path.join(LAST_USED_FILE)));
         dirs.push((name, path, mtime, size));
     }
     if total <= max_bytes {
@@ -174,7 +186,29 @@ pub fn read_segment(video_id: &str, seg_key: &str) -> Option<Vec<u8>> {
 
 fn read_segment_in(root: &Path, video_id: &str, seg_key: &str) -> Option<Vec<u8>> {
     let path = segment_path_in(root, video_id, seg_key)?;
-    fs::read(path).ok().filter(|b| !b.is_empty())
+    let bytes = fs::read(path).ok().filter(|b| !b.is_empty())?;
+    touch_last_used(root, video_id);
+    Some(bytes)
+}
+
+/// Marks `video_id` as just used, for eviction, at most once per [`TOUCH_INTERVAL`].
+fn touch_last_used(root: &Path, video_id: &str) {
+    {
+        let mut guard = LAST_TOUCHED.lock();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let now = std::time::Instant::now();
+        if map
+            .get(video_id)
+            .is_some_and(|at| now.duration_since(*at) < TOUCH_INTERVAL)
+        {
+            return;
+        }
+        map.insert(video_id.to_owned(), now);
+    }
+    if let Some(dir) = video_dir_in(root, video_id) {
+        // Creating truncates and so updates the modification time.
+        let _ = fs::File::create(dir.join(LAST_USED_FILE));
+    }
 }
 
 pub fn write_segment(video_id: &str, seg_key: &str, bytes: &[u8]) {
@@ -236,7 +270,9 @@ fn load_ranges_from_disk(root: &Path, video_id: &str) -> Vec<(f64, f64)> {
     };
     pairs
         .into_iter()
-        .filter_map(|[s, e]| (s.is_finite() && e.is_finite() && s >= 0.0 && e > s).then_some((s, e)))
+        .filter_map(|[s, e]| {
+            (s.is_finite() && e.is_finite() && s >= 0.0 && e > s).then_some((s, e))
+        })
         .collect()
 }
 
@@ -404,7 +440,8 @@ mod tests {
     #[test]
     fn disk_cache_round_trip_ranges_and_clear() {
         *RANGES_CACHE.lock() = None;
-        let root = std::env::temp_dir().join(format!("laterna_disk_cache_test_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("laterna_disk_cache_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
 
         write_segment_in(&root, "dQw4w9WgXcQ", "v1080_s00000.m4s", b"hello_video");
@@ -437,6 +474,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         *RANGES_CACHE.lock() = None;
+    }
+
+    #[test]
+    fn eviction_keeps_videos_read_recently() {
+        let root =
+            std::env::temp_dir().join(format!("laterna_disk_lru_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (old, new) = ("AAAAAAAAAAA", "BBBBBBBBBBB");
+        write_segment_in(&root, old, "v720_s00000.m4s", &[1u8; 10]);
+        std::thread::sleep(Duration::from_millis(50));
+        write_segment_in(&root, new, "v720_s00000.m4s", &[2u8; 10]);
+        std::thread::sleep(Duration::from_millis(50));
+        // Watching `old` again from the cache makes it the most recently used.
+        assert!(read_segment_in(&root, old, "v720_s00000.m4s").is_some());
+        evict_if_over_budget(&root, "CCCCCCCCCCC", 15);
+        assert!(read_segment_in(&root, old, "v720_s00000.m4s").is_some());
+        assert!(read_segment_in(&root, new, "v720_s00000.m4s").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

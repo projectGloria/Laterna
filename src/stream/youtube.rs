@@ -505,10 +505,7 @@ fn parse_captions(resp: &Value) -> Vec<Subtitle> {
         let name = t
             .pointer("/name/simpleText")
             .and_then(Value::as_str)
-            .or_else(|| {
-                t.pointer("/name/runs/0/text")
-                    .and_then(Value::as_str)
-            })
+            .or_else(|| t.pointer("/name/runs/0/text").and_then(Value::as_str))
             .unwrap_or(&lang)
             .to_owned();
         let url = format!("{}&fmt=vtt", base_url.replace("&fmt=srv3", ""));
@@ -730,7 +727,9 @@ fn channel_request(endpoint: &str, mut body: Value) -> Result<Value, String> {
 pub fn is_channel_id(id: &str) -> bool {
     id.len() == 24
         && id.starts_with("UC")
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Normalizes a channel ID, handle, or YouTube channel URL for the saved list.
@@ -744,7 +743,9 @@ pub fn channel_reference(input: &str) -> Option<String> {
     }
     let handle = input.strip_prefix('@').unwrap_or(input);
     let url = if !handle.is_empty()
-        && handle.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '·'))
+        && handle
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '·'))
         && !input.eq_ignore_ascii_case("youtube.com")
     {
         Url::parse(&format!("https://www.youtube.com/@{handle}")).ok()?
@@ -754,14 +755,20 @@ pub fn channel_reference(input: &str) -> Option<String> {
         Url::parse(&format!("https://{input}")).ok()?
     };
     if !matches!(url.scheme(), "http" | "https")
-        || !matches!(url.host_str(), Some("youtube.com" | "www.youtube.com" | "m.youtube.com"))
+        || !matches!(
+            url.host_str(),
+            Some("youtube.com" | "www.youtube.com" | "m.youtube.com")
+        )
     {
         return None;
     }
     let mut segments = url.path_segments()?;
     let first = segments.next()?;
     if first == "channel" {
-        return segments.next().filter(|id| is_channel_id(id)).map(str::to_owned);
+        return segments
+            .next()
+            .filter(|id| is_channel_id(id))
+            .map(str::to_owned);
     }
     if let Some(handle) = first.strip_prefix('@').filter(|handle| !handle.is_empty()) {
         return Some(format!("@{}", handle.to_ascii_lowercase()));
@@ -790,7 +797,10 @@ pub fn resolve_channel_id(channel: &str) -> Result<String, String> {
             .map(str::to_owned)
             .ok_or_else(|| "Could not find the channel for this YouTube video".to_owned());
     }
-    let url = format!("https://www.youtube.com/{}", channel.trim_start_matches('/'));
+    let url = format!(
+        "https://www.youtube.com/{}",
+        channel.trim_start_matches('/')
+    );
     let response = channel_request("navigation/resolve_url", json!({ "url": url }))?;
     response
         .pointer("/endpoint/browseEndpoint/browseId")
@@ -803,10 +813,13 @@ pub fn resolve_channel_id(channel: &str) -> Result<String, String> {
 /// Fetches the latest videos from the Videos tab via Innertube.
 pub fn fetch_channel_videos(channel: &str) -> Result<ChannelPage, String> {
     let id = resolve_channel_id(channel)?;
-    let response = channel_request("browse", json!({
-        "browseId": id,
-        "params": "EgZ2aWRlb3PyBgQKAjoA"
-    }))?;
+    let response = channel_request(
+        "browse",
+        json!({
+            "browseId": id,
+            "params": "EgZ2aWRlb3PyBgQKAjoA"
+        }),
+    )?;
     Ok(parse_channel_videos(&response))
 }
 
@@ -817,8 +830,7 @@ pub fn fetch_channel_profile(id: &str) -> Result<(String, Option<String>), Strin
 }
 
 fn channel_title(resp: &Value) -> Option<&str> {
-    resp
-        .pointer("/metadata/channelMetadataRenderer/title")
+    resp.pointer("/metadata/channelMetadataRenderer/title")
         .and_then(Value::as_str)
         .or_else(|| {
             resp.pointer("/header/pageHeaderRenderer/pageTitle")
@@ -913,7 +925,11 @@ fn collect_channel_videos(
                     }
                 } else if !matches!(
                     k.as_str(),
-                    "frameworkUpdates" | "topbar" | "header" | "menu" | "onResponseReceivedCommands"
+                    "frameworkUpdates"
+                        | "topbar"
+                        | "header"
+                        | "menu"
+                        | "onResponseReceivedCommands"
                 ) {
                     collect_channel_videos(v, out, seen);
                 }
@@ -1088,7 +1104,13 @@ mod tests {
             channel_reference("https://www.youtube.com/c/Google/about").as_deref(),
             Some("/c/Google")
         );
-        for input in ["", "@", "@bad handle", "https://example.com/@google", "youtube.com/watch?v=foo"] {
+        for input in [
+            "",
+            "@",
+            "@bad handle",
+            "https://example.com/@google",
+            "youtube.com/watch?v=foo",
+        ] {
             assert_eq!(channel_reference(input), None, "{input}");
         }
     }
@@ -1111,10 +1133,7 @@ mod tests {
             extract_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(),
             Some("dQw4w9WgXcQ")
         );
-        assert_eq!(
-            extract_video_id("https://www.twitch.tv/shroud"),
-            None
-        );
+        assert_eq!(extract_video_id("https://www.twitch.tv/shroud"), None);
         assert_eq!(
             extract_video_id("https://www.youtube.com/watch?v=invalid"),
             None
@@ -1148,7 +1167,8 @@ mod tests {
             https://manifest.googlevideo.com/720.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS=\"vp09.02.51.10\",AUDIO=\"a\"\n\
             https://manifest.googlevideo.com/2160hdr.m3u8\n";
-        let (qualities, audio) = parse_hls_master(master, "https://manifest.googlevideo.com/master.m3u8");
+        let (qualities, audio) =
+            parse_hls_master(master, "https://manifest.googlevideo.com/master.m3u8");
         assert_eq!(qualities.len(), 2);
         assert_eq!(qualities[0].label, "2160p60");
         assert_eq!(qualities[0].height, Some(2160));

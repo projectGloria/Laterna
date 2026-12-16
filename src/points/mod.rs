@@ -180,11 +180,7 @@ impl PointsWatcher {
     }
 }
 
-fn points_thread(
-    cmds: UnboundedReceiver<Cmd>,
-    outbox: Outbox<PointsEvent>,
-    initial_enabled: bool,
-) {
+fn points_thread(cmds: UnboundedReceiver<Cmd>, outbox: Outbox<PointsEvent>, initial_enabled: bool) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -201,11 +197,7 @@ fn points_thread(
     debug!("points watcher thread finished");
 }
 
-async fn serve(
-    mut cmds: UnboundedReceiver<Cmd>,
-    outbox: Outbox<PointsEvent>,
-    mut enabled: bool,
-) {
+async fn serve(mut cmds: UnboundedReceiver<Cmd>, outbox: Outbox<PointsEvent>, mut enabled: bool) {
     let outbox = std::rc::Rc::new(outbox);
     let tasks = tokio::task::LocalSet::new();
     tasks
@@ -311,15 +303,9 @@ async fn serve(
                                 }
                             } else if slot.task.is_none() {
                                 slot.task = if slot.auto_mode {
-                                    let candidates = fallback_orders
-                                        .get(&site)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    spawn_auto_watch(
-                                        site,
-                                        candidates,
-                                        std::rc::Rc::clone(&outbox),
-                                    )
+                                    let candidates =
+                                        fallback_orders.get(&site).cloned().unwrap_or_default();
+                                    spawn_auto_watch(site, candidates, std::rc::Rc::clone(&outbox))
                                 } else {
                                     spawn_watch(
                                         site,
@@ -338,15 +324,9 @@ async fn serve(
                             }
                             if enabled {
                                 slot.task = if slot.auto_mode {
-                                    let candidates = fallback_orders
-                                        .get(&site)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    spawn_auto_watch(
-                                        site,
-                                        candidates,
-                                        std::rc::Rc::clone(&outbox),
-                                    )
+                                    let candidates =
+                                        fallback_orders.get(&site).cloned().unwrap_or_default();
+                                    spawn_auto_watch(site, candidates, std::rc::Rc::clone(&outbox))
                                 } else {
                                     spawn_watch(
                                         site,

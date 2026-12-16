@@ -726,6 +726,57 @@ pub fn keep_awake(awake: Awake) {
     }
 }
 
+/// Stops Windows 11 from running Laterna in its power-saving mode (EcoQoS) when another window has
+/// the focus. Throttled, its threads run slower or only on efficiency cores, and playback
+/// stutters as soon as the computer is busy with something else.
+pub fn disable_power_throttling() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        // Laterna controls both; turned off in `StateMask`, so neither applies.
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: `state` is a valid PROCESS_POWER_THROTTLING_STATE and its size is passed with it.
+    let result = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => info!("power throttling disabled"),
+        // Windows before 10 1709 has no such setting; nothing is lost there.
+        Err(err) => warn!(%err, "could not disable power throttling"),
+    }
+}
+
+/// Runs Laterna above normal priority while it plays, so that a busy computer takes time from
+/// other programs before it takes it from decoding and presenting video and audio.
+pub fn set_playback_priority(playing: bool) {
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let class = if playing {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    // SAFETY: takes the current process's pseudo handle and a priority class.
+    if let Err(err) = unsafe { SetPriorityClass(GetCurrentProcess(), class) } {
+        warn!(%err, playing, "could not change the process priority");
+    } else {
+        debug!(playing, "process priority changed");
+    }
+}
+
 pub fn request_close(host: HWND) {
     post(host, WM_CLOSE);
 }
@@ -948,8 +999,8 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             let repeated = lparam.0 & (1 << 30) != 0;
             // On Windows, `Ctrl+Alt+<key>` arrives as `WM_KEYDOWN` rather than `WM_SYSKEYDOWN`,
             // so also check `VK_MENU` to detect Alt in combination with Ctrl.
-            let alt = (message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0)
-                || is_key_down(VK_MENU);
+            let alt =
+                (message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0) || is_key_down(VK_MENU);
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let handled = on_key(hwnd, state, key, alt, repeated);
             if message == WM_SYSKEYDOWN {
@@ -1103,27 +1154,42 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         chord.has_modifiers()
     };
     let configured = config.shortcut(chord);
-    let action = if normal
-        || configured.is_some_and(|action| action.available_in_menu() && menu_mod)
-    {
-        configured
-    } else {
-        let writes_text = matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69);
-        if mode == InputMode::TextInput && writes_text && !chord.ctrl && !chord.alt {
-            None
+    let action =
+        if normal || configured.is_some_and(|action| action.available_in_menu() && menu_mod) {
+            configured
         } else {
-            config.menu_shortcut(chord)
-        }
-    };
+            let writes_text = matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69);
+            if mode == InputMode::TextInput && writes_text && !chord.ctrl && !chord.alt {
+                None
+            } else {
+                config.menu_shortcut(chord)
+            }
+        };
     let Some(action) = action else {
         if (normal || menu_mod) && state.plugin_keys.borrow().contains(&chord) {
-            (state.handler)(hwnd, HostEvent::PluginKey { key: chord, repeat: repeated });
+            (state.handler)(
+                hwnd,
+                HostEvent::PluginKey {
+                    key: chord,
+                    repeat: repeated,
+                },
+            );
             return true;
         }
         return mode == InputMode::PopupNav && !chord.has_modifiers();
     };
-    if repeated && !matches!(action, VolumeUp | VolumeDown | SeekBackward | SeekForward
-        | LeaveFullscreenOrPip | MenuPrevious | MenuNext | MenuBackspace)
+    if repeated
+        && !matches!(
+            action,
+            VolumeUp
+                | VolumeDown
+                | SeekBackward
+                | SeekForward
+                | LeaveFullscreenOrPip
+                | MenuPrevious
+                | MenuNext
+                | MenuBackspace
+        )
     {
         return true;
     }
@@ -1213,7 +1279,8 @@ fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
             }
         }
         WindowAction::PickImageFile => {
-            if let Some(path) = pick_with_filter(hwnd, state, IMAGE_FILTER, w!("Choose Thumbnail")) {
+            if let Some(path) = pick_with_filter(hwnd, state, IMAGE_FILTER, w!("Choose Thumbnail"))
+            {
                 (state.handler)(hwnd, HostEvent::ImagePicked(path));
             }
         }

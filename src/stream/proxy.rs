@@ -24,6 +24,8 @@ const CHUNK: u64 = 8 << 20;
 const FRESH_URL_WAIT: Duration = Duration::from_secs(6);
 const MAX_PROXY_CONNS: usize = 64;
 const OPENING_SEGMENTS: usize = 3;
+/// How long a client may leave a response unread before its connection is dropped.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const OPENING_LIMIT: usize = 32 << 20;
 const SEGMENT_CACHE_MAX_BYTES: usize = 48 << 20;
 const SEGMENT_CACHE_MAX_ITEM: usize = 16 << 20;
@@ -127,10 +129,27 @@ struct Entry {
     disk_key: Option<DiskKey>,
 }
 
+/// What makes two registrations the same stream: the URL and, if any, its disk-cache identity.
+type StreamKey = (String, Option<(String, String)>);
+
+#[derive(Default)]
+struct Streams {
+    entries: HashMap<u64, Entry>,
+    /// Reverse index of `entries`, so registering a URL again is a lookup and not a scan.
+    index: HashMap<StreamKey, u64>,
+}
+
+fn stream_key(url: &str, disk_key: Option<&DiskKey>) -> StreamKey {
+    (
+        url.to_owned(),
+        disk_key.map(|d| (d.video_id.clone(), d.key.clone())),
+    )
+}
+
 struct Proxy {
     port: u16,
     token: String,
-    streams: Mutex<HashMap<u64, Entry>>,
+    streams: Mutex<Streams>,
     next: Mutex<u64>,
 }
 
@@ -189,7 +208,7 @@ fn proxy() -> Option<&'static Proxy> {
         Some(Proxy {
             port,
             token,
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::new(Streams::default()),
             next: Mutex::new(0),
         })
     })
@@ -266,21 +285,14 @@ fn is_disallowed_host(u: &url::Url) -> bool {
     false
 }
 
-fn register(
-    p: &Proxy,
-    url: &str,
-    len: Option<u64>,
-    mime: &str,
-    disk_key: Option<DiskKey>,
-) -> u64 {
+fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str, disk_key: Option<DiskKey>) -> u64 {
     let mut s = p.streams.lock();
     // Deduplicate identical `(url, disk_key)` entries and refresh their timestamp so active
     // playlists/segments aren't needlessly duplicated or evicted on long VODs.
-    if let Some((&existing_id, existing)) = s.iter_mut().find(|(_, e)| {
-        e.url == url
-            && e.disk_key.as_ref().map(|d| (&d.video_id, &d.key))
-                == disk_key.as_ref().map(|d| (&d.video_id, &d.key))
-    }) {
+    let key = stream_key(url, disk_key.as_ref());
+    if let Some(&existing_id) = s.index.get(&key)
+        && let Some(existing) = s.entries.get_mut(&existing_id)
+    {
         existing.added = Instant::now();
         return existing_id;
     }
@@ -289,16 +301,20 @@ fn register(
         *n += 1;
         *n
     };
-    if s.len() > 20_000 {
+    if s.entries.len() > 20_000 {
         // Evict the oldest half by `added` timestamp rather than raw ID so recently-used entries
         // stay alive.
-        let mut by_age: Vec<(u64, Instant)> = s.iter().map(|(&k, v)| (k, v.added)).collect();
+        let mut by_age: Vec<(u64, Instant)> =
+            s.entries.iter().map(|(&k, v)| (k, v.added)).collect();
         by_age.sort_by_key(|&(_, at)| at);
         for (old_id, _) in by_age.into_iter().take(10_000) {
-            s.remove(&old_id);
+            if let Some(old) = s.entries.remove(&old_id) {
+                s.index.remove(&stream_key(&old.url, old.disk_key.as_ref()));
+            }
         }
     }
-    s.insert(
+    s.index.insert(key, id);
+    s.entries.insert(
         id,
         Entry {
             url: url.to_owned(),
@@ -309,6 +325,32 @@ fn register(
         },
     );
     id
+}
+
+/// The `itag` YouTube puts in a stream URL's path (`/itag/137/`) or query (`itag=137`).
+fn uri_itag(uri: &str) -> Option<&str> {
+    let rest = uri
+        .split_once("/itag/")
+        .or_else(|| uri.split_once("itag="))?
+        .1;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// A disk-cache tag for a rendition that survives resolving the video again. Signed URLs carry
+/// `expire`, `sig` and `ip` parts that change every time, so the tag comes from the tag line's
+/// attributes (without its `URI`) and the URL's `itag`, never from the whole URL.
+fn stable_tag(attributes: &str, uri: &str) -> u32 {
+    let mut attrs = attributes.to_owned();
+    if let Some(i) = attrs.find("URI=\"")
+        && let Some(j) = attrs[i + 5..].find('"')
+    {
+        attrs.replace_range(i..i + 5 + j + 1, "");
+    }
+    let itag = uri_itag(uri).unwrap_or("");
+    short_hash(&format!("{attrs}|{itag}")) & 0xffff
 }
 
 fn short_hash(s: &str) -> u32 {
@@ -343,7 +385,12 @@ pub fn edl_source(video_url: &str, audio_url: &str) -> String {
 }
 
 /// Serves an HLS master playlist to mpv through the local proxy, selecting only the chosen variant.
-pub fn local_hls(url: &str, max_height: u32, audio: Option<&str>, video_id: Option<&str>) -> String {
+pub fn local_hls(
+    url: &str,
+    max_height: u32,
+    audio: Option<&str>,
+    video_id: Option<&str>,
+) -> String {
     let Some(p) = proxy() else {
         return url.to_owned();
     };
@@ -527,6 +574,7 @@ fn rewrite_playlist(
     let mut skip_next_uri = false;
     let mut next_is_playlist = false;
     let mut next_playlist_height: Option<u32> = None;
+    let mut next_playlist_inf: &str = "";
     let mut pending_extinf: Option<f64> = None;
     let mut cursor_secs = 0.0f64;
     let mut seg_index = 0usize;
@@ -552,6 +600,7 @@ fn rewrite_playlist(
             }
             next_is_playlist = true;
             next_playlist_height = h;
+            next_playlist_inf = t;
         }
         if !t.starts_with('#') {
             if skip_next_uri {
@@ -561,8 +610,9 @@ fn rewrite_playlist(
             let seg_disk = if next_is_playlist {
                 disk_key.map(|dk| {
                     let h = next_playlist_height.unwrap_or(max_height);
-                    // Fingerprint the variant URI so 1080p vs 1080p60 / HDR / codecs never collide.
-                    let tag = short_hash(t) & 0xffff;
+                    // Fingerprint the variant so 1080p vs 1080p60 / HDR / codecs never collide,
+                    // from what stays the same when the video is resolved again.
+                    let tag = stable_tag(next_playlist_inf, t);
                     DiskKey {
                         video_id: dk.video_id.clone(),
                         key: format!("v{h}_{tag:04x}"),
@@ -588,6 +638,7 @@ fn rewrite_playlist(
             out.push_str(&local(t, next_is_playlist, seg_disk));
             next_is_playlist = false;
             next_playlist_height = None;
+            next_playlist_inf = "";
             out.push('\n');
             continue;
         }
@@ -597,25 +648,23 @@ fn rewrite_playlist(
                 let u = &rest[..j];
                 let playlist =
                     t.starts_with("#EXT-X-MEDIA") || t.starts_with("#EXT-X-I-FRAME-STREAM-INF");
-                let seg_disk = if playlist
-                    && t.starts_with("#EXT-X-MEDIA")
-                    && t.contains("TYPE=AUDIO")
-                {
-                    let tag = short_hash(t) & 0xffff;
-                    disk_key.map(|dk| DiskKey {
-                        video_id: dk.video_id.clone(),
-                        key: format!("a_{tag:04x}"),
-                        time_range: None,
-                    })
-                } else if !playlist && t.starts_with("#EXT-X-MAP:") {
-                    media_dk.map(|dk| DiskKey {
-                        video_id: dk.video_id.clone(),
-                        key: format!("{}_init.mp4", dk.key),
-                        time_range: None,
-                    })
-                } else {
-                    None
-                };
+                let seg_disk =
+                    if playlist && t.starts_with("#EXT-X-MEDIA") && t.contains("TYPE=AUDIO") {
+                        let tag = stable_tag(t, u);
+                        disk_key.map(|dk| DiskKey {
+                            video_id: dk.video_id.clone(),
+                            key: format!("a_{tag:04x}"),
+                            time_range: None,
+                        })
+                    } else if !playlist && t.starts_with("#EXT-X-MAP:") {
+                        media_dk.map(|dk| DiskKey {
+                            video_id: dk.video_id.clone(),
+                            key: format!("{}_init.mp4", dk.key),
+                            time_range: None,
+                        })
+                    } else {
+                        None
+                    };
                 out.push_str(&t[..i + 5]);
                 out.push_str(&local(u, playlist, seg_disk));
                 out.push_str(&rest[j..]);
@@ -666,8 +715,8 @@ fn serve_playlist(
             .map(|(_, text, _)| text.clone())
     };
     if text.is_none() {
-        text = take_opening(url)
-            .and_then(|(body, _)| std::str::from_utf8(&body).ok().map(Arc::from));
+        text =
+            take_opening(url).and_then(|(body, _)| std::str::from_utf8(&body).ok().map(Arc::from));
     }
     for attempt in 0..3u64 {
         if text.is_some() {
@@ -787,11 +836,7 @@ fn serve_pass(
     let content_type = hdr("content-type").unwrap_or_else(|| "application/octet-stream".into());
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
-        if status == 206 {
-            "Partial Content"
-        } else {
-            "OK"
-        },
+        reason_phrase(status),
     );
     let length = hdr("content-length");
     let expected_len: Option<u64> = length.as_deref().and_then(|l| l.parse::<u64>().ok());
@@ -806,11 +851,7 @@ fn serve_pass(
     let end = if status == 200 {
         expected_len.filter(|l| *l > 0).map(|l| l - 1)
     } else {
-        req_end.or_else(|| {
-            expected_len
-                .filter(|l| *l > 0)
-                .map(|l| stream_base + l - 1)
-        })
+        req_end.or_else(|| expected_len.filter(|l| *l > 0).map(|l| stream_base + l - 1))
     };
     if let Some(l) = length {
         head.push_str(&format!("Content-Length: {l}\r\n"));
@@ -915,6 +956,25 @@ fn serve_pass(
     Ok(())
 }
 
+/// The reason phrase for a status line. Clients ignore it, but it should match the code.
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        _ => "Unknown",
+    }
+}
+
 fn open_pass(
     url: &str,
     range: Option<(u64, Option<u64>)>,
@@ -967,6 +1027,9 @@ fn fetch_range(
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     conn.set_nodelay(true).ok();
     conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    // A client that stops reading without closing would otherwise hold this thread, and one of
+    // the `MAX_PROXY_CONNS` slots, forever. mpv reconnects with a range if this cuts it off.
+    conn.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
     let cloned = conn.try_clone()?;
     let mut reader = BufReader::new(cloned.take(16 * 1024));
     let mut request_line = String::new();
@@ -1017,6 +1080,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
         p.streams
             .lock()
+            .entries
             .get(&id)
             .map(|e| (e.url.clone(), e.disk_key.clone()))
     };
@@ -1051,6 +1115,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     let entry = id.and_then(|id| {
         p.streams
             .lock()
+            .entries
             .get(&id)
             .map(|e| (e.url.clone(), e.len, e.mime.clone(), e.added))
     });
@@ -1063,7 +1128,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     if len.is_none() {
         len = probe_len(&url);
         if let (Some(id), Some(l)) = (id, len)
-            && let Some(e) = p.streams.lock().get_mut(&id)
+            && let Some(e) = p.streams.lock().entries.get_mut(&id)
         {
             e.len = Some(l);
         }
@@ -1496,10 +1561,16 @@ mod tests {
         assert_eq!(strip_token("/0123abcd/s/5", t), Some("/s/5"));
         assert_eq!(strip_token("/s/5", t), None);
         assert_eq!(strip_token("/0123abce/s/5", t), None);
-        assert!(is_googlevideo_url("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"));
-        assert!(!is_googlevideo_url("http://rr1---sn-abc.googlevideo.com/videoplayback"));
+        assert!(is_googlevideo_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"
+        ));
+        assert!(!is_googlevideo_url(
+            "http://rr1---sn-abc.googlevideo.com/videoplayback"
+        ));
         assert!(!is_googlevideo_url("https://evil.com/googlevideo.com"));
-        assert!(playlist_url("https://manifest.googlevideo.com/a/b", "file:///etc/passwd").is_none());
+        assert!(
+            playlist_url("https://manifest.googlevideo.com/a/b", "file:///etc/passwd").is_none()
+        );
         assert_eq!(
             sanitize_header_val("video/mp4\r\nX-Injected: 1"),
             "video/mp4X-Injected: 1"
@@ -1516,7 +1587,10 @@ mod tests {
             #EXTINF:5.0,\ns3.ts\n\
             #EXTINF:5.0,\ns4.ts\n\
             #EXT-X-ENDLIST\n";
-        assert_eq!(opening_media(pl, 0.0), ["init.mp4", "s0.ts", "s1.ts", "s2.ts"]);
+        assert_eq!(
+            opening_media(pl, 0.0),
+            ["init.mp4", "s0.ts", "s1.ts", "s2.ts"]
+        );
         assert_eq!(
             opening_media(pl, 12.0),
             ["init.mp4", "s0.ts", "s2.ts", "s3.ts", "s4.ts"]
@@ -1555,7 +1629,10 @@ mod tests {
             while !req1.ends_with("\r\n\r\n") {
                 let _ = r1.read_line(&mut req1);
             }
-            assert!(req1.to_ascii_lowercase().contains(&format!("range: bytes=0-{}", FIRST_CHUNK - 1)));
+            assert!(
+                req1.to_ascii_lowercase()
+                    .contains(&format!("range: bytes=0-{}", FIRST_CHUNK - 1))
+            );
             let _ = write!(
                 first,
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {FIRST_CHUNK}\r\nConnection: close\r\n\r\n"
@@ -1584,7 +1661,8 @@ mod tests {
             let _ = first.write_all(&vec![b'a'; FIRST_CHUNK as usize]);
             true
         });
-        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        let mut client =
+            TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
         client.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let _ = write!(
             client,
@@ -1601,6 +1679,40 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(result.len() - body, total as usize);
         assert!(result.ends_with(b"end"));
+    }
+
+    #[test]
+    fn cache_tags_ignore_signed_url_parts() {
+        let inf = "#EXT-X-STREAM-INF:BANDWIDTH=4000,RESOLUTION=1920x1080,CODECS=\"avc1\"";
+        let a = "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/111/ei/x/ip/1.2.3.4/itag/137/sig/AAA/file/index.m3u8";
+        let b = "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/222/ei/y/ip/5.6.7.8/itag/137/sig/BBB/file/index.m3u8";
+        let c = "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/222/ei/y/ip/5.6.7.8/itag/299/sig/BBB/file/index.m3u8";
+        assert_eq!(stable_tag(inf, a), stable_tag(inf, b));
+        assert_ne!(stable_tag(inf, a), stable_tag(inf, c));
+        let media = |u: &str| {
+            format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",URI=\"{u}\"")
+        };
+        assert_eq!(stable_tag(&media(a), a), stable_tag(&media(b), b));
+        assert_eq!(
+            uri_itag("https://x/videoplayback?itag=140&sig=1"),
+            Some("140")
+        );
+        assert_eq!(uri_itag("https://x/a.m3u8"), None);
+    }
+
+    #[test]
+    fn register_reuses_ids_per_url_and_disk_key() {
+        let p = proxy().unwrap_or_else(|| panic!("proxy"));
+        let a = register(p, "https://example.com/reuse.m3u8", None, HLS, None);
+        let b = register(p, "https://example.com/reuse.m3u8", None, HLS, None);
+        let dk = DiskKey {
+            video_id: "dQw4w9WgXcQ".into(),
+            key: "v720_0001".into(),
+            time_range: None,
+        };
+        let c = register(p, "https://example.com/reuse.m3u8", None, HLS, Some(dk));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 
     #[test]
@@ -1656,7 +1768,8 @@ mod tests {
             );
         });
 
-        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        let mut client =
+            TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
         client.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let _ = write!(
             client,
@@ -1673,7 +1786,10 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(&result[body_start..], b"helloworld");
         let cached = segment_cache_get(&url);
-        assert_eq!(cached.as_ref().map(|(b, _)| b.as_ref()), Some(b"helloworld".as_slice()));
+        assert_eq!(
+            cached.as_ref().map(|(b, _)| b.as_ref()),
+            Some(b"helloworld".as_slice())
+        );
     }
 
     #[test]
@@ -1713,7 +1829,8 @@ mod tests {
             }
         });
 
-        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        let mut client =
+            TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
         client.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let _ = write!(
             client,
