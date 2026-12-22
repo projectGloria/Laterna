@@ -41,6 +41,7 @@ impl App {
             AddSavedChannel,
             SubmitPassword,
             SaveEdit,
+            KeepDownloading,
             None,
         }
         let action = match *self.modal.borrow() {
@@ -62,6 +63,7 @@ impl App {
                 }
                 return;
             }
+            ActiveModal::Quit => ConfirmAction::KeepDownloading,
             ActiveModal::Accounts | ActiveModal::None => ConfirmAction::None,
         };
         match action {
@@ -72,6 +74,7 @@ impl App {
             ConfirmAction::AddSavedChannel => self.add_saved_channel(),
             ConfirmAction::SubmitPassword => self.submit_password(),
             ConfirmAction::SaveEdit => self.edit_save(),
+            ConfirmAction::KeepDownloading => self.keep_in_tray(),
             ConfirmAction::None => {}
         }
     }

@@ -5,6 +5,7 @@ use crate::*;
 impl App {
     /// Rebuilds the menu from the stream's qualities and the tracks.
     pub(crate) fn update_menu(&self) {
+        self.show_downloads();
         let mut rows = Vec::new();
         let mut actions = Vec::new();
         let mut push = |label: String, checked: bool, action: MenuAction| {

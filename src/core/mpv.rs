@@ -86,12 +86,21 @@ pub enum PlayerCommand {
     SeekRelative(i32),
     /// In seconds from the start.
     SeekAbsolute(f64),
+    /// Like `SeekAbsolute`, but never lands on a keyframe before the target.
+    SeekExact(f64),
+    /// Parts of the current media that something else has put into the cache.
+    AddCacheRanges(Vec<(f64, f64)>),
     /// Asks for a [`PlayerEvent::TimePos`] right away.
     RefreshTimePos,
     /// From 0 to 100.
+    /// From 0 to [`MAX_VOLUME`].
     SetVolume(f64),
-    /// Added to the volume, which stays between 0 and 100.
-    AdjustVolume(f64),
+    /// Added to the volume, which stays between 0 and [`MAX_VOLUME`]. Without `may_boost` it
+    /// doesn't pass 100 on the way up.
+    AdjustVolume {
+        change: f64,
+        may_boost: bool,
+    },
     ToggleMute,
     SetMute(bool),
     PlaylistPrev,
@@ -164,7 +173,8 @@ pub enum PlayerEvent {
     Duration(Option<f64>),
     Paused(Option<bool>),
     /// From 0 to 100.
-    Volume(Option<f64>),
+    /// From 0 to [`MAX_VOLUME`].
+    Volume(f64),
     Muted(Option<bool>),
     /// The file's title, or its name if it has none.
     Title(Option<String>),
@@ -382,6 +392,7 @@ fn run(
     }
     mpv.observe_properties();
     events.send(PlayerEvent::Ready(wake));
+    events.send(PlayerEvent::Volume(mpv.volume.get()));
     let repeat = crate::config::get().repeat;
     if repeat != RepeatMode::Off {
         mpv.set_repeat(repeat);
@@ -418,7 +429,6 @@ fn run(
 const ID_TIME_POS: u64 = 1;
 const ID_DURATION: u64 = 2;
 const ID_PAUSE: u64 = 3;
-const ID_VOLUME: u64 = 4;
 const ID_MUTE: u64 = 5;
 const ID_MEDIA_TITLE: u64 = 6;
 const ID_TRACK_LIST: u64 = 7;
@@ -427,6 +437,14 @@ const ID_CACHE_DURATION: u64 = 9;
 const ID_CACHE_TIME: u64 = 10;
 const ID_CACHE_STATE: u64 = 11;
 
+/// Twice as loud as 100, to the ear.
+pub const MAX_VOLUME: f64 = 200.0;
+/// A boost of 100 volume points, in decibels.
+const MAX_BOOST_DB: f64 = 10.0;
+/// The filter that boosts.
+const BOOST: &str = "boost";
+const BOOST_REPLY_ID: u64 = 0xB005;
+const BOOST_RETRIES: u32 = 5;
 const VOLUME_KEY: &str = "volume";
 const MUTE_KEY: &str = "mute";
 pub const BUFFER_FORWARD_KEY: &str = "buffer_forward_secs";
@@ -461,6 +479,7 @@ enum Event {
         error: c_int,
     },
     VideoReconfig,
+    AudioReconfig,
     PlaybackRestart,
     CommandReply {
         userdata: u64,
@@ -518,6 +537,12 @@ struct Mpv<'a> {
     cache_time: Cell<f64>,
     cache_ranges: RefCell<Vec<(f64, f64)>>,
     cached_ranges_union: RefCell<Vec<(f64, f64)>>,
+    /// As shown, from 0 to [`MAX_VOLUME`].
+    volume: Cell<f64>,
+    /// Whether the boosting filter has been added.
+    can_boost: Cell<bool>,
+    /// How often in a row boosting has failed.
+    boost_failures: Cell<u32>,
     cache_ranges_sent: Cell<Option<Instant>>,
     is_network_stream: Cell<bool>,
     is_live_stream: Cell<bool>,
@@ -598,6 +623,9 @@ impl<'a> Mpv<'a> {
             cache_time: Cell::new(0.0),
             cache_ranges: RefCell::new(Vec::new()),
             cached_ranges_union: RefCell::new(Vec::new()),
+            volume: Cell::new(100.0),
+            can_boost: Cell::new(false),
+            boost_failures: Cell::new(0),
             cache_ranges_sent: Cell::new(None),
             is_network_stream: Cell::new(false),
             is_live_stream: Cell::new(false),
@@ -666,7 +694,7 @@ impl<'a> Mpv<'a> {
             (c"input-cursor", c"no"),
             (c"cursor-autohide", c"no"),
             (c"keep-open", c"yes"),
-            // The volume slider ends at 100.
+            // A filter does what is beyond.
             (c"volume-max", c"100"),
             // Laterna asks yt-dlp itself, and only for links.
             (c"ytdl", c"no"),
@@ -776,17 +804,49 @@ impl<'a> Mpv<'a> {
             && let Ok(value) = CString::new(format!("{volume:.1}"))
         {
             let _ = self.set_option(c"volume", &value);
+            self.volume.set(volume);
         }
         if crate::config::startup_preference(&self.storage, MUTE_KEY).as_deref() == Some("yes") {
             let _ = self.set_option(c"mute", c"yes");
         }
     }
 
-    fn save_volume(&self) {
-        if let Some(volume) = self.get_double(c"volume") {
-            self.storage
-                .set_preference(VOLUME_KEY, format!("{volume:.1}"));
+    fn set_volume(&self, volume: f64) {
+        let before = self.volume.replace(volume);
+        if volume.min(100.0) != before.min(100.0) {
+            let volume = format!("{:.1}", volume.min(100.0));
+            let _ = self.command_async(&["set", "volume", &volume]);
         }
+        if volume > 100.0 && !self.can_boost.replace(true) {
+            // It stays until Laterna closes: adding or removing it interrupts the sound. The
+            // limiter keeps loud parts from being cut off, which would crackle.
+            let filter = format!(
+                "@{BOOST}:lavfi=[volume=volume={:.4},alimiter=limit=0.98:level=disabled]",
+                boost_factor(volume)
+            );
+            let _ = self.command_async_with_id(BOOST_REPLY_ID, &["af", "add", &filter]);
+        } else if volume.max(100.0) != before.max(100.0) {
+            self.apply_boost();
+        }
+        self.events.send(PlayerEvent::Volume(volume));
+    }
+
+    /// Tells the filter how much to boost. mpv makes a new one for each file, as it was at first.
+    fn apply_boost(&self) {
+        if self.can_boost.get() && self.get_string(c"audio-params/format").is_some() {
+            let factor = format!("{:.4}", boost_factor(self.volume.get()));
+            let _ = self.command_async_with_id(
+                BOOST_REPLY_ID,
+                &["af-command", BOOST, "volume", &factor, "volume"],
+            );
+        }
+    }
+
+    fn save_volume(&self) {
+        // A boost doesn't come back as a surprise at the next start.
+        let volume = self.volume.get().min(100.0);
+        self.storage
+            .set_preference(VOLUME_KEY, format!("{volume:.1}"));
         if let Some(muted) = self.get_flag(c"mute") {
             let muted = if muted { "yes" } else { "no" };
             self.storage.set_preference(MUTE_KEY, muted.to_owned());
@@ -811,7 +871,6 @@ impl<'a> Mpv<'a> {
             (ID_TIME_POS, c"time-pos", ffi::MPV_FORMAT_DOUBLE),
             (ID_DURATION, c"duration", ffi::MPV_FORMAT_DOUBLE),
             (ID_PAUSE, c"pause", ffi::MPV_FORMAT_FLAG),
-            (ID_VOLUME, c"volume", ffi::MPV_FORMAT_DOUBLE),
             (ID_MUTE, c"mute", ffi::MPV_FORMAT_FLAG),
             (ID_MEDIA_TITLE, c"media-title", ffi::MPV_FORMAT_STRING),
             // Read with `track-list/…` when it changes.
@@ -1052,6 +1111,7 @@ impl<'a> Mpv<'a> {
             | PlayerCommand::SetPaused(_)
             | PlayerCommand::SeekRelative(_)
             | PlayerCommand::SeekAbsolute(_)
+            | PlayerCommand::SeekExact(_)
                 if !self.file_loaded.get() =>
             {
                 debug!("ignoring a playback command: no file is loaded");
@@ -1097,16 +1157,26 @@ impl<'a> Mpv<'a> {
                     self.current_pos.set(target);
                 }
             }
+            PlayerCommand::SeekExact(seconds) => {
+                let target = seconds.max(0.0);
+                if self.seek(&format!("{target:.3}"), "absolute+exact").is_ok() {
+                    self.seek_target.set(Some(target));
+                    self.current_pos.set(target);
+                }
+            }
+            PlayerCommand::AddCacheRanges(ranges) => {
+                let merged = merge_cache_ranges(&self.cached_ranges_union.borrow(), &ranges);
+                if merged != *self.cached_ranges_union.borrow() {
+                    self.cached_ranges_union.replace(merged.clone());
+                    self.events.send(PlayerEvent::CacheRanges(merged));
+                }
+            }
             PlayerCommand::RefreshTimePos => self.refresh_time_pos(),
             PlayerCommand::SetVolume(volume) => {
-                let _ = self.command_async(&[
-                    "set",
-                    "volume",
-                    &format!("{:.1}", volume.clamp(0.0, 100.0)),
-                ]);
+                self.set_volume(volume.clamp(0.0, MAX_VOLUME));
             }
-            PlayerCommand::AdjustVolume(change) => {
-                let _ = self.command_async(&["add", "volume", &format!("{change:.2}")]);
+            PlayerCommand::AdjustVolume { change, may_boost } => {
+                self.set_volume(step_volume(self.volume.get(), change, may_boost));
             }
             PlayerCommand::ToggleMute => {
                 let _ = self.command_async(&["cycle", "mute"]);
@@ -1464,6 +1534,7 @@ impl<'a> Mpv<'a> {
                     }
                 }
                 ffi::MPV_EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
+                ffi::MPV_EVENT_AUDIO_RECONFIG => Event::AudioReconfig,
                 ffi::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
                 ffi::MPV_EVENT_COMMAND_REPLY => Event::CommandReply {
                     userdata: event.reply_userdata,
@@ -1600,6 +1671,7 @@ impl<'a> Mpv<'a> {
                     }
                 }
             }
+            Event::AudioReconfig => self.apply_boost(),
             Event::VideoReconfig => {
                 self.events
                     .send(PlayerEvent::VideoAspect(self.video_aspect()));
@@ -1610,6 +1682,21 @@ impl<'a> Mpv<'a> {
             Event::TracksChanged => self.events.send(PlayerEvent::Tracks(self.tracks())),
             Event::CommandReply { userdata, error } => {
                 const SEEK_REPLY_ID: u64 = 0x5EED;
+                if userdata == BOOST_REPLY_ID {
+                    if error < 0 {
+                        // It isn't ready right after it was added.
+                        let failures = self.boost_failures.get() + 1;
+                        self.boost_failures.set(failures);
+                        if failures <= BOOST_RETRIES {
+                            self.apply_boost();
+                        } else {
+                            debug!(error, "could not boost the volume yet");
+                        }
+                    } else {
+                        self.boost_failures.set(0);
+                        debug!(volume = self.volume.get(), "volume boost applied");
+                    }
+                }
                 if userdata == SEEK_REPLY_ID && error < 0 {
                     self.seeking_since.set(None);
                     self.seek_target.set(None);
@@ -1617,6 +1704,8 @@ impl<'a> Mpv<'a> {
                 }
             }
             Event::PlaybackRestart => {
+                // The filter takes no changes during a seek.
+                self.apply_boost();
                 if crate::core::perf::enabled()
                     && let Some((action, started)) = self.perf_timing.take()
                 {
@@ -1895,7 +1984,6 @@ unsafe fn property_event(id: u64, property: &ffi::MpvEventProperty) -> Event {
         ID_TIME_POS => Event::Property(PlayerEvent::TimePos(double())),
         ID_DURATION => Event::Property(PlayerEvent::Duration(double())),
         ID_PAUSE => Event::Property(PlayerEvent::Paused(flag())),
-        ID_VOLUME => Event::Property(PlayerEvent::Volume(double())),
         ID_MUTE => Event::Property(PlayerEvent::Muted(flag())),
         ID_TRACK_LIST => Event::TracksChanged,
         ID_SPEED => Event::Property(PlayerEvent::Speed(double())),
@@ -1964,7 +2052,7 @@ fn is_global_state_command(cmd: &PlayerCommand) -> bool {
         cmd,
         PlayerCommand::SetPersonalMode(_)
             | PlayerCommand::SetVolume(_)
-            | PlayerCommand::AdjustVolume(_)
+            | PlayerCommand::AdjustVolume { .. }
             | PlayerCommand::SetMute(_)
             | PlayerCommand::ToggleMute
             | PlayerCommand::SetSpeed(_)
@@ -1972,6 +2060,20 @@ fn is_global_state_command(cmd: &PlayerCommand) -> bool {
             | PlayerCommand::SetBuffer { .. }
             | PlayerCommand::AdjustSubtitleDelay(_)
     )
+}
+
+/// The volume after a step. On the way up it stops at 100, unless it is there already and may go
+/// on.
+fn step_volume(current: f64, change: f64, may_boost: bool) -> f64 {
+    let stops = change > 0.0 && (current < 100.0 || (current == 100.0 && !may_boost));
+    let max = if stops { 100.0 } else { MAX_VOLUME };
+    (current + change).clamp(0.0, max)
+}
+
+/// What the signal is multiplied by for a volume above 100.
+fn boost_factor(volume: f64) -> f64 {
+    let db = (volume - 100.0).max(0.0) / (MAX_VOLUME - 100.0) * MAX_BOOST_DB;
+    10f64.powf(db / 20.0)
 }
 
 /// Coalesces queued commands before sending them to mpv:
@@ -2148,6 +2250,35 @@ mod tests {
         assert_eq!(playlist_window(10, 0, 4), (0..4, 0));
         assert_eq!(playlist_window(10, 5, 4), (3..7, 2));
         assert_eq!(playlist_window(10, 9, 4), (6..10, 3));
+    }
+
+    #[test]
+    fn passes_full_volume_only_with_a_new_press() {
+        // Held from 90: it stops at 100.
+        let mut volume = 90.0;
+        for repeat in 0..5 {
+            volume = step_volume(volume, 5.0, repeat == 0);
+        }
+        assert_eq!(volume, 100.0);
+        assert_eq!(step_volume(98.0, 5.0, true), 100.0);
+        // A new press, held on.
+        for repeat in 0..50 {
+            volume = step_volume(volume, 5.0, repeat == 0);
+            assert!(volume > 100.0);
+        }
+        assert_eq!(volume, 200.0);
+        // Down doesn't stop on the way.
+        for _ in 0..50 {
+            volume = step_volume(volume, -5.0, false);
+        }
+        assert_eq!(volume, 0.0);
+    }
+
+    #[test]
+    fn boosts_up_to_ten_decibels() {
+        assert_eq!(boost_factor(40.0), 1.0);
+        assert_eq!(boost_factor(100.0), 1.0);
+        assert!((boost_factor(200.0) - 3.1623).abs() < 1e-3);
     }
 
     #[test]

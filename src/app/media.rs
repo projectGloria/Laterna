@@ -54,6 +54,8 @@ impl App {
         }
         self.pending_link.take();
         self.stream.borrow_mut().take();
+        self.stop_switching();
+        stream::proxy::set_open_video(None);
         self.stream_fallback_tried.set(false);
         self.stream_recover_start.set(None);
         self.intro_active.set(false);
@@ -127,6 +129,97 @@ impl App {
         }
     }
 
+    /// Copies the link of what is playing, or of what is being opened.
+    pub(crate) fn copy_link(&self, host: HWND) {
+        let opening = self.pending_link.borrow().as_ref().map(|link| match link {
+            PendingLink::Resolving { url, .. } | PendingLink::LoadingStream { url, .. } => {
+                url.clone()
+            }
+        });
+        let link = opening.or_else(|| {
+            let stream = self.stream.borrow();
+            stream.as_ref().map(|stream| stream.info.page_url.clone())
+        });
+        let Some(link) = link else {
+            self.toast("No video link to copy", Duration::from_secs(2));
+            return;
+        };
+        if win32::set_clipboard_text(host, &link) {
+            self.toast("Link copied", Duration::from_secs(2));
+        } else {
+            self.toast("Could not copy the link", ERROR_TOAST);
+        }
+    }
+
+    /// Asks for the sponsored parts of the current stream, unless they are known already.
+    pub(crate) fn update_sponsors(&self) {
+        let video_id = self
+            .stream
+            .borrow()
+            .as_ref()
+            .filter(|stream| self.skip_sponsors.get() && !stream.info.is_live)
+            .and_then(|stream| stream::youtube::extract_video_id(&stream.info.page_url));
+        let Some(video_id) = video_id else {
+            self.sponsors.take();
+            self.show_sponsors();
+            return;
+        };
+        if self.sponsors.borrow().video_id() == video_id {
+            return;
+        }
+        self.sponsors
+            .replace(stream::sponsor::Skipper::new(video_id.clone()));
+        self.show_sponsors();
+        if let Some(resolver) = self.resolver.borrow().as_ref() {
+            resolver.fetch_sponsor_segments(video_id);
+        }
+    }
+
+    fn show_sponsors(&self) {
+        if let Some(overlay) = self.overlay.get() {
+            overlay
+                .hud()
+                .set_sponsor_ranges(self.sponsors.borrow().ranges());
+        }
+    }
+
+    pub(crate) fn drain_sponsors(&self) {
+        let (outcomes, ad_break) = match self.resolver.borrow().as_ref() {
+            Some(resolver) => (
+                resolver.drain_sponsor_segments(),
+                resolver.ad_break_started(),
+            ),
+            None => return,
+        };
+        for outcome in outcomes {
+            if self.sponsors.borrow().video_id() == outcome.video_id {
+                self.sponsors.borrow_mut().set_segments(outcome.segments);
+                self.show_sponsors();
+            }
+        }
+        if ad_break {
+            self.toast(
+                "Twitch ad break — waiting for the stream",
+                Duration::from_secs(8),
+            );
+        }
+    }
+
+    /// Skips the sponsored part at `position`, if there is one. Returns where to.
+    pub(crate) fn skip_sponsor(&self, position: f64) -> Option<f64> {
+        // While a link opens, positions may still be those of the video before.
+        if self.pending_link.borrow().is_some() {
+            return None;
+        }
+        let (target, skipped) = self.sponsors.borrow_mut().advance(position)?;
+        self.send(PlayerCommand::SeekExact(target));
+        self.toast(
+            &format!("Skipped sponsor ({})", ui::hud::format_time(skipped as f32)),
+            Duration::from_secs(3),
+        );
+        Some(target)
+    }
+
     pub(crate) fn drain_resolved(&self) {
         let (outcomes, latest) = match self.resolver.borrow().as_ref() {
             Some(resolver) => (resolver.drain(), resolver.latest()),
@@ -196,21 +289,29 @@ impl App {
         if let Some(thumb_url) = info.thumbnail.clone() {
             download_history_thumbnail(info.page_url.clone(), thumb_url);
         }
-        let quality = info.pick_quality(self.stream_height.get());
+        let quality = self
+            .downloading_quality(&info)
+            .unwrap_or_else(|| info.pick_quality(self.stream_height.get()));
         self.pending_link.replace(Some(PendingLink::LoadingStream {
             site: stream::Site::from_url(&requested_url),
             url: requested_url,
         }));
-        self.stream.replace(Some(Stream { info, quality }));
+        self.stream.replace(Some(Stream {
+            info,
+            quality,
+            resolved: Instant::now(),
+        }));
         let start = self.stream_recover_start.take();
         self.load_stream(start);
     }
 
     /// Loads the stream in its current quality.
     pub(crate) fn load_stream(&self, start: Option<f64>) {
+        self.stop_switching();
+        let warmed = self.warmed.take();
         let load = {
             let stream = self.stream.borrow();
-            let Some(Stream { info, quality }) = stream.as_ref() else {
+            let Some(Stream { info, quality, .. }) = stream.as_ref() else {
                 return;
             };
             let Some(chosen) = info.qualities.get(*quality) else {
@@ -222,7 +323,19 @@ impl App {
                 .flatten();
             let mut is_hls_vod = false;
             let mut audio_only = false;
-            let (video_url, audio_url) = if let Some(master) = info.hls_master_url.as_deref() {
+            let cache_id = (!info.is_live)
+                .then(|| stream::shared::cache_id(&info.page_url))
+                .flatten();
+            stream::proxy::set_open_video(cache_id.clone());
+            // Opening comes before any download.
+            stream::proxy::set_player_starving(!info.is_live);
+            let shared = self.shared_urls(info, *quality);
+            self.playing_shared.set(shared.is_some());
+            self.shared_start.set(start);
+            let (video_url, audio_url) = if let Some(shared) = shared {
+                audio_only = chosen.kind == QualityKind::AudioOnly;
+                shared
+            } else if let Some(master) = info.hls_master_url.as_deref() {
                 if chosen.kind == QualityKind::AudioOnly {
                     audio_only = true;
                     is_hls_vod = !info.is_live;
@@ -233,7 +346,7 @@ impl App {
                 } else {
                     let max_height = chosen.height.unwrap_or(0);
                     is_hls_vod = !info.is_live;
-                    if is_hls_vod {
+                    if is_hls_vod && !warmed {
                         let resume_at = start
                             .or_else(|| {
                                 self.storage
@@ -275,6 +388,11 @@ impl App {
                     chosen.mime.as_deref().unwrap_or("video/mp4"),
                 );
                 (proxied, None)
+            } else if info.is_live
+                && self.block_ads.get()
+                && stream::Site::from_url(&info.page_url) == stream::Site::Twitch
+            {
+                (stream::proxy::local_twitch(&chosen.url), None)
             } else {
                 (chosen.url.clone(), None)
             };
@@ -292,7 +410,7 @@ impl App {
                 is_hls_vod,
                 audio_only,
                 is_personal: self.private_mode.get(),
-                initial_cache_ranges: yt_video_id
+                initial_cache_ranges: cache_id
                     .as_deref()
                     .map(stream::disk_cache::load_time_ranges)
                     .unwrap_or_default(),
@@ -304,6 +422,8 @@ impl App {
             overlay.hud().clear_owner();
         }
         self.send(PlayerCommand::LoadStream(load));
+        self.update_sponsors();
+        self.find_saved();
         self.update_menu();
     }
 
@@ -321,6 +441,7 @@ impl App {
                 .as_ref()
                 .and_then(|stream| stream.info.storyboard.clone())
         };
+        self.update_sponsors();
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_site(stream::Site::from_url(path));
         }

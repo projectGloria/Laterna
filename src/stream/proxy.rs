@@ -5,19 +5,25 @@
 //! 2. Parallel-prefetches the opening playlists, init section, and first 3 segments (`prefetch_opening`).
 //! 3. Translates mpv's open-ended range requests on `googlevideo.com` URLs into bounded chunks
 //!    (`1 MiB` first chunk, then `8 MiB`) and pipelines the next chunk in the background.
+//! 4. Takes the ads out of Twitch's live playlists (`local_twitch`).
+//! 5. Serves the parts of a video to the player and to a download of it, fetching each part once
+//!    (`shared_url`, `hls_parts`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::http::{BROWSER_UA, proxy_agent, urldecode, urlencode};
+use super::twitch_ads;
 use super::youtube::{hls_attr, quality_class};
+use crate::core::mailbox::{Inbox, Outbox, mailbox};
+use crate::platform::win32::{HostNotifier, Notice};
 
 const FIRST_CHUNK: u64 = 1 << 20;
 const CHUNK: u64 = 8 << 20;
@@ -29,6 +35,125 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const OPENING_LIMIT: usize = 32 << 20;
 const SEGMENT_CACHE_MAX_BYTES: usize = 48 << 20;
 const SEGMENT_CACHE_MAX_ITEM: usize = 16 << 20;
+/// Segments up to this size are kept on disk. A few seconds of 4K can be over 20 MiB.
+const CAPTURE_LIMIT: usize = 64 << 20;
+/// The parts that files are shared in.
+pub(super) const BLOCK: u64 = 2 << 20;
+/// How long to wait for a part that is being fetched for someone else, before fetching it too.
+const PART_WAIT: Duration = Duration::from_secs(15);
+/// How long a download holds each request back while the player is short of data.
+const YIELD_LIMIT: Duration = Duration::from_secs(12);
+
+/// What a site wants to see in requests for its media. Without them, a browser is claimed.
+#[derive(Debug, Default)]
+pub struct Headers {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+}
+
+/// The parts being fetched right now.
+static FETCHING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static FETCHED: Condvar = Condvar::new();
+/// Whether the player is about to run out of data.
+static PLAYER_STARVING: AtomicBool = AtomicBool::new(false);
+/// The cache ID of the video in the player. Downloads of others aren't cached: nobody would read
+/// it, and the finished file is on the disk as well.
+static OPEN_VIDEO: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_player_starving(starving: bool) {
+    PLAYER_STARVING.store(starving, Ordering::Relaxed);
+}
+
+pub fn set_open_video(cache_id: Option<String>) {
+    *OPEN_VIDEO.lock() = cache_id;
+    set_player_starving(false);
+}
+
+/// Whether a part should go to the disk cache.
+fn keeps(disk_key: &DiskKey, download: bool) -> bool {
+    !download || OPEN_VIDEO.lock().as_ref() == Some(&disk_key.video_id)
+}
+
+/// Lets the player's own requests go first.
+fn yield_to_player(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while (PLAYER_STARVING.load(Ordering::Relaxed) || WARMUPS.load(Ordering::Relaxed) > 0)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How many warmups are under way.
+static WARMUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Has downloads wait until it is dropped, as if the player were short of data.
+pub(super) struct PlayerFirst;
+
+impl PlayerFirst {
+    pub(super) fn new() -> Self {
+        WARMUPS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PlayerFirst {
+    fn drop(&mut self) {
+        WARMUPS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Marks a part as being fetched until it is dropped. Known by its name in the disk cache, as its
+/// address changes.
+struct Fetching(String);
+
+impl Fetching {
+    /// Waits while someone else is fetching the part. Look for it in the caches afterwards.
+    fn claim(part: String) -> Option<Self> {
+        let deadline = Instant::now() + PART_WAIT;
+        let mut fetching = FETCHING.lock();
+        while fetching.as_ref().is_some_and(|parts| parts.contains(&part)) {
+            if FETCHED.wait_until(&mut fetching, deadline).timed_out() {
+                return None;
+            }
+        }
+        fetching
+            .get_or_insert_with(HashSet::new)
+            .insert(part.clone());
+        Some(Self(part))
+    }
+
+    /// Without waiting.
+    fn try_claim(part: String) -> Option<Self> {
+        let mut fetching = FETCHING.lock();
+        let new = fetching
+            .get_or_insert_with(HashSet::new)
+            .insert(part.clone());
+        new.then_some(Self(part))
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        if let Some(parts) = FETCHING.lock().as_mut() {
+            parts.remove(&self.0);
+        }
+        FETCHED.notify_all();
+    }
+}
+
+/// How often Twitch is asked whether an ad break is over. Also keeps the waiting player from
+/// reaching its `network-timeout`.
+const AD_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Longer than Twitch's ad breaks. After this the ads are most likely misdetected.
+const AD_BREAK_LIMIT: Duration = Duration::from_secs(200);
+/// How long a playlist is served as it is after that.
+const AD_GIVE_UP: Duration = Duration::from_secs(600);
+
+/// Tells the main thread that playback waits for an ad break to end.
+static AD_BREAKS: OnceLock<Outbox<()>> = OnceLock::new();
+/// The playlist whose ads could not be waited out, and when.
+static AD_GIVEN_UP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 const HLS: &str = "#hls";
 const PASS: &str = "#pass";
@@ -127,6 +252,7 @@ struct Entry {
     mime: String,
     added: Instant,
     disk_key: Option<DiskKey>,
+    headers: Arc<Headers>,
 }
 
 /// What makes two registrations the same stream: the URL and, if any, its disk-cache identity.
@@ -285,7 +411,14 @@ fn is_disallowed_host(u: &url::Url) -> bool {
     false
 }
 
-fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str, disk_key: Option<DiskKey>) -> u64 {
+fn register(
+    p: &Proxy,
+    url: &str,
+    len: Option<u64>,
+    mime: &str,
+    disk_key: Option<DiskKey>,
+    headers: &Arc<Headers>,
+) -> u64 {
     let mut s = p.streams.lock();
     // Deduplicate identical `(url, disk_key)` entries and refresh their timestamp so active
     // playlists/segments aren't needlessly duplicated or evicted on long VODs.
@@ -322,6 +455,7 @@ fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str, disk_key: Option
             mime: sanitize_header_val(mime),
             added: Instant::now(),
             disk_key,
+            headers: Arc::clone(headers),
         },
     );
     id
@@ -370,7 +504,7 @@ pub fn local_url(url: &str, len: Option<u64>, mime: &str) -> String {
     let Some(p) = proxy() else {
         return url.to_owned();
     };
-    let id = register(p, url, len, mime, None);
+    let id = register(p, url, len, mime, None, &Arc::default());
     format!("{}/s/{id}", p.base())
 }
 
@@ -399,13 +533,102 @@ pub fn local_hls(
         key: String::new(),
         time_range: None,
     });
-    let id = register(p, url, None, HLS, disk_key);
+    let id = register(p, url, None, HLS, disk_key, &Arc::default());
     let mut out = format!("{}/h/{id}.m3u8?max={max_height}", p.base());
     if let Some(audio) = audio {
         out.push_str("&audio=");
         out.push_str(&urlencode(audio));
     }
     out
+}
+
+/// Starts the paths that downloads use, so that they can be told from the player's.
+const DOWNLOADS: &str = "/d";
+
+/// Points the addresses in a rewritten playlist to the paths for downloads.
+fn for_download(p: &Proxy, playlist: &str) -> String {
+    let base = p.base();
+    playlist.replace(&format!("{base}/"), &format!("{base}{DOWNLOADS}/"))
+}
+
+/// Returns a local URL for a file or playlist whose parts are kept in the disk cache, as `key`
+/// of the video `cache_id`.
+pub fn shared_url(
+    url: &str,
+    playlist: bool,
+    mime: &str,
+    cache_id: &str,
+    key: &str,
+    headers: &Arc<Headers>,
+    download: bool,
+) -> Option<String> {
+    let p = proxy()?;
+    let disk_key = Some(DiskKey {
+        video_id: cache_id.to_owned(),
+        key: key.to_owned(),
+        time_range: None,
+    });
+    let base = p.base();
+    let prefix = if download { DOWNLOADS } else { "" };
+    Some(if playlist {
+        let id = register(p, url, None, HLS, disk_key, headers);
+        format!("{base}{prefix}/h/{id}.m3u8?max=0")
+    } else {
+        let id = register(p, url, None, mime, disk_key, headers);
+        format!("{base}{prefix}/s/{id}")
+    })
+}
+
+/// Local URLs, for a download, of the video and audio playlists that [`local_hls`] has the player
+/// use. Reads the master playlist, so not for the main thread.
+pub fn hls_parts(
+    master_url: &str,
+    max_height: u32,
+    cache_id: &str,
+    headers: &Arc<Headers>,
+) -> Option<(String, Option<String>)> {
+    let p = proxy()?;
+    let text = playlist_text(master_url, headers)?;
+    let selected = select_master(&text, max_height, None)?;
+    let disk_key = DiskKey {
+        video_id: cache_id.to_owned(),
+        key: String::new(),
+        time_range: None,
+    };
+    let local = rewrite_playlist(
+        p,
+        master_url,
+        &selected,
+        max_height,
+        Some(&disk_key),
+        headers,
+    );
+    let local = for_download(p, &local);
+    let video = local.lines().find(|line| line.starts_with("http"))?;
+    let audio = local
+        .lines()
+        .find(|line| line.starts_with("#EXT-X-MEDIA") && line.contains("TYPE=AUDIO"))
+        .and_then(|line| hls_attr(line, "URI"));
+    Some((video.to_owned(), audio))
+}
+
+/// Serves a Twitch live playlist without its ads.
+pub fn local_twitch(url: &str) -> String {
+    match proxy() {
+        Some(p) => format!(
+            "{}/h/{}.m3u8?ads=skip",
+            p.base(),
+            register(p, url, None, HLS, None, &Arc::default())
+        ),
+        None => url.to_owned(),
+    }
+}
+
+/// Receives an item whenever playback has to wait for an ad break to end.
+pub fn ad_breaks(notifier: HostNotifier) -> Inbox<()> {
+    let (outbox, inbox) = mailbox(notifier, Notice::Stream);
+    let _ = AD_BREAKS.set(outbox);
+    inbox
 }
 
 /// Strips a master playlist down to one video variant (`<= max_height`) and its default/requested audio rendition.
@@ -517,6 +740,7 @@ fn rewrite_playlist(
     text: &str,
     max_height: u32,
     disk_key: Option<&DiskKey>,
+    headers: &Arc<Headers>,
 ) -> String {
     let fragmented_mp4 = text
         .lines()
@@ -531,7 +755,7 @@ fn rewrite_playlist(
             format!(
                 "{}/h/{}.m3u8?max=0",
                 p.base(),
-                register(p, &url, None, HLS, seg_disk)
+                register(p, &url, None, HLS, seg_disk, headers)
             )
         } else {
             let path = url.split(['?', '#']).next().unwrap_or(&url);
@@ -554,7 +778,7 @@ fn rewrite_playlist(
             format!(
                 "{}/p/{}.{ext}",
                 p.base(),
-                register(p, &url, None, PASS, seg_disk)
+                register(p, &url, None, PASS, seg_disk, headers)
             )
         }
     };
@@ -698,14 +922,85 @@ pub(crate) fn playlist_url(base: &str, uri: &str) -> Option<String> {
     Some(resolved.into())
 }
 
-fn serve_playlist(
-    conn: &mut TcpStream,
-    p: &Proxy,
-    url: &str,
-    max_height: u32,
-    audio: Option<&str>,
-    disk_key: Option<&DiskKey>,
-) -> std::io::Result<()> {
+/// A request for `url` as the site expects it.
+fn request(url: &str, headers: &Headers) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    let agent = headers.user_agent.as_deref().unwrap_or(BROWSER_UA);
+    let request = proxy_agent().get(url).header("User-Agent", agent);
+    match &headers.referer {
+        Some(referer) => request.header("Referer", referer),
+        None => request,
+    }
+}
+
+fn fetch_playlist(url: &str, headers: &Headers) -> Option<String> {
+    let mut response = request(url, headers)
+        .call()
+        .ok()
+        .filter(|response| response.status().as_u16() < 400)?;
+    let body = response.body_mut().with_config().limit(16 << 20);
+    body.read_to_string().ok()
+}
+
+/// Serves a Twitch live playlist without ads. During an ad break there is nothing to play, so
+/// the response is held back, with a comment now and then, until the stream is back.
+fn serve_without_ads(conn: &mut TcpStream, p: &Proxy, url: &str) -> std::io::Result<()> {
+    let given_up = AD_GIVEN_UP
+        .lock()
+        .as_ref()
+        .is_some_and(|(given_up, at)| given_up == url && at.elapsed() < AD_GIVE_UP);
+    if given_up {
+        return serve_playlist(conn, p, url, 0, None, None, &Arc::default(), false);
+    }
+    let text = (0..3u64).find_map(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * attempt));
+        }
+        fetch_playlist(url, &Headers::default())
+    });
+    let Some(text) = text else {
+        return conn.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    };
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut clean = twitch_ads::strip(&text);
+    if clean.is_none() {
+        info!("waiting for a Twitch ad break to end");
+        if let Some(outbox) = AD_BREAKS.get() {
+            outbox.send(());
+        }
+        conn.write_all(b"#EXTM3U\n")?;
+    }
+    let started = Instant::now();
+    let mut failures = 0;
+    while clean.is_none() {
+        std::thread::sleep(AD_POLL_INTERVAL);
+        // Fails once the player has gone.
+        conn.write_all(b"# ad break\n")?;
+        let Some(text) = fetch_playlist(url, &Headers::default()) else {
+            failures += 1;
+            if failures > 3 {
+                return Ok(());
+            }
+            continue;
+        };
+        failures = 0;
+        clean = twitch_ads::strip(&text);
+        if clean.is_none() && started.elapsed() > AD_BREAK_LIMIT {
+            warn!("the Twitch ad break doesn't end, playing it");
+            *AD_GIVEN_UP.lock() = Some((url.to_owned(), Instant::now()));
+            clean = Some(text);
+        }
+    }
+    let body = rewrite_playlist(p, url, &clean.unwrap_or_default(), 0, None, &Arc::default());
+    conn.write_all(body.as_bytes())?;
+    conn.flush()
+}
+
+/// The text of a playlist, from the site only if it isn't known yet.
+fn playlist_text(url: &str, headers: &Headers) -> Option<Arc<str>> {
     let mut text = {
         let mut cache = PLAYLISTS.lock();
         cache.retain(|(_, _, at)| at.elapsed() < PLAYLIST_CACHE_TTL);
@@ -725,13 +1020,7 @@ fn serve_playlist(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-        if let Ok(mut r) = proxy_agent()
-            .get(url)
-            .header("User-Agent", BROWSER_UA)
-            .call()
-            && r.status().as_u16() < 400
-            && let Ok(body) = r.body_mut().with_config().limit(16 << 20).read_to_string()
-        {
+        if let Some(body) = fetch_playlist(url, headers) {
             let body: Arc<str> = body.into();
             if body.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                 remember_vod_playlist(url, body.clone());
@@ -740,7 +1029,21 @@ fn serve_playlist(
             break;
         }
     }
-    let Some(text) = text else {
+    text
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_playlist(
+    conn: &mut TcpStream,
+    p: &Proxy,
+    url: &str,
+    max_height: u32,
+    audio: Option<&str>,
+    disk_key: Option<&DiskKey>,
+    headers: &Arc<Headers>,
+    download: bool,
+) -> std::io::Result<()> {
+    let Some(text) = playlist_text(url, headers) else {
         conn.write_all(
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
@@ -756,7 +1059,13 @@ fn serve_playlist(
         selected.as_deref().unwrap_or(&text),
         max_height,
         disk_key,
+        headers,
     );
+    let body = if download {
+        for_download(p, &body)
+    } else {
+        body
+    };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -770,10 +1079,24 @@ fn serve_pass(
     conn: &mut TcpStream,
     url: &str,
     disk_key: Option<&DiskKey>,
+    headers: &Headers,
     range: Option<(u64, Option<u64>)>,
     head_only: bool,
+    download: bool,
 ) -> std::io::Result<()> {
-    if matches!(range, None | Some((0, None))) && !head_only {
+    let whole = matches!(range, None | Some((0, None))) && !head_only;
+    if download {
+        yield_to_player(YIELD_LIMIT);
+    }
+    // Held until the part is in the caches, or has failed.
+    let _fetching = (whole && disk_key.is_some())
+        .then_some(disk_key)
+        .flatten()
+        .and_then(|dk| Fetching::claim(format!("{}/{}", dk.video_id, dk.key)));
+    let disk_key_kept = disk_key.filter(|dk| keeps(dk, download));
+    // Asked for as a range, all of it would come as a partial response, which isn't kept.
+    let range = range.filter(|_| !(whole && disk_key.is_some()));
+    if whole {
         if let Some((body, mime)) = segment_cache_get(url) {
             let mime = sanitize_header_val(&mime);
             write!(
@@ -812,7 +1135,7 @@ fn serve_pass(
             )?;
             let sent = conn.write_all(&body).and_then(|()| conn.flush());
             // Playback is waiting for this segment, so the disk comes after it.
-            if let Some(dk) = disk_key {
+            if let Some(dk) = disk_key_kept {
                 super::disk_cache::write_segment(&dk.video_id, &dk.key, &body);
                 if let Some((s, e)) = dk.time_range {
                     super::disk_cache::record_time_range(&dk.video_id, s, e);
@@ -822,7 +1145,36 @@ fn serve_pass(
         }
     }
 
-    let Some(r) = open_pass(url, range) else {
+    // After seeking, the player may continue in the middle of a part.
+    if let (Some((first, last)), Some(dk), false) = (range, disk_key, head_only) {
+        let known = segment_cache_get(url).map(|(body, _)| body).or_else(|| {
+            super::disk_cache::read_segment(&dk.video_id, &dk.key).map(Arc::<[u8]>::from)
+        });
+        if let Some(body) = known
+            && let Ok(from) = usize::try_from(first)
+            && from < body.len()
+        {
+            let to = last
+                .and_then(|last| usize::try_from(last).ok())
+                .map_or(body.len(), |last| last.saturating_add(1).min(body.len()));
+            if from < to {
+                write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                    to - from,
+                    to - 1,
+                    body.len()
+                )?;
+                conn.write_all(&body[from..to])?;
+                return conn.flush();
+            }
+        }
+    }
+
+    if let Some(dk) = disk_key {
+        debug!(part = dk.key, download, "fetching");
+    }
+    let Some(r) = open_pass(url, headers, range) else {
         conn.write_all(
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
@@ -844,10 +1196,13 @@ fn serve_pass(
     let expected_len: Option<u64> = length.as_deref().and_then(|l| l.parse::<u64>().ok());
     let can_have_body = status >= 200 && status != 204 && status != 304;
     let chunked = length.is_none() && can_have_body;
+    // Sent in chunks, a body that breaks off is an error, and one that ends is complete. YouTube
+    // sends its segments like this.
+    let ends_marked = hdr("transfer-encoding").is_some_and(|coding| coding.contains("chunked"));
     let capture_limit_ok = status == 200
         && can_have_body
-        && matches!(range, None | Some((0, None)))
-        && expected_len.is_none_or(|l| l <= SEGMENT_CACHE_MAX_ITEM as u64);
+        && whole
+        && expected_len.is_none_or(|l| l <= CAPTURE_LIMIT as u64);
     let (req_start, req_end) = range.unwrap_or((0, None));
     let stream_base = if status == 200 { 0 } else { req_start };
     let end = if status == 200 {
@@ -909,7 +1264,7 @@ fn serve_pass(
                 writer.flush()?;
                 sent += n as u64;
                 if let Some(buf_cap) = captured.as_mut() {
-                    if buf_cap.len() + n <= SEGMENT_CACHE_MAX_ITEM {
+                    if buf_cap.len() + n <= CAPTURE_LIMIT {
                         buf_cap.extend_from_slice(&buf[..n]);
                     } else {
                         captured = None;
@@ -926,7 +1281,7 @@ fn serve_pass(
             if consecutive_resumes > 5 || total_resumes > 16 {
                 return Err(e);
             }
-            let Some(r) = open_pass(url, Some((stream_base + sent, end))) else {
+            let Some(r) = open_pass(url, headers, Some((stream_base + sent, end))) else {
                 return Err(e);
             };
             let whole = r.status().as_u16() == 200;
@@ -945,15 +1300,18 @@ fn serve_pass(
     writer.flush()?;
     if let Some(bytes) = captured
         && !bytes.is_empty()
-        && expected_len.is_some_and(|exp| bytes.len() as u64 == exp)
+        && expected_len.map_or(ends_marked, |exp| bytes.len() as u64 == exp)
     {
-        if let Some(dk) = disk_key {
+        if let Some(dk) = disk_key_kept {
             super::disk_cache::write_segment(&dk.video_id, &dk.key, &bytes);
             if let Some((s, e)) = dk.time_range {
                 super::disk_cache::record_time_range(&dk.video_id, s, e);
             }
         }
-        segment_cache_put(url, Arc::from(bytes), content_type);
+        // A download would push out what the player needs next.
+        if !download {
+            segment_cache_put(url, Arc::from(bytes), content_type);
+        }
     }
     Ok(())
 }
@@ -979,13 +1337,14 @@ fn reason_phrase(status: u16) -> &'static str {
 
 fn open_pass(
     url: &str,
+    headers: &Headers,
     range: Option<(u64, Option<u64>)>,
 ) -> Option<ureq::http::Response<ureq::Body>> {
     for attempt in 0..3u64 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-        let mut req = proxy_agent().get(url).header("User-Agent", BROWSER_UA);
+        let mut req = request(url, headers);
         let rg;
         if let Some((a, b)) = range {
             rg = match b {
@@ -1003,10 +1362,8 @@ fn open_pass(
     None
 }
 
-fn probe_len(url: &str) -> Option<u64> {
-    let r = proxy_agent()
-        .get(url)
-        .header("User-Agent", BROWSER_UA)
+fn probe_len(url: &str, headers: &Headers) -> Option<u64> {
+    let r = request(url, headers)
         .header("Range", "bytes=0-0")
         .call()
         .ok()?;
@@ -1016,12 +1373,11 @@ fn probe_len(url: &str) -> Option<u64> {
 
 fn fetch_range(
     url: &str,
+    headers: &Headers,
     start: u64,
     end: u64,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    proxy_agent()
-        .get(url)
-        .header("User-Agent", BROWSER_UA)
+    request(url, headers)
         .header("Range", &format!("bytes={start}-{end}"))
         .call()
 }
@@ -1078,13 +1434,17 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
     };
-    let lookup = |rest: &str| -> Option<(String, Option<DiskKey>)> {
+    let (path, download) = match path.strip_prefix(DOWNLOADS) {
+        Some(path) if path.starts_with('/') => (path, true),
+        _ => (path, false),
+    };
+    let lookup = |rest: &str| -> Option<(String, Option<DiskKey>, Arc<Headers>)> {
         let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
         p.streams
             .lock()
             .entries
             .get(&id)
-            .map(|e| (e.url.clone(), e.disk_key.clone()))
+            .map(|e| (e.url.clone(), e.disk_key.clone(), Arc::clone(&e.headers)))
     };
     if let Some(rest) = path.strip_prefix("/h/") {
         let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
@@ -1096,9 +1456,19 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         let max = param("max").and_then(|m| m.parse().ok()).unwrap_or(0);
         let audio = param("audio").map(urldecode);
         return match lookup(rest) {
-            Some((url, dk)) => {
-                serve_playlist(&mut conn, p, &url, max, audio.as_deref(), dk.as_ref())
+            Some((url, _, _)) if param("ads") == Some("skip") => {
+                serve_without_ads(&mut conn, p, &url)
             }
+            Some((url, dk, headers)) => serve_playlist(
+                &mut conn,
+                p,
+                &url,
+                max,
+                audio.as_deref(),
+                dk.as_ref(),
+                &headers,
+                download,
+            ),
             None => conn.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
@@ -1106,7 +1476,15 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     }
     if let Some(rest) = path.strip_prefix("/p/") {
         return match lookup(rest) {
-            Some((url, dk)) => serve_pass(&mut conn, &url, dk.as_ref(), range, method == "HEAD"),
+            Some((url, dk, headers)) => serve_pass(
+                &mut conn,
+                &url,
+                dk.as_ref(),
+                &headers,
+                range,
+                method == "HEAD",
+                download,
+            ),
             None => conn.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
@@ -1115,20 +1493,25 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
 
     let id: Option<u64> = path.strip_prefix("/s/").and_then(|s| s.parse().ok());
     let entry = id.and_then(|id| {
-        p.streams
-            .lock()
-            .entries
-            .get(&id)
-            .map(|e| (e.url.clone(), e.len, e.mime.clone(), e.added))
+        p.streams.lock().entries.get(&id).map(|e| {
+            (
+                e.url.clone(),
+                e.len,
+                e.mime.clone(),
+                e.added,
+                e.disk_key.clone(),
+                Arc::clone(&e.headers),
+            )
+        })
     });
-    let Some((url, mut len, mime, added)) = entry else {
+    let Some((url, mut len, mime, added, disk_key, headers)) = entry else {
         conn.write_all(
             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
         return Ok(());
     };
     if len.is_none() {
-        len = probe_len(&url);
+        len = probe_len(&url, &headers);
         if let (Some(id), Some(l)) = (id, len)
             && let Some(e) = p.streams.lock().entries.get_mut(&id)
         {
@@ -1171,6 +1554,16 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         return Ok(());
     }
 
+    if let Some(dk) = disk_key {
+        let file = SharedFile {
+            url,
+            total,
+            disk_key: dk,
+            headers,
+        };
+        return file.serve(&mut conn, start, end, download);
+    }
+
     let mut pos = start;
     let mut first = true;
     let mut stalls = 0u32;
@@ -1187,7 +1580,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                 .take()
                 .filter(|(s, _)| *s == pos)
                 .and_then(|(_, task)| task.join().ok())
-                .unwrap_or_else(|| fetch_range(&url, pos, chunk_end));
+                .unwrap_or_else(|| fetch_range(&url, &headers, pos, chunk_end));
             let status = resp.as_ref().ok().map(|r| r.status().as_u16());
             match resp {
                 Ok(r) if r.status().as_u16() == 206 || r.status().as_u16() == 200 => {
@@ -1196,8 +1589,9 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                         let next_start = chunk_end + 1;
                         let stop = chunk_end.saturating_add(CHUNK).min(end);
                         let url = url.clone();
+                        let headers = Arc::clone(&headers);
                         upcoming = std::thread::Builder::new()
-                            .spawn(move || fetch_range(&url, next_start, stop))
+                            .spawn(move || fetch_range(&url, &headers, next_start, stop))
                             .ok()
                             .map(|task| (next_start, task));
                     }
@@ -1249,6 +1643,246 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         }
     }
     conn.flush()
+}
+
+/// Beginnings of blocks whose connection the player has closed, the latest last.
+static BEGINNINGS: Mutex<VecDeque<(String, Vec<u8>)>> = Mutex::new(VecDeque::new());
+const MAX_BEGINNINGS: usize = 4;
+
+/// The part of a block that is there so far. Kept for later when it is dropped.
+struct Beginning {
+    part: String,
+    bytes: Vec<u8>,
+}
+
+impl Beginning {
+    fn take(part: String) -> Self {
+        let mut kept = BEGINNINGS.lock();
+        let found = kept.iter().position(|(known, _)| *known == part);
+        let bytes = found.and_then(|index| kept.remove(index));
+        Self {
+            part,
+            bytes: bytes.map(|(_, bytes)| bytes).unwrap_or_default(),
+        }
+    }
+}
+
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        let mut kept = BEGINNINGS.lock();
+        if kept.len() == MAX_BEGINNINGS {
+            kept.pop_front();
+        }
+        kept.push_back((
+            std::mem::take(&mut self.part),
+            std::mem::take(&mut self.bytes),
+        ));
+    }
+}
+
+/// A file that is fetched and cached in blocks.
+#[derive(Clone)]
+struct SharedFile {
+    url: String,
+    total: u64,
+    disk_key: DiskKey,
+    headers: Arc<Headers>,
+}
+
+impl SharedFile {
+    fn serve(
+        &self,
+        conn: &mut TcpStream,
+        start: u64,
+        end: u64,
+        download: bool,
+    ) -> std::io::Result<()> {
+        let mut pos = start;
+        let mut opened = download;
+        while pos <= end {
+            let index = pos / BLOCK;
+            if !std::mem::replace(&mut opened, true) {
+                // The player shouldn't have to wait for a whole block when it opens or seeks.
+                let fetching = Fetching::claim(self.part(index));
+                if self.known(index).is_none() {
+                    pos += self.pass_on(conn, pos, end, fetching)?;
+                    continue;
+                }
+            }
+            if download {
+                yield_to_player(YIELD_LIMIT);
+            }
+            // From here on whole blocks. A player whose buffer is full stops reading, and would
+            // keep a download from getting on with a block that is only half there.
+            if (index + 1) * BLOCK <= end {
+                self.read_ahead(index + 1, download);
+            }
+            let block = self.block(index, download);
+            let Some(block) = block else {
+                // The client sees the connection end early, and asks again for the rest.
+                return Err(std::io::Error::other("could not fetch a block"));
+            };
+            let from = (pos - index * BLOCK) as usize;
+            let to = block.len().min((end - index * BLOCK + 1) as usize);
+            if from >= to {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            conn.write_all(&block[from..to])?;
+            pos += (to - from) as u64;
+        }
+        conn.flush()
+    }
+
+    /// Gives the player what comes from the site right away, up to the end of the first complete
+    /// block, and keeps that. Returns how much it sent. `fetching` is the claim on the first
+    /// block.
+    fn pass_on(
+        &self,
+        conn: &mut TcpStream,
+        start: u64,
+        end: u64,
+        mut fetching: Option<Fetching>,
+    ) -> std::io::Result<u64> {
+        debug!(file = self.disk_key.key, start, "passing on");
+        let end = end.min((start + BLOCK).div_ceil(BLOCK) * BLOCK - 1);
+        let response = match fetch_range(&self.url, &self.headers, start, end) {
+            Ok(response) if response.status().as_u16() == 206 => response,
+            _ => return Ok(0),
+        };
+        let mut body = response.into_body().into_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut pos = start;
+        // An earlier connection may have got the block's beginning.
+        let mut block = Beginning::take(self.part(start / BLOCK));
+        let offset = (start % BLOCK) as usize;
+        let mut complete = block.bytes.len() >= offset;
+        if complete {
+            block.bytes.truncate(offset);
+        }
+        while pos <= end {
+            let index = pos / BLOCK;
+            let block_end = ((index + 1) * BLOCK).min(self.total);
+            let room = (block_end.min(end + 1) - pos).min(buf.len() as u64) as usize;
+            let read = match body.read(&mut buf[..room]) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if complete {
+                block.bytes.extend_from_slice(&buf[..read]);
+            }
+            conn.write_all(&buf[..read])?;
+            pos += read as u64;
+            if pos == block_end {
+                if complete {
+                    self.keep(index, &std::mem::take(&mut block.bytes).into(), false);
+                }
+                drop(fetching.take());
+                if pos > end || self.known(index + 1).is_some() {
+                    break;
+                }
+                fetching = Fetching::try_claim(self.part(index + 1));
+                if fetching.is_none() {
+                    break;
+                }
+                block = Beginning::take(self.part(index + 1));
+                block.bytes.clear();
+                complete = true;
+            }
+        }
+        Ok(pos - start)
+    }
+
+    fn read_ahead(&self, index: u64, download: bool) {
+        let file = self.clone();
+        // Without a thread, the block is fetched when it is needed.
+        let _ = std::thread::Builder::new()
+            .name("stream-proxy-ahead".into())
+            .spawn(move || file.block(index, download));
+    }
+
+    /// The name of a block in the disk cache.
+    fn key(&self, index: u64) -> String {
+        format!("{}_b{index:06}", self.disk_key.key)
+    }
+
+    /// What a block is claimed by.
+    fn part(&self, index: u64) -> String {
+        format!("{}/{}", self.disk_key.video_id, self.key(index))
+    }
+
+    fn size(&self, index: u64) -> Option<usize> {
+        Some(BLOCK.min(self.total.checked_sub(index * BLOCK)?) as usize)
+    }
+
+    /// From memory or the disk.
+    fn known(&self, index: u64) -> Option<Arc<[u8]>> {
+        let address = format!("{}#{index}", self.url);
+        if let Some((block, _)) = segment_cache_get(&address) {
+            return Some(block);
+        }
+        let size = self.size(index)?;
+        let block: Arc<[u8]> =
+            super::disk_cache::read_segment(&self.disk_key.video_id, &self.key(index))
+                .filter(|block| block.len() == size)?
+                .into();
+        segment_cache_put(&address, Arc::clone(&block), String::new());
+        Some(block)
+    }
+
+    fn keep(&self, index: u64, block: &Arc<[u8]>, download: bool) {
+        let address = format!("{}#{index}", self.url);
+        segment_cache_put(&address, Arc::clone(block), String::new());
+        if keeps(&self.disk_key, download) {
+            super::disk_cache::write_segment(&self.disk_key.video_id, &self.key(index), block);
+        }
+    }
+
+    /// From memory, the disk or the site.
+    fn block(&self, index: u64, download: bool) -> Option<Arc<[u8]>> {
+        let _fetching = Fetching::claim(self.part(index));
+        if let Some(block) = self.known(index) {
+            return Some(block);
+        }
+        let size = self.size(index)?;
+        let mut beginning = Beginning::take(self.part(index));
+        let known = beginning.bytes.len();
+        if known < size {
+            let rest = self.fetch(index * BLOCK + known as u64, size - known)?;
+            beginning.bytes.extend(rest);
+        }
+        let block = std::mem::take(&mut beginning.bytes).into();
+        self.keep(index, &block, download);
+        Some(block)
+    }
+
+    fn fetch(&self, start: u64, size: usize) -> Option<Vec<u8>> {
+        debug!(file = self.disk_key.key, start, "fetching");
+        let end = start + size as u64 - 1;
+        for attempt in 0..4u64 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(300 * attempt));
+            }
+            let Ok(mut response) = fetch_range(&self.url, &self.headers, start, end) else {
+                continue;
+            };
+            // Anything but the asked range is of no use.
+            if response.status().as_u16() != 206 {
+                continue;
+            }
+            let body = response.body_mut().with_config().limit(BLOCK + 1);
+            if let Ok(block) = body.read_to_vec()
+                && block.len() == size
+            {
+                return Some(block);
+            }
+        }
+        None
+    }
 }
 
 // ---- Opening prefetch ----------------------------------------------------
@@ -1439,7 +2073,7 @@ fn opening_media(text: &str, start: f64) -> Vec<String> {
     out
 }
 
-fn rendition_uris(selected: &str) -> Vec<String> {
+pub(super) fn rendition_uris(selected: &str) -> Vec<String> {
     selected
         .lines()
         .filter_map(|line| {
@@ -1525,7 +2159,7 @@ fn fetch_text(url: &str) -> Option<Arc<str>> {
     Some(text)
 }
 
-fn fetch_bytes(url: &str) -> Option<Body> {
+pub(super) fn fetch_bytes(url: &str) -> Option<Body> {
     for attempt in 0..3u64 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
@@ -1616,13 +2250,55 @@ mod tests {
     }
 
     #[test]
+    fn holds_a_twitch_playlist_back_until_the_ad_break_ends() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let port = upstream.local_addr().map(|a| a.port()).unwrap_or_default();
+        let server = std::thread::spawn(move || {
+            let range = "#EXT-X-DATERANGE:ID=\"stitched-ad-1\"";
+            for (sequence, title) in [(7, "Amazon|1"), (8, "live")] {
+                let Ok((mut conn, _)) = upstream.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 4096];
+                let _ = conn.read(&mut request);
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n{range}\n#EXTINF:2.0,{title}\ns.ts\n"
+                );
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let local = local_twitch(&format!("http://127.0.0.1:{port}/live.m3u8"));
+        let started = Instant::now();
+        let text = fetch_playlist(&local, &Headers::default()).unwrap_or_default();
+        assert!(started.elapsed() >= AD_POLL_INTERVAL);
+        assert!(text.starts_with("#EXTM3U\n# ad break\n"), "{text}");
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:8\n"), "{text}");
+        assert!(
+            text.contains(",live\n") && !text.contains("Amazon"),
+            "{text}"
+        );
+        assert!(server.join().is_ok());
+    }
+
+    #[test]
     fn requests_the_next_range_before_the_first_body_finishes() {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
         let total = FIRST_CHUNK + 3;
         let p = proxy().unwrap_or_else(|| panic!("proxy"));
         let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let url = format!("http://{addr}/data");
-        let id = register(p, &url, Some(total), "application/octet-stream", None);
+        let id = register(
+            p,
+            &url,
+            Some(total),
+            "application/octet-stream",
+            None,
+            &Arc::default(),
+        );
         let server = std::thread::spawn(move || {
             let (mut first, _) = upstream.accept().unwrap_or_else(|e| panic!("{e}"));
             first.set_read_timeout(Some(Duration::from_secs(3))).ok();
@@ -1684,6 +2360,202 @@ mod tests {
     }
 
     #[test]
+    fn serves_the_middle_of_a_known_part() {
+        let url = "http://127.0.0.1:9/known.ts";
+        segment_cache_put(url, Arc::from(&b"0123456789"[..]), "video/MP2T".into());
+        let p = proxy().unwrap_or_else(|| panic!("proxy"));
+        let disk_key = DiskKey {
+            video_id: "test-known-part".into(),
+            key: "a.ts".into(),
+            time_range: None,
+        };
+        let id = register(p, url, None, PASS, Some(disk_key), &Arc::default());
+        for (range, expected) in [("4-", "456789"), ("4-6", "456")] {
+            let mut client =
+                TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+            client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let _ = write!(
+                client,
+                "GET /{}/p/{id}.ts HTTP/1.1\r\nRange: bytes={range}\r\n\r\n",
+                p.token
+            );
+            let mut answer = String::new();
+            let _ = client.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 206"), "{answer}");
+            assert!(answer.ends_with(&format!("\r\n\r\n{expected}")), "{answer}");
+        }
+    }
+
+    /// Has the proxy pass on a part that a site sends as `body`, and returns what is kept of it.
+    fn kept_of_chunked(name: &str, body: &'static [u8]) -> Option<Vec<u8>> {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let url = format!("http://{addr}/{name}");
+        std::thread::spawn(move || {
+            for mut conn in upstream.incoming().flatten() {
+                let mut request = String::new();
+                let mut reader = BufReader::new(&conn);
+                while !request.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                let _ = conn.write_all(body);
+            }
+        });
+        let p = proxy().unwrap_or_else(|| panic!("proxy"));
+        let id = register(p, &url, None, PASS, None, &Arc::default());
+        let mut client =
+            TcpStream::connect(("127.0.0.1", p.port)).unwrap_or_else(|e| panic!("{e}"));
+        client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let _ = write!(client, "GET /{}/p/{id}.ts HTTP/1.1\r\n\r\n", p.token);
+        let _ = client.read_to_end(&mut Vec::new());
+        // The part is kept right after it has been sent.
+        std::thread::sleep(Duration::from_millis(100));
+        segment_cache_get(&url).map(|(body, _)| body.to_vec())
+    }
+
+    #[test]
+    fn keeps_chunked_parts_only_if_complete() {
+        let kept = kept_of_chunked("whole.ts", b"5\r\nhello\r\n0\r\n\r\n");
+        assert_eq!(kept.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(kept_of_chunked("cut.ts", b"9\r\nhello"), None);
+        assert_eq!(kept_of_chunked("no-end.ts", b"5\r\nhello\r\n"), None);
+    }
+
+    /// Answers range requests for `data` on a thread, slowly, and counts them.
+    fn range_server(data: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for mut conn in upstream.incoming().flatten() {
+                let mut request = String::new();
+                let mut reader = BufReader::new(&conn);
+                while !request.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let request = request.to_ascii_lowercase();
+                let Some((start, end)) = request
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|rest| rest.lines().next()?.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                else {
+                    continue;
+                };
+                if end > start {
+                    served.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let body = &data[start..=end.min(data.len() - 1)];
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len(),
+                    body.len()
+                );
+                let _ = conn.write_all(body);
+            }
+        });
+        (format!("http://{addr}/file.mp4"), count)
+    }
+
+    fn get(url: &str, range: &str) -> Vec<u8> {
+        let mut response = proxy_agent()
+            .get(url)
+            .header("Range", range)
+            .call()
+            .unwrap_or_else(|e| panic!("{e}"));
+        response
+            .body_mut()
+            .with_config()
+            .limit(64 << 20)
+            .read_to_vec()
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn fetches_a_shared_part_once_for_player_and_download() {
+        // Not the open video, and downloads only: nothing goes to the real disk cache.
+        let data: Vec<u8> = (0..BLOCK as usize * 2 + 1000)
+            .map(|i| (i / 7 % 251) as u8)
+            .collect();
+        let (url, count) = range_server(data.clone());
+        let headers = Arc::default();
+        let shared = |download| {
+            shared_url(
+                &url,
+                false,
+                "video/mp4",
+                "test-shared",
+                "v1",
+                &headers,
+                download,
+            )
+            .unwrap_or_else(|| panic!("proxy"))
+        };
+        let local = shared(true);
+        assert_ne!(local, shared(false));
+        let same = local.clone();
+        let other = std::thread::spawn(move || get(&same, "bytes=0-"));
+        assert_eq!(get(&local, "bytes=0-"), data);
+        assert_eq!(other.join().unwrap_or_default(), data);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+
+        // Across the border of two blocks, all from memory.
+        let border = BLOCK as usize;
+        let range = format!("bytes={}-{}", border - 5, border + 4);
+        assert_eq!(get(&local, &range), data[border - 5..border + 5]);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn keeps_what_the_player_watches_of_a_plain_file() {
+        let id = "test-watched";
+        super::super::disk_cache::clear_video_cache(id);
+        let size = BLOCK as usize * 3 + 1000;
+        let data: Vec<u8> = (0..size).map(|i| (i / 7 % 251) as u8).collect();
+        let (url, count) = range_server(data.clone());
+        let headers = Arc::default();
+        let shared = |download| {
+            shared_url(&url, false, "video/mp4", id, "v1", &headers, download)
+                .unwrap_or_else(|| panic!("proxy"))
+        };
+        // Opens it, and goes on in the middle of the first block, as players do. Nothing of the
+        // block is fetched twice.
+        assert_eq!(get(&shared(false), "bytes=0-1999"), data[..2000]);
+        let start = 1000;
+        assert_eq!(
+            get(&shared(false), &format!("bytes={start}-")),
+            data[start..]
+        );
+        let fetched = count.load(Ordering::Relaxed);
+        // The download needs nothing more.
+        assert_eq!(get(&shared(true), "bytes=0-"), data);
+        assert_eq!(count.load(Ordering::Relaxed), fetched);
+        super::super::disk_cache::clear_video_cache(id);
+    }
+
+    #[test]
+    fn downloads_wait_for_a_starving_player_but_not_forever() {
+        let limit = Duration::from_millis(300);
+        let started = Instant::now();
+        yield_to_player(limit);
+        assert!(started.elapsed() < limit);
+        set_player_starving(true);
+        yield_to_player(limit);
+        set_player_starving(false);
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[test]
     fn cache_tags_ignore_signed_url_parts() {
         let inf = "#EXT-X-STREAM-INF:BANDWIDTH=4000,RESOLUTION=1920x1080,CODECS=\"avc1\"";
         let a = "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/111/ei/x/ip/1.2.3.4/itag/137/sig/AAA/file/index.m3u8";
@@ -1705,14 +2577,35 @@ mod tests {
     #[test]
     fn register_reuses_ids_per_url_and_disk_key() {
         let p = proxy().unwrap_or_else(|| panic!("proxy"));
-        let a = register(p, "https://example.com/reuse.m3u8", None, HLS, None);
-        let b = register(p, "https://example.com/reuse.m3u8", None, HLS, None);
+        let a = register(
+            p,
+            "https://example.com/reuse.m3u8",
+            None,
+            HLS,
+            None,
+            &Arc::default(),
+        );
+        let b = register(
+            p,
+            "https://example.com/reuse.m3u8",
+            None,
+            HLS,
+            None,
+            &Arc::default(),
+        );
         let dk = DiskKey {
             video_id: "dQw4w9WgXcQ".into(),
             key: "v720_0001".into(),
             time_range: None,
         };
-        let c = register(p, "https://example.com/reuse.m3u8", None, HLS, Some(dk));
+        let c = register(
+            p,
+            "https://example.com/reuse.m3u8",
+            None,
+            HLS,
+            Some(dk),
+            &Arc::default(),
+        );
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -1740,7 +2633,7 @@ mod tests {
         let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let url = format!("http://{addr}/premature-eof-resume.m4s");
         let p = proxy().unwrap_or_else(|| panic!("proxy"));
-        let id = register(p, &url, None, PASS, None);
+        let id = register(p, &url, None, PASS, None, &Arc::default());
 
         let server = std::thread::spawn(move || {
             // First request: advertise 10 bytes, close after 5 bytes.
@@ -1800,7 +2693,7 @@ mod tests {
         let addr = upstream.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let url = format!("http://{addr}/premature-eof-fail.m4s");
         let p = proxy().unwrap_or_else(|| panic!("proxy"));
-        let id = register(p, &url, None, PASS, None);
+        let id = register(p, &url, None, PASS, None, &Arc::default());
 
         let server = std::thread::spawn(move || {
             // First request: advertise 10 bytes, close after 5 bytes.

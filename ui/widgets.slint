@@ -37,6 +37,7 @@ export component MinimalSiteGlyph inherits Path {
 export component BarButton inherits TouchArea {
     in property <string> fill-commands;
     in property <string> stroke-commands;
+    in property <color> tint: #ffffff;
     in property <float> ui-scale: 1.0;
     width: 40px * self.ui-scale;
     height: 48px * self.ui-scale;
@@ -54,7 +55,7 @@ export component BarButton inherits TouchArea {
         height: 16px * root.ui-scale;
         viewbox-width: 16;
         viewbox-height: 16;
-        fill: root.has-hover ? #ffffff : #ffffffd0;
+        fill: root.has-hover ? root.tint : root.tint.with-alpha(0.816);
         commands: root.fill-commands;
     }
 
@@ -65,7 +66,7 @@ export component BarButton inherits TouchArea {
         viewbox-width: 16;
         viewbox-height: 16;
         fill: transparent;
-        stroke: root.has-hover ? #ffffff : #ffffffd0;
+        stroke: root.has-hover ? root.tint : root.tint.with-alpha(0.816);
         stroke-width: 1.5px;
         commands: root.stroke-commands;
     }

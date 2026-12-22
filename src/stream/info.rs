@@ -30,6 +30,8 @@ pub struct StreamInfo {
     pub hls_master_url: Option<String>,
     /// HLS audio rendition display names (when > 1 track).
     pub hls_audio_tracks: Vec<String>,
+    /// The best the site has, if that may be more than `qualities` offer.
+    pub best_height: Option<u32>,
     /// Resolver backend that produced this info ("visionos", "ios", "android", "yt-dlp").
     pub source: &'static str,
 }
@@ -133,6 +135,7 @@ impl StreamInfo {
             referer: header("Referer"),
             hls_master_url: None,
             hls_audio_tracks: Vec::new(),
+            best_height: None,
             source: "yt-dlp",
         })
     }

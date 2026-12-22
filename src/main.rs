@@ -33,6 +33,7 @@ use crate::core::thumbs::{Source, Thumbnailer};
 use crate::platform::win32::{self, Awake, Clipboard, HostEvent, HostWindow, Layout};
 use crate::plugins::{PluginButton, PluginEvent, PluginHost, Request};
 use crate::points::{PointsEvent, PointsWatcher, WatchHealth};
+use crate::stream::download::Downloads;
 use crate::stream::info::{QualityKind, StreamInfo};
 use crate::stream::{ResolveError, Resolver};
 use crate::ui::overlay::{Callbacks, Overlay};
@@ -192,6 +193,13 @@ fn run(api: MpvApi) -> ExitCode {
         .set(config::startup_preference(&storage, BADGE_STYLE_KEY).as_deref() == Some("minimal"));
     app.intro_enabled
         .set(config::startup_preference(&storage, ENABLE_INTRO_KEY).is_none_or(|val| val != "0"));
+    app.skip_sponsors
+        .set(config::startup_preference(&storage, SKIP_SPONSORS_KEY).is_none_or(|val| val != "0"));
+    app.download_dir.replace(app::downloads::configured_folder(
+        config::startup_preference(&storage, DOWNLOAD_DIR_KEY),
+    ));
+    app.block_ads
+        .set(config::startup_preference(&storage, BLOCK_ADS_KEY).is_none_or(|val| val != "0"));
     *app.twitch_watch_order.borrow_mut() =
         config::startup_preference(&storage, TWITCH_WATCH_ORDER_KEY)
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -529,6 +537,78 @@ fn run(api: MpvApi) -> ExitCode {
                 }
             })
         },
+        options_toggle_sponsors: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_skip_sponsors();
+                }
+            })
+        },
+        options_toggle_ads: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_block_ads();
+                }
+            })
+        },
+        download_menu_open: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.open_download_menu();
+                }
+            })
+        },
+        download_pick: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.pick_download(index);
+                }
+            })
+        },
+        download_pause: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_download_pause(index);
+                }
+            })
+        },
+        download_action: {
+            let app = weak.clone();
+            Box::new(move |index| {
+                if let Some(app) = app.upgrade() {
+                    app.download_action(index);
+                }
+            })
+        },
+        downloads_clear: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.clear_downloads();
+                }
+            })
+        },
+        downloads_close: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.set_downloads_open(false);
+                }
+            })
+        },
+        download_folder_reset: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.set_download_folder(None);
+                }
+            })
+        },
         options_focus_input: {
             let app = weak.clone();
             Box::new(move |target| {
@@ -601,6 +681,8 @@ fn run(api: MpvApi) -> ExitCode {
             app.buffer_backward_secs.get(),
         );
     }
+    app.show_blocking();
+    app.show_download_folder();
     app.refresh_options_lists();
     for platform in Platform::ALL {
         if auth::global().is_signed_in(platform) {
@@ -657,12 +739,20 @@ fn run(api: MpvApi) -> ExitCode {
         }
         Err(err) => error!(%err, "could not start the plugin thread"),
     }
+    app.warmups
+        .replace(Some(stream::warmup::results(window.notifier())));
     // Without these, Laterna still plays files.
     match Resolver::spawn(window.notifier()) {
         Ok(resolver) => {
             app.resolver.replace(Some(resolver));
         }
         Err(err) => error!(%err, "could not start the net thread"),
+    }
+    match Downloads::spawn(window.notifier()) {
+        Ok(downloads) => {
+            app.downloads.replace(Some(downloads));
+        }
+        Err(err) => error!(%err, "could not start the download thread"),
     }
     match Thumbnailer::spawn(api, window.notifier()) {
         Ok(thumbs) => {
@@ -700,6 +790,9 @@ fn run(api: MpvApi) -> ExitCode {
     }
     if let Some(mut resolver) = app.resolver.take() {
         resolver.stop();
+    }
+    if let Some(mut downloads) = app.downloads.take() {
+        downloads.stop();
     }
     if let Some(mut points) = app.points.take() {
         points.stop();
@@ -759,6 +852,9 @@ const TWITCH_WATCH_ORDER_KEY: &str = "twitch_watch_order";
 const KICK_WATCH_ORDER_KEY: &str = "kick_watch_order";
 const BADGE_STYLE_KEY: &str = "badge_style";
 const ENABLE_INTRO_KEY: &str = "enable_intro";
+const SKIP_SPONSORS_KEY: &str = "skip_sponsors";
+const BLOCK_ADS_KEY: &str = "block_ads";
+const DOWNLOAD_DIR_KEY: &str = "download_dir";
 const YOUTUBE_CHANNELS_KEY: &str = "youtube_channels";
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
@@ -838,6 +934,37 @@ struct App {
     badges_minimal: Cell<bool>,
     intro_enabled: Cell<bool>,
     intro_active: Cell<bool>,
+    skip_sponsors: Cell<bool>,
+    block_ads: Cell<bool>,
+    downloads: RefCell<Option<Downloads>>,
+    downloads_open: Cell<bool>,
+    /// The window is hidden, and only downloads go on.
+    in_tray: Cell<bool>,
+    /// A download has failed since.
+    tray_failed: Cell<bool>,
+    /// Until Laterna closes itself.
+    tray_timer: slint::Timer,
+    /// The page whose video plays from the parts of its download, though the site is one that
+    /// otherwise isn't shared.
+    sharing: RefCell<Option<String>>,
+    /// Hosts of pages whose videos could not be played through the proxy.
+    unshared_hosts: RefCell<std::collections::HashSet<String>>,
+    /// Whether what is loaded goes through the proxy, so that its parts are kept.
+    playing_shared: Cell<bool>,
+    /// Where that was to start.
+    shared_start: Cell<Option<f64>>,
+    ranges_shown: Cell<Option<Instant>>,
+    /// The move to the download's quality that is being prepared.
+    switching: Cell<Option<app::downloads::Switch>>,
+    /// Whether the parts that the next load needs are in the cache already.
+    warmed: Cell<bool>,
+    warmups: RefCell<Option<core::mailbox::Inbox<stream::warmup::Warmed>>>,
+    /// Where downloads go, unless it is the default.
+    download_dir: RefCell<Option<PathBuf>>,
+    /// Downloaded copies of the open video.
+    saved: RefCell<Vec<app::downloads::Copy>>,
+    /// The sponsored parts of the current stream.
+    sponsors: RefCell<stream::sponsor::Skipper>,
     twitch_watch_order: RefCell<Vec<String>>,
     kick_watch_order: RefCell<Vec<String>>,
     options_input_target: Cell<i32>,
@@ -938,6 +1065,8 @@ enum ActiveModal {
     EditItem(EditState),
     Accounts,
     Options,
+    /// Whether to quit while something is being downloaded.
+    Quit,
 }
 
 enum PasswordMode {
@@ -974,6 +1103,8 @@ struct Stream {
     info: StreamInfo,
     /// Index into `info.qualities`.
     quality: usize,
+    /// When `info` was found out. Its addresses expire.
+    resolved: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -1038,7 +1169,12 @@ impl App {
                     overlay.release_pointer(host);
                 }
             }
-            HostEvent::CloseRequested => self.close(host),
+            HostEvent::CloseRequested => self.request_close(host),
+            HostEvent::QuitAnswered(win32::Answer::Stay) => self.close_modals(),
+            HostEvent::QuitAnswered(win32::Answer::Tray) => self.keep_in_tray(),
+            HostEvent::QuitAnswered(win32::Answer::Quit) => self.quit_now(),
+            HostEvent::TrayOpened => self.open_from_tray(),
+            HostEvent::TrayLost => self.restore_tray_icon(),
             HostEvent::PlayerEvent => self.drain_player_events(host),
             HostEvent::PluginRequest => self.drain_plugin_requests(host),
             HostEvent::PluginKey { key, repeat } => {
@@ -1071,6 +1207,10 @@ impl App {
             HostEvent::OpenFile(path) => self.open_file(path),
             HostEvent::ImagePicked(path) => self.apply_picked_thumb(path),
             HostEvent::Paste => self.paste(host),
+            HostEvent::CopyLink => self.copy_link(host),
+            HostEvent::Download => self.download_watched(),
+            HostEvent::ToggleDownloads => self.toggle_downloads(),
+            HostEvent::DownloadFolderPicked(path) => self.set_download_folder(Some(path)),
             HostEvent::ToggleHistory => self.toggle_history(false),
             HostEvent::ToggleSearch => self.toggle_search(),
             HostEvent::ToggleChannelVideos => self.toggle_channel_videos(),
@@ -1084,15 +1224,21 @@ impl App {
             HostEvent::NavConfirm => self.nav_confirm(),
             HostEvent::TextChar(ch) => self.text_char(ch),
             HostEvent::TextBackspace => self.text_backspace(),
-            HostEvent::ClosePopups => self.close_modals(),
+            HostEvent::ClosePopups => {
+                self.close_modals();
+                self.set_downloads_open(false);
+            }
             HostEvent::StreamOutcome => {
                 self.drain_resolved();
                 self.drain_channel_videos();
                 self.drain_channel_owner();
+                self.drain_sponsors();
+                self.drain_downloads();
+                self.drain_warmups();
             }
             HostEvent::Thumbnail => self.drain_thumbnails(),
-            HostEvent::AdjustVolume(change) => {
-                self.send(PlayerCommand::AdjustVolume(change));
+            HostEvent::AdjustVolume { change, may_boost } => {
+                self.send(PlayerCommand::AdjustVolume { change, may_boost });
                 self.wake_hud();
             }
             HostEvent::ToggleMute => {
@@ -1179,7 +1325,10 @@ impl App {
     /// The end of the shutdown, with mpv gone.
     fn finish(&self, host: HWND) {
         self.update_awake(Playback::default());
-        if let Some(storage) = self.storage.get() {
+        if self.in_tray.get() {
+            // The layout was saved before the window was hidden.
+            platform::tray::remove(host);
+        } else if let Some(storage) = self.storage.get() {
             save_layout(storage, win32::layout(host));
         }
         if let Some(overlay) = self.overlay.get() {
@@ -1385,6 +1534,8 @@ impl App {
                 }
                 PlayerEvent::TimePos(position) => {
                     trace!(?position);
+                    let position =
+                        position.map(|position| self.skip_sponsor(position).unwrap_or(position));
                     self.position.set(position);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_position(position);
@@ -1393,12 +1544,10 @@ impl App {
                 }
                 PlayerEvent::Volume(volume) => {
                     debug!(?volume);
-                    if let Some(volume) = volume {
-                        if let Some(overlay) = self.overlay.get() {
-                            overlay.hud().set_volume(volume);
-                        }
-                        self.forward(PluginEvent::Volume(volume));
+                    if let Some(overlay) = self.overlay.get() {
+                        overlay.hud().set_volume(volume);
                     }
+                    self.forward(PluginEvent::Volume(volume));
                 }
                 PlayerEvent::Muted(muted) => {
                     debug!(?muted);
@@ -1456,6 +1605,7 @@ impl App {
                     self.toast(mode.label(), Duration::from_secs(2));
                 }
                 PlayerEvent::CacheDuration(seconds) => {
+                    self.update_player_starving(seconds);
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_cache_duration(seconds);
                     }
@@ -1471,6 +1621,10 @@ impl App {
                     }
                 }
                 PlayerEvent::LoadFailed(reason) => {
+                    stream::proxy::set_player_starving(false);
+                    if self.stop_sharing() {
+                        continue;
+                    }
                     let is_loading_stream = matches!(
                         *self.pending_link.borrow(),
                         Some(PendingLink::LoadingStream { .. })
@@ -1553,7 +1707,14 @@ impl App {
     fn update_awake(&self, playback: Playback) {
         self.playback.set(playback);
         // The looping intro is only a backdrop: it must not keep the display on.
-        let awake = if self.intro_active.get() {
+        let awake = if self.in_tray.get() {
+            // Not left to playback, which is paused.
+            if self.is_downloading() {
+                Awake::System
+            } else {
+                Awake::Nothing
+            }
+        } else if self.intro_active.get() {
             Awake::Nothing
         } else {
             playback.awake()
@@ -1561,7 +1722,7 @@ impl App {
         if self.awake.replace(Some(awake)) != Some(awake) {
             info!("staying awake for playback: {awake:?}");
             win32::keep_awake(awake);
-            win32::set_playback_priority(awake != Awake::Nothing);
+            win32::set_playback_priority(awake != Awake::Nothing && !self.in_tray.get());
         }
     }
 }

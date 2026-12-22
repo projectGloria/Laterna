@@ -12,6 +12,19 @@ export struct CacheRange {
     end: float,
 }
 
+// One row of the downloads panel. State: 0 waiting, 1 running, 2 done, 3 failed, 4 cancelled,
+// 5 paused, 6 merging.
+export struct DownloadRow {
+    title: string,
+    // Shown on a badge, such as "1080p".
+    quality: string,
+    // It is the video that is open.
+    current: bool,
+    status: string,
+    progress: float,
+    state: int,
+}
+
 // One entry in the Watch History overlay.
 export struct HistoryItem {
     title: string,

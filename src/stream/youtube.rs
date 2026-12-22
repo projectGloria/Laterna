@@ -456,8 +456,24 @@ fn build_stream_info(
         referer: None,
         hls_master_url,
         hls_audio_tracks,
+        best_height: best_height(resp),
         source,
     }
+}
+
+/// The largest of the separate files, which go beyond what the playlists offer.
+fn best_height(resp: &Value) -> Option<u32> {
+    let side = |format: &Value, name: &str| u32::try_from(format.get(name)?.as_u64()?).ok();
+    resp.pointer("/streamingData/adaptiveFormats")?
+        .as_array()?
+        .iter()
+        .filter_map(|format| {
+            Some(quality_class(
+                side(format, "width")?,
+                side(format, "height")?,
+            ))
+        })
+        .max()
 }
 
 fn playability_error(resp: &Value, label: &str) -> Option<String> {

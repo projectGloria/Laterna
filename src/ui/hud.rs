@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::platform::WindowEvent;
-use slint::winit_030::winit::event::WindowEvent as WinitEvent;
+use slint::winit_030::winit::event::{ElementState, WindowEvent as WinitEvent};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
     ComponentHandle, Image, LogicalPosition, Model, ModelRc, SharedString, Timer, TimerMode,
@@ -14,7 +14,7 @@ use slint::{
 use tracing::{debug, warn};
 
 use super::generated::{
-    AccountRow, CacheRange, HistoryItem, MenuRow, OverlayWindow, SavedChannelRow,
+    AccountRow, CacheRange, DownloadRow, HistoryItem, MenuRow, OverlayWindow, SavedChannelRow,
     SessionPointsItem, UserBadgeItem, WatchChannelRow,
 };
 use crate::core::mpv::{PlayerCommand, RepeatMode};
@@ -41,6 +41,8 @@ const INDICATOR_FRAME: Duration = Duration::from_millis(16);
 const PULSE_FRAME: Duration = Duration::from_millis(66);
 /// Slint's distance for one notch.
 const NOTCH: f32 = 60.0;
+/// After this long, turning the wheel again may take the volume beyond 100.
+const WHEEL_PAUSE: Duration = Duration::from_millis(400);
 
 /// Holds the playback state while the HUD is hidden, so that nothing has to be repainted then.
 pub struct Hud {
@@ -75,6 +77,9 @@ pub struct Hud {
     history_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     search_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     channel_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
+    downloads_model: Rc<VecModel<DownloadRow>>,
+    /// When the wheel last changed the volume.
+    scrolled: Cell<Option<Instant>>,
 }
 
 impl Hud {
@@ -101,7 +106,10 @@ impl Hud {
             history_model: RefCell::new(None),
             search_model: RefCell::new(None),
             channel_model: RefCell::new(None),
+            downloads_model: Rc::default(),
+            scrolled: Cell::new(None),
         });
+        component.set_downloads(ModelRc::from(Rc::clone(&hud.downloads_model)));
 
         let weak = Rc::downgrade(&hud);
         hud.idle.start(TimerMode::Repeated, IDLE_TIMEOUT, move || {
@@ -118,6 +126,10 @@ impl Hud {
                 match event {
                     WinitEvent::CursorMoved { .. } => hud.on_cursor_moved(),
                     WinitEvent::CursorLeft { .. } => hud.on_cursor_left(),
+                    WinitEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    } => hud.on_pressed(),
                     // Shows the volume that the wheel changes.
                     WinitEvent::MouseWheel { .. } => hud.wake(),
                     // Only keeps the HUD from hiding. Showing it here would put it under a click
@@ -162,7 +174,9 @@ impl Hud {
         component.on_volume_scrolled(move |delta| {
             if let Some(hud) = weak.upgrade() {
                 let change = f64::from(delta / NOTCH) * crate::config::get().volume_step;
-                (hud.send)(PlayerCommand::AdjustVolume(change));
+                let last = hud.scrolled.replace(Some(Instant::now()));
+                let may_boost = last.is_none_or(|last| last.elapsed() > WHEEL_PAUSE);
+                (hud.send)(PlayerCommand::AdjustVolume { change, may_boost });
             }
         });
         let weak = Rc::downgrade(&hud);
@@ -385,6 +399,19 @@ impl Hud {
         }
     }
 
+    /// Marks the sponsored parts of the video on the seekbar.
+    pub fn set_sponsor_ranges(&self, ranges: impl Iterator<Item = (f64, f64)>) {
+        if let Some(component) = self.component.upgrade() {
+            let items: Vec<CacheRange> = ranges
+                .map(|(start, end)| CacheRange {
+                    start: start as f32,
+                    end: end as f32,
+                })
+                .collect();
+            component.set_sponsor_ranges(ModelRc::new(VecModel::from(items)));
+        }
+    }
+
     fn apply_cache(&self, component: &OverlayWindow) {
         if !self.cache_dirty.replace(false) {
             return;
@@ -473,6 +500,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if rows.is_empty() {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_menu_rows(ModelRc::new(VecModel::from(rows)));
         }
@@ -498,6 +526,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
                 component.set_history_is_personal(personal);
                 component.set_private_mode_active(private_mode);
             }
@@ -536,6 +565,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_search_open(open);
         }
@@ -545,6 +575,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_accounts_open(open);
         }
@@ -667,6 +698,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_options_open(open);
         }
@@ -712,6 +744,77 @@ impl Hud {
     pub fn set_enable_intro(&self, enabled: bool) {
         if let Some(component) = self.component.upgrade() {
             component.set_enable_intro(enabled);
+        }
+    }
+
+    /// Updates rows in place where possible: a new row would forget that its button is pressed.
+    pub fn set_downloads(&self, rows: Vec<DownloadRow>) {
+        let model = &self.downloads_model;
+        if model.row_count() != rows.len() {
+            model.set_vec(rows);
+            return;
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            if model.row_data(index).as_ref() != Some(&row) {
+                model.set_row_data(index, row);
+            }
+        }
+    }
+
+    pub fn set_downloads_open(&self, open: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_downloads_open(open);
+        }
+    }
+
+    pub fn set_download_menu(&self, rows: Vec<MenuRow>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_download_menu_open(false);
+            component.set_download_rows(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    pub fn toggle_download_menu(&self) {
+        if let Some(component) = self.component.upgrade() {
+            let open = component.get_download_menu_open();
+            component.set_menu_open(false);
+            component.set_download_menu_open(!open);
+        }
+    }
+
+    /// See `download-state` in overlay.slint.
+    pub fn set_download_button(&self, state: i32, percent: i32) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_download_state(state);
+            component.set_download_percent(percent);
+        }
+    }
+
+    /// An arrow from the center to the download button, instead of a message.
+    pub fn fly_to_download_button(&self) {
+        self.wake();
+        if let Some(component) = self.component.upgrade() {
+            component.set_download_flying(true);
+        }
+    }
+
+    pub fn set_can_download(&self, can_download: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_can_download(can_download);
+        }
+    }
+
+    pub fn set_download_folder(&self, folder: &str, custom: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_download_folder(folder.into());
+            component.set_download_folder_custom(custom);
+        }
+    }
+
+    pub fn set_blocking(&self, skip_sponsors: bool, block_ads: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_skip_sponsors(skip_sponsors);
+            component.set_block_ads(block_ads);
         }
     }
 
@@ -764,6 +867,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_channel_name(name.into());
             component.set_channel_loading(loading);
@@ -853,6 +957,7 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             if open {
                 component.set_menu_open(false);
+                component.set_download_menu_open(false);
             }
             component.set_password_title(title.into());
             component.set_password_masked(masked.into());
@@ -870,6 +975,14 @@ impl Hud {
         }
     }
 
+    /// Asks whether to quit, with what is being downloaded.
+    pub fn set_quit_prompt(&self, downloading: Option<&str>) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_quit_text(downloading.unwrap_or_default().into());
+            component.set_quit_open(downloading.is_some());
+        }
+    }
+
     pub fn close_popups(&self) {
         if let Some(component) = self.component.upgrade() {
             component.set_history_open(false);
@@ -880,7 +993,9 @@ impl Hud {
             component.set_edit_open(false);
             component.set_accounts_open(false);
             component.set_options_open(false);
+            component.set_quit_open(false);
             component.set_menu_open(false);
+            component.set_download_menu_open(false);
         }
     }
 
@@ -931,6 +1046,19 @@ impl Hud {
         }
     }
 
+    fn on_pressed(&self) {
+        if self.idle.running() {
+            self.leave.stop();
+            self.idle.restart();
+        }
+        // A click elsewhere closes the panel, and still does what it is for.
+        if let Some(component) = self.component.upgrade()
+            && component.get_outside_downloads()
+        {
+            component.invoke_downloads_closed();
+        }
+    }
+
     fn on_cursor_left(self: &Rc<Self>) {
         let Some(component) = self.component.upgrade() else {
             return;
@@ -962,6 +1090,7 @@ impl Hud {
         // Not in the middle of dragging the seekbar or the window, nor while any popup/modal is open.
         if component.get_pressed()
             || component.get_menu_open()
+            || component.get_download_menu_open()
             || component.get_history_open()
             || component.get_search_open()
             || component.get_channel_open()
@@ -970,6 +1099,7 @@ impl Hud {
             || component.get_edit_open()
             || component.get_accounts_open()
             || component.get_options_open()
+            || component.get_quit_open()
         {
             return;
         }

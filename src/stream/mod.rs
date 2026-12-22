@@ -1,9 +1,14 @@
 //! Turns links to web pages into URLs mpv can play, by asking yt-dlp on a thread of its own.
 
 pub mod disk_cache;
+pub mod download;
 pub mod http;
 pub mod info;
 pub mod proxy;
+pub mod shared;
+pub mod sponsor;
+mod twitch_ads;
+pub mod warmup;
 pub mod youtube;
 
 use std::path::{Path, PathBuf};
@@ -193,6 +198,12 @@ pub enum ChannelDetails {
     },
 }
 
+/// The parts of a YouTube video to skip.
+pub struct SponsorOutcome {
+    pub video_id: String,
+    pub segments: Vec<(f64, f64)>,
+}
+
 enum Job {
     Resolve {
         request: u64,
@@ -219,6 +230,9 @@ enum Job {
         channel_handle: Option<String>,
         fallback_name: Option<String>,
     },
+    SponsorSegments {
+        video_id: String,
+    },
     Cancel,
 }
 
@@ -228,6 +242,8 @@ pub struct Resolver {
     inbox: Inbox<Resolved>,
     channel_inbox: Inbox<ChannelVideosOutcome>,
     owner_inbox: Inbox<ChannelDetails>,
+    sponsor_inbox: Inbox<SponsorOutcome>,
+    ad_breaks: Inbox<()>,
     thread: Option<JoinHandle<()>>,
     next: std::cell::Cell<u64>,
     next_channel: std::cell::Cell<u64>,
@@ -239,14 +255,17 @@ impl Resolver {
         let (outbox, inbox) = mailbox(notifier, Notice::Stream);
         let (ch_outbox, channel_inbox) = mailbox(notifier, Notice::Stream);
         let (owner_outbox, owner_inbox) = mailbox(notifier, Notice::Stream);
+        let (sponsor_outbox, sponsor_inbox) = mailbox(notifier, Notice::Stream);
         let thread = thread::Builder::new()
             .name("net".into())
-            .spawn(move || net_thread(receiver, outbox, ch_outbox, owner_outbox))?;
+            .spawn(move || net_thread(receiver, outbox, ch_outbox, owner_outbox, sponsor_outbox))?;
         Ok(Self {
             jobs: Some(jobs),
             inbox,
             channel_inbox,
             owner_inbox,
+            sponsor_inbox,
+            ad_breaks: proxy::ad_breaks(notifier),
             thread: Some(thread),
             next: std::cell::Cell::new(0),
             next_channel: std::cell::Cell::new(0),
@@ -344,6 +363,22 @@ impl Resolver {
         self.owner_inbox.drain()
     }
 
+    /// Asks SponsorBlock for the sponsored parts of a YouTube video in the background.
+    pub fn fetch_sponsor_segments(&self, video_id: String) {
+        if let Some(jobs) = self.jobs.as_ref() {
+            let _ = jobs.send(Job::SponsorSegments { video_id });
+        }
+    }
+
+    pub fn drain_sponsor_segments(&self) -> Vec<SponsorOutcome> {
+        self.sponsor_inbox.drain()
+    }
+
+    /// Whether playback has begun to wait for an ad break to end since the last call.
+    pub fn ad_break_started(&self) -> bool {
+        !self.ad_breaks.drain().is_empty()
+    }
+
     pub fn drain(&self) -> Vec<Resolved> {
         self.inbox.drain()
     }
@@ -364,6 +399,7 @@ fn net_thread(
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
     owner_outbox: Outbox<ChannelDetails>,
+    sponsor_outbox: Outbox<SponsorOutcome>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -375,7 +411,7 @@ fn net_thread(
             return;
         }
     };
-    runtime.block_on(serve(jobs, outbox, ch_outbox, owner_outbox));
+    runtime.block_on(serve(jobs, outbox, ch_outbox, owner_outbox, sponsor_outbox));
     // Don't block app shutdown waiting for stalled `spawn_blocking` network calls (up to 75s+).
     runtime.shutdown_timeout(Duration::from_millis(200));
     debug!("net thread finished");
@@ -386,6 +422,7 @@ async fn serve(
     outbox: Outbox<Resolved>,
     ch_outbox: Outbox<ChannelVideosOutcome>,
     owner_outbox: Outbox<ChannelDetails>,
+    sponsor_outbox: Outbox<SponsorOutcome>,
 ) {
     let outbox = std::rc::Rc::new(outbox);
     let ch_outbox = std::rc::Rc::new(ch_outbox);
@@ -473,6 +510,16 @@ async fn serve(
                                 request,
                                 result: projected,
                             });
+                        });
+                    }
+                    Job::SponsorSegments { video_id } => {
+                        let outbox = sponsor_outbox.clone();
+                        tokio::task::spawn_blocking(move || match sponsor::fetch(&video_id) {
+                            Ok(segments) => {
+                                debug!(%video_id, count = segments.len(), "sponsor segments");
+                                outbox.send(SponsorOutcome { video_id, segments });
+                            }
+                            Err(err) => warn!(%video_id, "no sponsor segments: {err}"),
                         });
                     }
                     Job::YouTubeChannelProfile { reference } => {
@@ -962,13 +1009,7 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     info!("resolving {url} with {}", program.display());
     let started = Instant::now();
     let site = Site::from_url(url);
-    let _cookie_guard = crate::auth::Platform::from_site(site)
-        .and_then(|p| crate::auth::global().temp_cookie_file(p));
-    let kick_ua = (site == Site::Kick)
-        .then(|| crate::auth::global().user_agent(crate::auth::Platform::Kick))
-        .flatten();
-
-    let mut command = Command::new(&program);
+    let (mut command, _cookies) = ytdlp_command(&program, site);
     command.args([
         "-J",
         "--no-playlist",
@@ -981,31 +1022,8 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     if site == Site::YouTube {
         command.args(["--extractor-args", "youtube:skip=translated_subs"]);
     }
-    if let Some(ref jar) = _cookie_guard {
-        command.arg("--cookies").arg(jar.path());
-    }
-    if let Some(ref ua) = kick_ua {
-        command.arg("--user-agent").arg(ua);
-    }
-    let child = command
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-        .spawn()
-        .map_err(|err| failed(format!("could not run yt-dlp: {err}")))?;
-    // Assign yt-dlp to a Job Object that terminates the entire process tree if this future is
-    // timed out or aborted. It starts suspended, so it is in the job before it can start its
-    // PyInstaller inner child, which then inherits the job too.
-    let pid = child.id();
-    let _job = pid.and_then(ChildJob::attach_pid);
-    if !pid.is_some_and(resume_suspended) {
-        // `kill_on_drop` ends the suspended process.
-        return Err(failed("could not start yt-dlp".into()));
-    }
+    command.arg("--").arg(url).stdin(Stdio::null());
+    let (child, _job) = spawn_ytdlp(&mut command).map_err(failed)?;
     let output = tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| failed("yt-dlp took too long".into()))?
@@ -1032,6 +1050,44 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
         info.is_live,
     );
     Ok(info)
+}
+
+/// yt-dlp with the account the user is signed in to on `site`, if any. The cookies are deleted
+/// when the second value is dropped.
+fn ytdlp_command(program: &Path, site: Site) -> (Command, Option<impl Drop>) {
+    let mut command = Command::new(program);
+    let cookies = crate::auth::Platform::from_site(site)
+        .and_then(|platform| crate::auth::global().temp_cookie_file(platform));
+    if let Some(cookies) = &cookies {
+        command.arg("--cookies").arg(cookies.path());
+    }
+    if site == Site::Kick
+        && let Some(agent) = crate::auth::global().user_agent(crate::auth::Platform::Kick)
+    {
+        command.arg("--user-agent").arg(agent);
+    }
+    (command, cookies)
+}
+
+/// Starts yt-dlp without a window. It and everything it starts ends when the job is dropped.
+fn spawn_ytdlp(command: &mut Command) -> Result<(tokio::process::Child, Option<ChildJob>), String> {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()
+        .map_err(|err| format!("could not run yt-dlp: {err}"))?;
+    // Assign yt-dlp to a Job Object that terminates the entire process tree if the job is
+    // dropped. It starts suspended, so it is in the job before it can start its
+    // PyInstaller inner child, which then inherits the job too.
+    let pid = child.id();
+    let job = pid.and_then(ChildJob::attach_pid);
+    if !pid.is_some_and(resume_suspended) {
+        // `kill_on_drop` ends the suspended process.
+        return Err("could not start yt-dlp".into());
+    }
+    Ok((child, job))
 }
 
 fn failed(text: String) -> ResolveError {
@@ -1199,21 +1255,26 @@ impl Drop for ChildJob {
 
 /// `LATERNA_YTDLP`, then next to Laterna, then on PATH.
 fn find_ytdlp() -> Option<PathBuf> {
-    if let Some(path) = crate::config::environment("LATERNA_YTDLP") {
+    find_tool("LATERNA_YTDLP", "yt-dlp.exe")
+}
+
+/// The program that `variable` names, or `file_name` next to Laterna or on PATH.
+fn find_tool(variable: &str, file_name: &str) -> Option<PathBuf> {
+    if let Some(path) = crate::config::environment(variable) {
         let path = PathBuf::from(path);
         if is_file(&path) {
             return Some(path);
         }
-        warn!("LATERNA_YTDLP is not a file: {}", path.display());
+        warn!("{variable} is not a file: {}", path.display());
         return None;
     }
     let beside = std::env::current_exe()
         .ok()
-        .map(|exe| exe.with_file_name("yt-dlp.exe"));
+        .map(|exe| exe.with_file_name(file_name));
     let path = std::env::var_os("PATH").unwrap_or_default();
     beside
         .into_iter()
-        .chain(std::env::split_paths(&path).map(|dir| dir.join("yt-dlp.exe")))
+        .chain(std::env::split_paths(&path).map(|dir| dir.join(file_name)))
         .find(|candidate| is_file(candidate))
 }
 

@@ -98,6 +98,21 @@ pub struct Callbacks {
     pub options_toggle_minimal_badges: Box<dyn Fn()>,
     /// Toggles the silent looping Laterna intro video on launch.
     pub options_toggle_intro: Box<dyn Fn()>,
+    pub options_toggle_sponsors: Box<dyn Fn()>,
+    pub options_toggle_ads: Box<dyn Fn()>,
+    /// Offers the qualities to download, or shows the running download.
+    pub download_menu_open: Box<dyn Fn()>,
+    /// Downloads the quality of that row.
+    pub download_pick: Box<dyn Fn(usize)>,
+    /// Pauses or continues a download.
+    pub download_pause: Box<dyn Fn(usize)>,
+    /// Cancels, retries or shows a download, whichever applies.
+    pub download_action: Box<dyn Fn(usize)>,
+    /// Removes the downloads that are over from the panel.
+    pub downloads_clear: Box<dyn Fn()>,
+    pub downloads_close: Box<dyn Fn()>,
+    /// Goes back to the default download folder.
+    pub download_folder_reset: Box<dyn Fn()>,
     /// Focuses one of the channel input fields (1=Twitch, 2=Kick).
     pub options_focus_input: Box<dyn Fn(i32)>,
     /// Adds the typed channel to Twitch (0) or Kick (1) watch order.
@@ -161,6 +176,15 @@ impl Overlay {
             options_buffer_backward,
             options_toggle_minimal_badges,
             options_toggle_intro,
+            options_toggle_sponsors,
+            options_toggle_ads,
+            download_menu_open,
+            download_pick,
+            download_pause,
+            download_action,
+            downloads_clear,
+            downloads_close,
+            download_folder_reset,
             options_focus_input,
             options_add_channel,
             options_reorder_channel,
@@ -199,6 +223,7 @@ impl Overlay {
         component.set_youtube_channels_shortcut(shortcut(Shortcut::YouTubeChannels));
         component.set_accounts_shortcut(shortcut(Shortcut::Accounts));
         component.set_options_shortcut(shortcut(Shortcut::Options));
+        component.set_downloads_shortcut(shortcut(Shortcut::Downloads));
         let confirm = config::get().menu_shortcut_label(Shortcut::MenuConfirm);
         let close = config::get().menu_shortcut_label(Shortcut::MenuClose);
         let hint = match (confirm.is_empty(), close.is_empty()) {
@@ -330,6 +355,38 @@ impl Overlay {
         component.on_options_buffer_backward(options_buffer_backward);
         component.on_options_toggle_minimal_badges(options_toggle_minimal_badges);
         component.on_options_toggle_intro(options_toggle_intro);
+        component.on_options_toggle_sponsors(options_toggle_sponsors);
+        component.on_options_toggle_ads(options_toggle_ads);
+        component.on_download_clicked(download_menu_open);
+        component.on_download_picked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                download_pick(index);
+            }
+        });
+        component.on_download_pause(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                download_pause(index);
+            }
+        });
+        component.on_download_action(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                download_action(index);
+            }
+        });
+        component.on_downloads_clear(downloads_clear);
+        component.on_downloads_closed(downloads_close);
+        component.on_download_folder_reset(download_folder_reset);
+        component.on_download_folder_change(move || {
+            win32::request(host, WindowAction::PickDownloadFolder);
+        });
+        component.on_quit_answered(move |answer| {
+            let answer = match answer {
+                1 => win32::Answer::Tray,
+                2 => win32::Answer::Quit,
+                _ => win32::Answer::Stay,
+            };
+            win32::answer_quit(host, answer);
+        });
         component.on_options_focus_input(options_focus_input);
         component.on_options_add_channel(options_add_channel);
         component.on_options_reorder_channel(move |site, from, to| {

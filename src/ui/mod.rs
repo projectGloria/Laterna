@@ -8,6 +8,6 @@ mod generated {
 }
 
 pub use generated::{
-    AccountRow, HistoryItem, MenuRow, SavedChannelRow, SessionPointsItem, UserBadgeItem,
-    WatchChannelRow,
+    AccountRow, DownloadRow, HistoryItem, MenuRow, SavedChannelRow, SessionPointsItem,
+    UserBadgeItem, WatchChannelRow,
 };

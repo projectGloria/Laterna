@@ -1,11 +1,11 @@
 // Floats over the video and receives all pointer input there. It has no size of its own: the host
 // window keeps its bounds in sync.
 
-import { MenuRow, CacheRange, HistoryItem, SavedChannelRow, AccountRow, SessionPointsItem, WatchChannelRow, UserBadgeItem } from "types.slint";
+import { MenuRow, CacheRange, DownloadRow, HistoryItem, SavedChannelRow, AccountRow, SessionPointsItem, WatchChannelRow, UserBadgeItem } from "types.slint";
 import { SiteIcon, MinimalSiteGlyph, BarButton, PluginButton, MenuItem, CaptionButton } from "widgets.slint";
 import { HistoryRow } from "history_row.slint";
 
-export { MenuRow, CacheRange, HistoryItem, SavedChannelRow, AccountRow, SessionPointsItem, WatchChannelRow, UserBadgeItem }
+export { MenuRow, CacheRange, DownloadRow, HistoryItem, SavedChannelRow, AccountRow, SessionPointsItem, WatchChannelRow, UserBadgeItem }
 
 export component OverlayWindow inherits Window {
     title: "Laterna";
@@ -119,6 +119,11 @@ export component OverlayWindow inherits Window {
     in property <bool> any-badge-connecting: false;
     // Options modal (Ctrl+O).
     in-out property <bool> options-open: false;
+    // The question whether to quit while something is being downloaded.
+    in-out property <bool> quit-open: false;
+    in property <string> quit-text;
+    // 0 stay, 1 go on in the tray, 2 quit.
+    callback quit-answered(answer: int);
     in property <int> buffer-forward-secs: 45;
     in property <int> buffer-backward-secs: 20;
     in property <[WatchChannelRow]> twitch-watch-order: [];
@@ -128,6 +133,28 @@ export component OverlayWindow inherits Window {
     in property <string> options-watch-summary: "";
     in property <bool> intro-mode: false;
     in property <bool> enable-intro: true;
+    in property <bool> skip-sponsors: true;
+    in property <bool> block-ads: true;
+    in property <string> download-folder;
+    in property <bool> download-folder-custom;
+    // Downloads (Ctrl+D), and their panel (Ctrl+J).
+    in property <bool> can-download;
+    in-out property <bool> download-menu-open;
+    // The open video: 0 nothing, 1 being downloaded, 2 paused, 3 saved.
+    in property <int> download-state;
+    in property <int> download-percent;
+    // Set when a download starts. An arrow flies from the center to the button.
+    in-out property <bool> download-flying: false;
+    property <float> download-flight: self.download-flying ? 1.0 : 0.0;
+    animate download-flight {
+        // Back at the start at once, for the next time.
+        duration: root.download-flying ? 600ms : 0ms;
+        easing: ease-in-out;
+    }
+    in property <[MenuRow]> download-rows;
+    in property <bool> downloads-open;
+    in property <[DownloadRow]> downloads;
+    in property <string> downloads-shortcut;
     in property <int> options-input-target: 0;
     in property <string> options-twitch-input: "";
     in property <string> options-kick-input: "";
@@ -144,6 +171,8 @@ export component OverlayWindow inherits Window {
     in property <float> cache-duration;
     // Merged cached time ranges (in seconds) across the current media.
     in property <[CacheRange]> cache-ranges;
+    /// The parts of the video that are skipped as sponsored.
+    in property <[CacheRange]> sponsor-ranges;
     // Whether prev/next playlist items exist.
     in property <bool> has-playlist;
     // Whether clicking total time shows remaining time ("-M:SS") instead of total duration.
@@ -165,7 +194,15 @@ export component OverlayWindow inherits Window {
         || seek.pressed || duration-toggle.pressed || mute.pressed || volume-bar.pressed
         || speed-button.pressed || repeat-button.pressed || open.pressed || pip-button.pressed
         || fullscreen-button.pressed || minimize.pressed || maximize.pressed || close.pressed
-        || resumed.pressed || menu-button.pressed || history-button.pressed;
+        || resumed.pressed || menu-button.pressed || history-button.pressed
+        || download-button.pressed || boost-bar.pressed;
+    // The downloads panel is shown, and the pointer neither on it nor on the button that toggles it.
+    out property <bool> outside-downloads: downloads-panel.visible
+        && !(touch.mouse-x >= downloads-panel.x && touch.mouse-x < downloads-panel.x + downloads-panel.width
+            && touch.mouse-y >= downloads-panel.y && touch.mouse-y < downloads-panel.y + downloads-panel.height)
+        && !(bar.visible && bar.right-width > 0 && root.can-download && touch.mouse-y >= bar.y
+            && touch.mouse-x >= bar.width - bar.right-width + download-button.x
+            && touch.mouse-x < bar.width - bar.right-width + download-button.x + download-button.width);
     out property <bool> pointer-inside: touch.has-hover;
     out property <length> pointer-x: touch.mouse-x;
     out property <length> pointer-y: touch.mouse-y;
@@ -226,6 +263,16 @@ export component OverlayWindow inherits Window {
     callback options-buffer-backward(delta: int);
     callback options-toggle-minimal-badges();
     callback options-toggle-intro();
+    callback options-toggle-sponsors();
+    callback options-toggle-ads();
+    callback download-clicked();
+    callback download-picked(index: int);
+    callback download-pause(index: int);
+    callback download-action(index: int);
+    callback downloads-clear();
+    callback downloads-closed();
+    callback download-folder-change();
+    callback download-folder-reset();
     callback options-focus-input(target: int);
     callback options-add-channel(site: int);
     callback options-reorder-channel(site: int, from-index: int, to-index: int);
@@ -250,8 +297,9 @@ export component OverlayWindow inherits Window {
         }
         pointer-event(event) => {
             // A click anywhere else closes the menu, and does nothing else.
-            if (root.menu-open && event.kind == PointerEventKind.down) {
+            if ((root.menu-open || root.download-menu-open) && event.kind == PointerEventKind.down) {
                 root.menu-open = false;
+                root.download-menu-open = false;
                 return;
             }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up
@@ -261,7 +309,7 @@ export component OverlayWindow inherits Window {
             }
         }
         scroll-event(event) => {
-            if (root.menu-open
+            if (root.menu-open || root.download-menu-open
                 || root.history-open
                 || root.search-open
                 || root.channel-open
@@ -269,7 +317,8 @@ export component OverlayWindow inherits Window {
                 || root.password-open
                 || root.edit-open
                 || root.accounts-open
-                || root.options-open) {
+                || root.options-open
+                || root.quit-open) {
                 return accept;
             }
             if (event.delta-y != 0) {
@@ -699,7 +748,12 @@ export component OverlayWindow inherits Window {
             property <bool> has-menu: root.menu-rows.length > 0;
             property <bool> show-quality: self.has-menu || root.quality-label != "";
             property <length> btn-w: 38px * self.s;
-            property <length> after-vol: self.wide ? 128px * self.s : 44px * self.s;
+            property <length> after-vol: self.wide ? 128px * self.s + self.boost-width : 44px * self.s;
+            // The second slider, for the volume beyond 100. It stays while either is held, so that
+            // nothing moves under the pointer.
+            property <bool> boosted: self.wide && (root.volume > 100 || boost-bar.pressed
+                || (volume-bar.pressed && volume-bar.was-boosted));
+            property <length> boost-width: self.boosted ? 64px * self.s : 0px;
             property <length> speed-width: self.wide
                 ? max(speed-text.preferred-width + 16px * self.s, self.btn-w) : 0px;
             property <length> menu-width: self.show-quality
@@ -707,8 +761,11 @@ export component OverlayWindow inherits Window {
                     ? max(quality-text.preferred-width + 18px * self.s, 40px * self.s)
                     : 40px * self.s)
                 : 0px;
+            property <length> download-width: !root.can-download ? 0px
+                : self.downloading ? max(download-widest.preferred-width + 14px * self.s, self.btn-w) : self.btn-w;
+            property <bool> downloading: root.download-state == 1 || root.download-state == 2;
             property <length> right-width: root.width < 340px ? 0px
-                : self.after-vol + self.speed-width + 5 * self.btn-w + self.menu-width + 4px * self.s;
+                : self.after-vol + self.speed-width + 5 * self.btn-w + self.download-width + self.menu-width + 4px * self.s;
             property <length> cache-width: self.wide && root.cache-text != ""
                 ? cache-label.preferred-width + 14px * self.s : 0px;
             // The plugins' buttons, between the seekbar and the controls on the right. They show
@@ -875,6 +932,14 @@ export component OverlayWindow inherits Window {
                         border-radius: parent.border-radius;
                         background: #5cb8ff78;
                     }
+
+                    // Sponsored segments, on top so that they stay visible once played or cached.
+                    for range in root.sponsor-ranges : Rectangle {
+                        visible: root.duration > 0 && range.start < root.duration;
+                        x: parent.width * clamp(range.start / max(root.duration, 0.001), 0, 1);
+                        width: max(parent.width * clamp(range.end / max(root.duration, 0.001), 0, 1) - self.x, 2px);
+                        background: #ffb020;
+                    }
                 }
 
                 Rectangle {
@@ -889,7 +954,7 @@ export component OverlayWindow inherits Window {
 
             // Above the seekbar, where the pointer is: the frame there, if it is ready, and the time.
             preview := Rectangle {
-                visible: seek.has-hover && seek.enabled && seek.visible && !root.menu-open;
+                visible: seek.has-hover && seek.enabled && seek.visible && !root.menu-open && !root.download-menu-open;
                 property <length> image-width: 160px * bar.s;
                 property <length> image-height: root.preview-ready
                     ? self.image-width * root.preview-image.height / max(root.preview-image.width, 1)
@@ -980,6 +1045,7 @@ export component OverlayWindow inherits Window {
                 mute := BarButton {
                     x: 0;
                     ui-scale: bar.s;
+                    tint: root.volume > 100 && !root.muted ? #ffb020 : #ffffff;
                     fill-commands: "M 1 5.5 H 4 L 8 2 V 14 L 4 10.5 H 1 Z";
                     stroke-commands: root.muted || root.volume <= 0
                         ? "M 10.5 5.5 L 15 10 M 15 5.5 L 10.5 10"
@@ -996,8 +1062,10 @@ export component OverlayWindow inherits Window {
                     width: 84px * bar.s;
                     property <float> pointed: clamp((self.mouse-x - 4px * bar.s) / max(self.width - 8px * bar.s, 1px), 0, 1);
                     property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100, 0, 1);
+                    property <bool> was-boosted;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            self.was-boosted = root.volume > 100;
                             root.set-volume(self.pointed * 100);
                         }
                     }
@@ -1029,6 +1097,61 @@ export component OverlayWindow inherits Window {
                         border-radius: self.width / 2;
                         background: root.muted ? #c0c0c0 : white;
                     }
+                }
+
+                // From 100 to 200.
+                boost-bar := TouchArea {
+                    visible: bar.boosted;
+                    x: volume-bar.x + volume-bar.width;
+                    width: 64px * bar.s;
+                    property <float> pointed: clamp((self.mouse-x - 4px * bar.s) / max(self.width - 8px * bar.s, 1px), 0, 1);
+                    property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100 - 1, 0, 1);
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.set-volume(100 + self.pointed * 100);
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.set-volume(100 + self.pointed * 100);
+                        }
+                    }
+
+                    Rectangle {
+                        x: 4px * bar.s;
+                        width: parent.width - 8px * bar.s;
+                        height: max(4px * bar.s, 3px);
+                        border-radius: self.height / 2;
+                        background: #ffb02050;
+
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * boost-bar.shown;
+                            border-radius: parent.border-radius;
+                            background: root.muted ? #ffffff80 : #ffb020;
+                        }
+                    }
+
+                    Rectangle {
+                        x: 4px * bar.s + (parent.width - 8px * bar.s - self.width) * boost-bar.shown;
+                        width: max(12px * bar.s, 9px);
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: root.muted ? #c0c0c0 : #ffb020;
+                    }
+                }
+
+                // The volume beyond 100, over its slider or, without one, over the speaker.
+                Text {
+                    visible: root.volume > 100;
+                    x: bar.wide ? boost-bar.x : 0px;
+                    y: 3px * bar.s;
+                    width: bar.wide ? boost-bar.width : mute.width;
+                    horizontal-alignment: center;
+                    text: Math.round(root.volume) + "%";
+                    color: root.muted ? #ffffff80 : #ffb020;
+                    font-size: max(10px * bar.s, 9px);
+                    font-weight: 700;
                 }
 
                 speed-button := TouchArea {
@@ -1124,6 +1247,7 @@ export component OverlayWindow inherits Window {
                     height: bar.height;
                     clicked => {
                         if (bar.has-menu) {
+                            root.download-menu-open = false;
                             root.menu-open = !root.menu-open;
                         }
                     }
@@ -1172,8 +1296,80 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                history-button := BarButton {
+                // So that the button keeps its width while the number changes.
+                download-widest := Text {
+                    visible: false;
+                    text: "100%";
+                    font-size: max(12px * bar.s, 10px);
+                    font-weight: 700;
+                }
+
+                download-button := TouchArea {
+                    visible: root.can-download;
                     x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width;
+                    width: bar.download-width;
+                    height: bar.height;
+                    clicked => {
+                        root.download-clicked();
+                    }
+
+                    Rectangle {
+                        width: max(parent.width - 4px * bar.s, 0px);
+                        height: 34px * bar.s;
+                        border-radius: 4px * bar.s;
+                        background: root.download-flying && root.download-flight > 0.97 ? #5cb8ff80
+                            : root.download-menu-open || (bar.downloading && root.downloads-open) ? #ffffff30
+                            : download-button.has-hover ? #ffffff24
+                            : transparent;
+                        animate background { duration: 160ms; }
+                    }
+
+                    Path {
+                        visible: !bar.downloading;
+                        width: 16px * bar.s;
+                        height: 16px * bar.s;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: transparent;
+                        stroke: root.download-state == 3 ? #2ecc87
+                            : download-button.has-hover ? #ffffff : #ffffffd0;
+                        stroke-width: 1.5px;
+                        commands: root.download-state == 3
+                            ? "M 4 6 L 7 9 L 12.5 2.5 M 2 11 V 14 H 14 V 11"
+                            : "M 8 1.5 V 10 M 4.5 6.7 L 8 10.2 L 11.5 6.7 M 2 11 V 14 H 14 V 11";
+                    }
+
+                    Text {
+                        visible: bar.downloading;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: root.download-percent + "%";
+                        color: root.download-state == 2 ? #ffffff80
+                            : download-button.has-hover ? #ffffff : #ffffffe8;
+                        font-size: max(12px * bar.s, 10px);
+                        font-weight: 700;
+                    }
+
+                    Rectangle {
+                        visible: bar.downloading;
+                        x: 5px * bar.s;
+                        y: parent.height / 2 + 11px * bar.s;
+                        width: parent.width - 10px * bar.s;
+                        height: max(2px * bar.s, 2px);
+                        background: #ffffff30;
+
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * clamp(root.download-percent / 100, 0, 1);
+                            background: root.download-state == 2 ? #ffffff80 : #5cb8ff;
+                        }
+                    }
+                }
+
+                history-button := BarButton {
+                    x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width + bar.download-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     stroke-commands: "M 8 2 A 6 6 0 1 1 2.8 5 M 2.5 2 V 5.5 H 6 M 8 4.8 V 8.2 L 10.5 9.8";
@@ -1183,7 +1379,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 open := BarButton {
-                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width + bar.download-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
@@ -1193,7 +1389,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 pip-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width + bar.download-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
@@ -1204,7 +1400,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 fullscreen-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 4 * bar.btn-w + bar.menu-width;
+                    x: bar.after-vol + bar.speed-width + 4 * bar.btn-w + bar.menu-width + bar.download-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
                     stroke-commands: root.fullscreen
@@ -1220,7 +1416,7 @@ export component OverlayWindow inherits Window {
         // Bottom-right stacked signed-in user badges (avatar, username, channel points).
         user-badges-stack := VerticalLayout {
             property <float> eff-op: max(root.hud-opacity, root.badge-reveal-progress);
-            visible: !root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.accounts-open && !root.options-open;
+            visible: !root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.download-menu-open && !root.downloads-open && !root.accounts-open && !root.options-open;
             opacity: self.eff-op;
             property <float> s: root.ui-scale;
             width: min(max(self.preferred-width, 160px * self.s), 340px * self.s);
@@ -1344,10 +1540,222 @@ export component OverlayWindow inherits Window {
             }
         }
 
+        // Downloads panel (Ctrl+J), in the place of the badges.
+        downloads-panel := TouchArea {
+            property <float> s: root.ui-scale;
+            property <length> row-h: 54px * self.s;
+            property <length> header-h: 32px * self.s;
+            property <length> list-h: max(root.downloads.length, 1) * self.row-h;
+            visible: root.downloads-open && !root.intro-mode && !root.menu-open && !root.download-menu-open;
+            width: min(380px * self.s, parent.width - 16px);
+            height: min(self.header-h + min(self.list-h, 5 * self.row-h) + 6px * self.s, parent.height - bar.height - 56px * self.s);
+            x: parent.width - self.width - min(14px * self.s, 8px);
+            y: parent.height - bar.height - self.height - 10px * self.s;
+
+            Rectangle {
+                background: #0d0e11f2;
+                border-width: 1px;
+                border-color: #ffffff28;
+            }
+
+            Text {
+                x: 12px * downloads-panel.s;
+                y: 0;
+                height: downloads-panel.header-h;
+                vertical-alignment: center;
+                text: root.downloads-shortcut == "" ? "DOWNLOADS" : "DOWNLOADS · " + root.downloads-shortcut;
+                color: #ffffff88;
+                font-size: max(10px * downloads-panel.s, 9px);
+                letter-spacing: 0.7px;
+            }
+
+            downloads-clear-btn := TouchArea {
+                visible: root.downloads.length > 0;
+                x: parent.width - 126px * downloads-panel.s;
+                width: 90px * downloads-panel.s;
+                y: 0;
+                height: downloads-panel.header-h;
+                mouse-cursor: pointer;
+                clicked => { root.downloads-clear(); }
+
+                Text {
+                    text: "Clear finished";
+                    color: downloads-clear-btn.has-hover ? #ffffff : #ffffff90;
+                    font-size: max(10.5px * downloads-panel.s, 9px);
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    width: parent.width;
+                }
+            }
+
+            downloads-close-btn := TouchArea {
+                x: parent.width - self.width;
+                width: 32px * downloads-panel.s;
+                y: 0;
+                height: downloads-panel.header-h;
+                mouse-cursor: pointer;
+                clicked => { root.downloads-closed(); }
+
+                Path {
+                    width: 8px * downloads-panel.s;
+                    height: 8px * downloads-panel.s;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    fill: transparent;
+                    stroke: downloads-close-btn.has-hover ? #ffffff : #ffffffa0;
+                    stroke-width: 1.5px;
+                    commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                }
+            }
+
+            Text {
+                visible: root.downloads.length == 0;
+                y: downloads-panel.header-h;
+                width: parent.width;
+                height: downloads-panel.row-h;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: "No downloads yet";
+                color: #ffffff70;
+                font-size: max(12px * downloads-panel.s, 10px);
+            }
+
+            Flickable {
+                y: downloads-panel.header-h;
+                width: parent.width;
+                height: max(parent.height - downloads-panel.header-h - 6px * downloads-panel.s, 0px);
+                content-width: self.width;
+                content-height: root.downloads.length * downloads-panel.row-h;
+
+                for item[index] in root.downloads : Rectangle {
+                    property <color> accent: item.state == 2 ? #2ecc87
+                        : item.state == 3 ? #e06c6c
+                        : item.state == 1 || item.state == 6 ? #5cb8ff : #ffffff60;
+                    property <bool> can-pause: item.state <= 1 || item.state == 5;
+                    property <length> text-width: self.width - (self.can-pause ? 90px : 58px) * downloads-panel.s;
+                    y: index * downloads-panel.row-h;
+                    width: parent.width;
+                    height: downloads-panel.row-h;
+
+                    badge := Rectangle {
+                        visible: item.quality != "";
+                        x: 12px * downloads-panel.s;
+                        y: 6px * downloads-panel.s;
+                        width: self.visible ? badge-text.preferred-width + 10px * downloads-panel.s : 0px;
+                        height: 15px * downloads-panel.s;
+                        border-radius: 3px * downloads-panel.s;
+                        background: #5cb8ff30;
+
+                        badge-text := Text {
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            text: item.quality;
+                            color: #9fd4ff;
+                            font-size: max(10px * downloads-panel.s, 8.5px);
+                            font-weight: 700;
+                        }
+                    }
+
+                    Text {
+                        x: badge.x + badge.width + (badge.visible ? 7px * downloads-panel.s : 0px);
+                        y: 5px * downloads-panel.s;
+                        width: max(parent.text-width + badge.x - self.x, 0px);
+                        height: 17px * downloads-panel.s;
+                        vertical-alignment: center;
+                        text: item.current ? "This video" : item.title;
+                        overflow: elide;
+                        color: #ffffffe8;
+                        font-size: max(12px * downloads-panel.s, 10px);
+                    }
+
+                    Text {
+                        x: 12px * downloads-panel.s;
+                        y: 23px * downloads-panel.s;
+                        width: parent.text-width;
+                        height: 14px * downloads-panel.s;
+                        vertical-alignment: center;
+                        text: item.status;
+                        overflow: elide;
+                        color: item.state == 2 || item.state == 3 ? parent.accent : #ffffff90;
+                        font-size: max(10.5px * downloads-panel.s, 9px);
+                    }
+
+                    Rectangle {
+                        x: 12px * downloads-panel.s;
+                        y: 42px * downloads-panel.s;
+                        width: parent.text-width;
+                        height: max(3px * downloads-panel.s, 2px);
+                        border-radius: self.height / 2;
+                        background: #ffffff20;
+
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * clamp(item.progress, 0, 1);
+                            border-radius: parent.border-radius;
+                            background: accent;
+                        }
+                    }
+
+                    pause := TouchArea {
+                        visible: parent.can-pause;
+                        x: parent.width - 72px * downloads-panel.s;
+                        width: 32px * downloads-panel.s;
+                        mouse-cursor: pointer;
+                        clicked => { root.download-pause(index); }
+
+                        Rectangle {
+                            width: 28px * downloads-panel.s;
+                            height: 28px * downloads-panel.s;
+                            border-radius: 4px;
+                            background: pause.has-hover ? #ffffff24 : transparent;
+                        }
+
+                        Path {
+                            width: 14px * downloads-panel.s;
+                            height: 14px * downloads-panel.s;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            fill: pause.has-hover ? #ffffff : #ffffffb0;
+                            commands: item.state == 5 ? "M 4 2 L 14 8 L 4 14 Z"
+                                : "M 3.5 2 H 6.5 V 14 H 3.5 Z M 9.5 2 H 12.5 V 14 H 9.5 Z";
+                        }
+                    }
+
+                    action := TouchArea {
+                        x: parent.width - 40px * downloads-panel.s;
+                        width: 32px * downloads-panel.s;
+                        mouse-cursor: pointer;
+                        clicked => { root.download-action(index); }
+
+                        Rectangle {
+                            width: 28px * downloads-panel.s;
+                            height: 28px * downloads-panel.s;
+                            border-radius: 4px;
+                            background: action.has-hover ? #ffffff24 : transparent;
+                        }
+
+                        // Cancel, show in folder, or try again.
+                        Path {
+                            width: 14px * downloads-panel.s;
+                            height: 14px * downloads-panel.s;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            fill: transparent;
+                            stroke: action.has-hover ? #ffffff : #ffffffb0;
+                            stroke-width: 1.5px;
+                            commands: item.state <= 1 || item.state >= 5 ? "M 3 3 L 13 13 M 13 3 L 3 13"
+                                : item.state == 2 ? "M 1.5 3 H 6 L 7.5 4.5 H 14.5 V 13 H 1.5 Z"
+                                : "M 13 8 A 5 5 0 1 1 11 4 M 11.5 1 V 4.5 H 8";
+                        }
+                    }
+                }
+            }
+        }
+
         // Minimal bottom-right profile badges (borderless whiteish monochrome glyphs; pulse while connecting).
         user-badges-minimal := HorizontalLayout {
             property <float> eff-op: max(max(root.hud-opacity, root.badge-reveal-progress), root.any-badge-connecting ? 1.0 : 0.0);
-            visible: root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.accounts-open && !root.options-open;
+            visible: root.badges-minimal && root.user-badges.length > 0 && self.eff-op > 0.001 && !root.menu-open && !root.download-menu-open && !root.downloads-open && !root.accounts-open && !root.options-open;
             opacity: self.eff-op;
             property <float> s: root.ui-scale;
             width: self.preferred-width;
@@ -1424,6 +1832,40 @@ export component OverlayWindow inherits Window {
                     height: 18px * min-badge.s;
                     fill: min-badge.has-hover ? #ffffff : #ffffffc8;
                     opacity: badge.health == 2 ? root.connecting-pulse : 1.0;
+                }
+            }
+        }
+
+        // Above the download button, right-aligned with it.
+        download-menu := Rectangle {
+            visible: root.download-menu-open && root.hud-visible && root.can-download && bar.right-width > 0;
+            width: 180px;
+            height: min(download-list.preferred-height + 8px, parent.height - bar.height - top.height - 8px);
+            x: clamp(bar.width - bar.right-width + download-button.x + download-button.width - self.width,
+                4px, parent.width - self.width - 4px);
+            y: parent.height - bar.height - 6px - self.height;
+            border-radius: 6px;
+            background: #141414f0;
+
+            // Keeps clicks between the rows from reaching the video.
+            TouchArea { }
+
+            Flickable {
+                y: 4px;
+                height: parent.height - 8px;
+                content-height: download-list.preferred-height;
+
+                download-list := VerticalLayout {
+                    MenuItem {
+                        entry: { label: "DOWNLOAD", heading: true, checked: false };
+                    }
+                    for row[index] in root.download-rows: MenuItem {
+                        entry: row;
+                        clicked => {
+                            root.download-menu-open = false;
+                            root.download-picked(index);
+                        }
+                    }
                 }
             }
         }
@@ -2816,7 +3258,7 @@ export component OverlayWindow inherits Window {
                 property <length> stroke: 2px;
 
                 width: min(580px * self.s, root.width - 32px);
-                height: min(604px * self.s, root.height - 32px);
+                height: min(692px * self.s, root.height - 32px);
                 property <int> drag-site: -1;
                 property <int> drag-from: -1;
                 property <int> drag-to: -1;
@@ -3115,12 +3557,178 @@ export component OverlayWindow inherits Window {
                             }
                         }
                     }
+
+                    // Row 5: SponsorBlock and Twitch ads
+                    HorizontalLayout {
+                        height: 36px * options-card.s;
+                        spacing: 6px * options-card.s;
+
+                        Rectangle {
+                            background: #14171f;
+                            border-width: 1px;
+                            border-color: #ffffff14;
+
+                            Text {
+                                x: 12px * options-card.s;
+                                height: parent.height;
+                                vertical-alignment: center;
+                                text: "Skip YouTube sponsors";
+                                color: #ffffffe0;
+                                font-size: max(12px * options-card.s, 10px);
+                            }
+
+                            sponsors-toggle-btn := TouchArea {
+                                x: parent.width - 74px * options-card.s;
+                                y: (parent.height - self.height) / 2;
+                                width: 64px * options-card.s;
+                                height: 24px * options-card.s;
+                                mouse-cursor: pointer;
+                                clicked => { root.options-toggle-sponsors(); }
+
+                                Rectangle {
+                                    border-width: 1px;
+                                    border-color: root.skip-sponsors ? #2ecc8780 : #ffffff28;
+                                    background: root.skip-sponsors
+                                        ? (sponsors-toggle-btn.has-hover ? #2ecc8738 : #2ecc8720)
+                                        : (sponsors-toggle-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                                    Text {
+                                        text: root.skip-sponsors ? "ON" : "OFF";
+                                        color: root.skip-sponsors ? #2ecc87 : #ffffff90;
+                                        font-size: max(11px * options-card.s, 9.5px);
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            background: #14171f;
+                            border-width: 1px;
+                            border-color: #ffffff14;
+
+                            Text {
+                                x: 12px * options-card.s;
+                                height: parent.height;
+                                vertical-alignment: center;
+                                text: "Block Twitch ads";
+                                color: #ffffffe0;
+                                font-size: max(12px * options-card.s, 10px);
+                            }
+
+                            ads-toggle-btn := TouchArea {
+                                x: parent.width - 74px * options-card.s;
+                                y: (parent.height - self.height) / 2;
+                                width: 64px * options-card.s;
+                                height: 24px * options-card.s;
+                                mouse-cursor: pointer;
+                                clicked => { root.options-toggle-ads(); }
+
+                                Rectangle {
+                                    border-width: 1px;
+                                    border-color: root.block-ads ? #2ecc8780 : #ffffff28;
+                                    background: root.block-ads
+                                        ? (ads-toggle-btn.has-hover ? #2ecc8738 : #2ecc8720)
+                                        : (ads-toggle-btn.has-hover ? #ffffff1c : #ffffff0c);
+
+                                    Text {
+                                        text: root.block-ads ? "ON" : "OFF";
+                                        color: root.block-ads ? #2ecc87 : #ffffff90;
+                                        font-size: max(11px * options-card.s, 9.5px);
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 6: Download folder
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Download folder";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        Text {
+                            x: 128px * options-card.s;
+                            width: parent.width - self.x - (root.download-folder-custom ? 152px : 90px) * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            text: root.download-folder;
+                            overflow: elide;
+                            color: #5cb8ff;
+                            font-size: max(11px * options-card.s, 9.5px);
+                        }
+
+                        folder-reset-btn := TouchArea {
+                            visible: root.download-folder-custom;
+                            x: parent.width - 142px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 56px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.download-folder-reset(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff28;
+                                background: folder-reset-btn.has-hover ? #ffffff1c : #ffffff0c;
+
+                                Text {
+                                    text: "Reset";
+                                    color: #ffffffe0;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        folder-change-btn := TouchArea {
+                            x: parent.width - 80px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 70px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            clicked => { root.download-folder-change(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff28;
+                                background: folder-change-btn.has-hover ? #ffffff1c : #ffffff0c;
+
+                                Text {
+                                    text: "Change…";
+                                    color: #ffffffe0;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Watch Order / History header bar
                 Text {
                     x: options-card.pad;
-                    y: options-card.header-h + 188px * options-card.s;
+                    y: options-card.header-h + 276px * options-card.s;
                     height: 24px * options-card.s;
                     vertical-alignment: center;
                     text: root.options-history-view ? "POINTS & WATCH HISTORY" : "WATCH ORDERS (DRAG)";
@@ -3132,7 +3740,7 @@ export component OverlayWindow inherits Window {
                 Text {
                     visible: root.options-watch-summary != "";
                     x: options-card.pad + 150px * options-card.s;
-                    y: options-card.header-h + 188px * options-card.s;
+                    y: options-card.header-h + 276px * options-card.s;
                     width: parent.width - self.x - options-card.pad - 114px * options-card.s;
                     height: 24px * options-card.s;
                     vertical-alignment: center;
@@ -3146,7 +3754,7 @@ export component OverlayWindow inherits Window {
 
                 see-history-btn := TouchArea {
                     x: parent.width - options-card.pad - 108px * options-card.s;
-                    y: options-card.header-h + 188px * options-card.s;
+                    y: options-card.header-h + 276px * options-card.s;
                     width: 108px * options-card.s;
                     height: 24px * options-card.s;
                     mouse-cursor: pointer;
@@ -3174,7 +3782,7 @@ export component OverlayWindow inherits Window {
                 HorizontalLayout {
                     visible: !root.options-history-view;
                     x: options-card.pad;
-                    y: options-card.header-h + 218px * options-card.s;
+                    y: options-card.header-h + 306px * options-card.s;
                     width: parent.width - 2 * options-card.pad;
                     height: parent.height - self.y - 16px * options-card.s;
                     spacing: 10px * options-card.s;
@@ -3587,7 +4195,7 @@ export component OverlayWindow inherits Window {
                 Rectangle {
                     visible: root.options-history-view;
                     x: options-card.pad;
-                    y: options-card.header-h + 218px * options-card.s;
+                    y: options-card.header-h + 306px * options-card.s;
                     width: parent.width - 2 * options-card.pad;
                     height: parent.height - self.y - 16px * options-card.s;
                     background: #14171f;
@@ -3709,6 +4317,151 @@ export component OverlayWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // A download has started.
+        Timer {
+            interval: 850ms;
+            running: root.download-flying;
+            triggered => { root.download-flying = false; }
+        }
+
+        Rectangle {
+            property <float> t: root.download-flight;
+            // Without the button, the corner where it would be.
+            property <bool> has-target: root.can-download && !root.pip && bar.right-width > 0;
+            property <length> to-x: self.has-target
+                ? parent.width - bar.right-width + download-button.x + download-button.width / 2
+                : parent.width - 30px;
+            property <length> to-y: parent.height - bar.height / 2;
+            visible: root.download-flying && self.t < 0.99;
+            opacity: self.has-target ? 1 : 1 - self.t;
+            width: (72px - 50px * self.t) * root.ui-scale;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: #5cb8ff;
+            x: parent.width / 2 + (self.to-x - parent.width / 2) * self.t - self.width / 2;
+            // It rises a little before it falls.
+            y: parent.height / 2 + (self.to-y - parent.height / 2) * self.t
+                - 4 * self.t * (1 - self.t) * parent.height * 0.12 - self.height / 2;
+
+            Path {
+                width: parent.width * 0.5;
+                height: parent.height * 0.5;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                fill: transparent;
+                stroke: #08131c;
+                stroke-width: max(parent.width * 0.05, 1.5px);
+                commands: "M 8 1.5 V 13 M 3 8.5 L 8 13.5 L 13 8.5";
+            }
+        }
+
+        // Asks before closing would stop a download.
+        TouchArea {
+            visible: root.quit-open;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.quit-answered(0); }
+
+            Rectangle { background: #000000a0; }
+
+            quit-card := TouchArea {
+                property <float> s: clamp(min(root.width / 1280px, root.height / 720px), 0.72, 1.15);
+                property <length> pad: 20px * self.s;
+                width: min(440px * self.s, root.width - 24px);
+                height: 156px * self.s;
+                clicked => { }
+
+                Rectangle {
+                    background: #0d0e11f7;
+                    border-width: 1px;
+                    border-color: #ffffff28;
+                }
+
+                Text {
+                    x: quit-card.pad;
+                    y: 18px * quit-card.s;
+                    width: parent.width - 2 * quit-card.pad;
+                    text: "Still downloading";
+                    color: white;
+                    font-size: max(16px * quit-card.s, 13px);
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    x: quit-card.pad;
+                    y: 46px * quit-card.s;
+                    width: parent.width - 2 * quit-card.pad;
+                    text: root.quit-text;
+                    color: #ffffffc0;
+                    font-size: max(12.5px * quit-card.s, 10px);
+                    overflow: elide;
+                }
+
+                Text {
+                    x: quit-card.pad;
+                    y: 68px * quit-card.s;
+                    width: parent.width - 2 * quit-card.pad;
+                    text: "Quit, or keep downloading in the tray?";
+                    color: #ffffff90;
+                    font-size: max(12.5px * quit-card.s, 10px);
+                    overflow: elide;
+                }
+
+                quit-btn := TouchArea {
+                    x: quit-card.pad;
+                    y: parent.height - self.height - 16px * quit-card.s;
+                    width: (parent.width - 2 * quit-card.pad) * 0.3;
+                    height: 36px * quit-card.s;
+                    mouse-cursor: pointer;
+                    clicked => { root.quit-answered(2); }
+
+                    Rectangle {
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #ffffff28;
+                        background: quit-btn.has-hover ? #ffffff24 : #ffffff0e;
+                    }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "Quit";
+                        color: #ffffffe8;
+                        font-size: max(12.5px * quit-card.s, 10px);
+                        font-weight: 600;
+                    }
+                }
+
+                keep-btn := TouchArea {
+                    x: parent.width - self.width - quit-card.pad;
+                    y: quit-btn.y;
+                    width: (parent.width - 2 * quit-card.pad) * 0.67;
+                    height: quit-btn.height;
+                    mouse-cursor: pointer;
+                    clicked => { root.quit-answered(1); }
+
+                    Rectangle {
+                        border-radius: 4px;
+                        background: keep-btn.has-hover ? #7cc6ff : #5cb8ff;
+                    }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "Keep downloading in tray";
+                        color: #08131c;
+                        font-size: max(12.5px * quit-card.s, 10px);
+                        font-weight: 700;
                     }
                 }
             }

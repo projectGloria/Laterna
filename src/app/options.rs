@@ -117,6 +117,41 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_skip_sponsors(&self) {
+        let next = !self.skip_sponsors.get();
+        self.skip_sponsors.set(next);
+        self.save_blocking(SKIP_SPONSORS_KEY, next);
+        self.update_sponsors();
+    }
+
+    pub(crate) fn toggle_block_ads(&self) {
+        let next = !self.block_ads.get();
+        self.block_ads.set(next);
+        self.save_blocking(BLOCK_ADS_KEY, next);
+        let playing_twitch = self.stream.borrow().as_ref().is_some_and(|stream| {
+            stream.info.is_live
+                && stream::Site::from_url(&stream.info.page_url) == stream::Site::Twitch
+        });
+        if playing_twitch && self.pending_link.borrow().is_none() {
+            self.load_stream(None);
+        }
+    }
+
+    fn save_blocking(&self, key: &'static str, enabled: bool) {
+        if let Some(storage) = self.storage.get() {
+            storage.set_preference(key, if enabled { "1" } else { "0" }.to_owned());
+        }
+        self.show_blocking();
+    }
+
+    pub(crate) fn show_blocking(&self) {
+        if let Some(overlay) = self.overlay.get() {
+            overlay
+                .hud()
+                .set_blocking(self.skip_sponsors.get(), self.block_ads.get());
+        }
+    }
+
     pub(crate) fn start_intro(&self) {
         let Some(path) = find_intro_video() else {
             warn!("Laterna.mp4 intro video not found");

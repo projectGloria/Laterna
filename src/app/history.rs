@@ -309,7 +309,7 @@ impl App {
             .get(index)
             .map(|entry| entry.path.clone());
         if let Some(path) = path
-            && let Some(vid) = stream::youtube::extract_video_id(&path)
+            && let Some(vid) = stream::shared::cache_id(&path)
         {
             self.history_cache_sizes.borrow_mut().remove(&path);
             self.clear_cache_in_background(
@@ -346,7 +346,7 @@ impl App {
             }
             // The row goes at once; the total cache size follows once its files are gone.
             self.refresh_history(personal);
-            if let Some(vid) = stream::youtube::extract_video_id(&path) {
+            if let Some(vid) = stream::shared::cache_id(&path) {
                 self.clear_cache_in_background(
                     move || stream::disk_cache::clear_video_cache(&vid),
                     None,
@@ -508,7 +508,7 @@ pub(crate) fn spawn_loader(rows: Vec<LoadRow>, cache_sizes: bool) -> mpsc::Recei
             {
                 return;
             }
-            if cache_sizes && let Some(vid) = stream::youtube::extract_video_id(&row.path) {
+            if cache_sizes && let Some(vid) = stream::shared::cache_id(&row.path) {
                 let bytes = stream::disk_cache::video_cache_bytes(&vid);
                 let load = Load::CacheSize {
                     index: row.index,

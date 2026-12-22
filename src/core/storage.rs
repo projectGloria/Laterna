@@ -22,7 +22,7 @@ const RESUME_MIN_SECONDS: f64 = 5.0;
 /// Positions in the last 5% of a file, at most this long, count as finished.
 const FINISHED_MARGIN_MAX_SECONDS: f64 = 120.0;
 /// The schema version this build writes, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Lifetime channel points & watch time earned via Laterna for one channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +147,17 @@ enum Command {
     CachedImage {
         key: String,
         reply: Sender<Option<Option<CachedImage>>>,
+    },
+    /// Remembers the file of a finished download.
+    AddDownload {
+        page: String,
+        quality: String,
+        file: String,
+    },
+    /// The qualities and files of a page's video, newest first.
+    Downloads {
+        page: String,
+        reply: Sender<Option<Vec<(String, String)>>>,
     },
     SaveCachedImage {
         key: String,
@@ -346,6 +357,24 @@ impl Storage {
             height,
             rgba,
         });
+    }
+
+    pub fn add_download(&self, page: &str, quality: String, file: String) {
+        self.send(Command::AddDownload {
+            page: page.to_owned(),
+            quality,
+            file,
+        });
+    }
+
+    /// The qualities and files that were downloaded of a page's video, newest first. The files may
+    /// be gone by now.
+    pub fn downloads(&self, page: &str) -> Vec<(String, String)> {
+        self.ask(|reply| Command::Downloads {
+            page: page.to_owned(),
+            reply,
+        })
+        .unwrap_or_default()
     }
 
     /// Has the storage thread finish what was sent before, then close the database.
@@ -588,6 +617,21 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         db.pragma_update(None, "user_version", 6)?;
         info!("upgraded storage schema to version 6");
     }
+    if version < 7 {
+        db.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS downloads (
+                 page TEXT NOT NULL,
+                 quality TEXT NOT NULL,
+                 file TEXT NOT NULL,
+                 saved_at INTEGER NOT NULL,
+                 PRIMARY KEY (page, quality)
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 7;
+             COMMIT;",
+        )?;
+        info!("upgraded storage schema to version 7");
+    }
     Ok(())
 }
 
@@ -765,8 +809,31 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
             db.prepare_cached("UPDATE history SET is_personal = ?2 WHERE path = ?1")?
                 .execute(params![path, i64::from(personal)])?;
         }
+        Command::AddDownload {
+            page,
+            quality,
+            file,
+        } => {
+            db.prepare_cached(
+                "INSERT OR REPLACE INTO downloads (page, quality, file, saved_at)
+                 VALUES (?1, ?2, ?3, unixepoch())",
+            )?
+            .execute([&page, &quality, &file])?;
+        }
+        Command::Downloads { page, reply } => {
+            let copies = db
+                .prepare_cached(
+                    "SELECT quality, file FROM downloads WHERE page = ?1 ORDER BY saved_at DESC",
+                )?
+                .query_map([&page], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let _ = reply.send(Some(copies));
+        }
         Command::RemoveHistory { path } => {
             db.prepare_cached("DELETE FROM history WHERE path = ?1")?
+                .execute([&path])?;
+            // What is removed from the history leaves no trace here either.
+            db.prepare_cached("DELETE FROM downloads WHERE page = ?1")?
                 .execute([&path])?;
             if let Some(thumb) = history_thumb_path(&path) {
                 let _ = std::fs::remove_file(thumb);
@@ -1191,6 +1258,40 @@ mod tests {
                 value: Some("1".into()),
             },
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn remembers_downloads_until_removed_from_history() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        migrate(&db)?;
+        // A database from before.
+        db.execute_batch("DROP TABLE downloads; PRAGMA user_version = 6;")?;
+        migrate(&db)?;
+        let copies = |page: &str| {
+            let (reply, answer) = bounded(1);
+            let page = page.to_owned();
+            execute(&db, Command::Downloads { page, reply })?;
+            Ok::<_, rusqlite::Error>(answer.try_recv().ok().flatten().unwrap_or_default())
+        };
+        let add = |quality: &str, file: &str| {
+            execute(
+                &db,
+                Command::AddDownload {
+                    page: "a".into(),
+                    quality: quality.into(),
+                    file: file.into(),
+                },
+            )
+        };
+        add("best", "old.mkv")?;
+        add("best", "new.mkv")?;
+        add("audio", "a.m4a")?;
+        assert_eq!(copies("a")?.len(), 2);
+        assert!(copies("a")?.contains(&("best".into(), "new.mkv".into())));
+        assert!(copies("b")?.is_empty());
+        execute(&db, Command::RemoveHistory { path: "a".into() })?;
+        assert!(copies("a")?.is_empty());
         Ok(())
     }
 

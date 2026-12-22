@@ -10,8 +10,12 @@ use std::rc::Rc;
 use tracing::{debug, error, info, warn};
 
 use super::keys::KeyChord;
+use super::tray;
+use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Foundation::HGLOBAL;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
@@ -23,13 +27,17 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -47,7 +55,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DragAcceptFiles,
-    DragFinish, DragQueryFileW, HDROP, SHAppBarMessage,
+    DragFinish, DragQueryFileW, FOLDERID_Downloads, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    FileOpenDialog, HDROP, IFileOpenDialog, KF_FLAG_DEFAULT, SHAppBarMessage, SHGetKnownFolderPath,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, PWSTR, Result, w};
@@ -68,6 +78,10 @@ const WM_APP_THUMBNAIL: u32 = WM_APP + 7;
 const WM_APP_AUTH: u32 = WM_APP + 8;
 /// A channel points auto-claim event arrived.
 const WM_APP_POINTS: u32 = WM_APP + 9;
+/// Something happened to the tray icon.
+const WM_APP_TRAY: u32 = WM_APP + 10;
+/// `wparam` is an [`Answer`].
+const WM_APP_QUIT_ANSWER: u32 = WM_APP + 11;
 
 const HOST_CLASS: PCWSTR = w!("NativePlayerHost");
 const VIDEO_CLASS: PCWSTR = w!("NativePlayerVideoChild");
@@ -96,6 +110,14 @@ pub enum InputMode {
     TextInput,
 }
 
+/// The answer to whether to quit while something is being downloaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Stay,
+    Tray,
+    Quit,
+}
+
 /// What the host window reports to the application.
 pub enum HostEvent {
     TogglePause,
@@ -105,9 +127,16 @@ pub enum HostEvent {
     OpenFile(String),
     /// A thumbnail image picked asynchronously via `WindowAction::PickImageFile`.
     ImagePicked(String),
+    /// A folder for downloads, picked via `WindowAction::PickDownloadFolder`.
+    DownloadFolderPicked(String),
     /// A move requested through [`request_move`] is over.
     MoveFinished,
     CloseRequested,
+    QuitAnswered(Answer),
+    /// The tray icon was clicked.
+    TrayOpened,
+    /// The taskbar has lost the tray icon.
+    TrayLost,
     PlayerEvent,
     MpvDestroyed,
     /// Plugins have requests waiting.
@@ -122,6 +151,11 @@ pub enum HostEvent {
     PointsOutcome,
     /// Ctrl+V.
     Paste,
+    CopyLink,
+    /// Ctrl+D.
+    Download,
+    /// Ctrl+J.
+    ToggleDownloads,
     /// Ctrl+H.
     ToggleHistory,
     /// Ctrl+F.
@@ -150,8 +184,11 @@ pub enum HostEvent {
         key: KeyChord,
         repeat: bool,
     },
-    /// Added to the volume.
-    AdjustVolume(f64),
+    /// Added to the volume. It goes beyond 100 only with a new press.
+    AdjustVolume {
+        change: f64,
+        may_boost: bool,
+    },
     ToggleMute,
     /// Playback speed multiplier.
     SetSpeed(f64),
@@ -178,6 +215,7 @@ pub enum WindowAction {
     ToggleMaximize,
     OpenFile,
     PickImageFile,
+    PickDownloadFolder,
 }
 
 impl WindowAction {
@@ -189,6 +227,7 @@ impl WindowAction {
             Self::ToggleMaximize,
             Self::OpenFile,
             Self::PickImageFile,
+            Self::PickDownloadFolder,
         ]
         .into_iter()
         .find(|action| *action as usize == wparam.0)
@@ -790,6 +829,56 @@ pub fn request_close(host: HWND) {
     post(host, WM_CLOSE);
 }
 
+/// [`HostEvent::QuitAnswered`] follows.
+pub fn answer_quit(host: HWND, answer: Answer) {
+    // SAFETY: a stale handle is reported as an error.
+    let posted = unsafe {
+        PostMessageW(
+            Some(host),
+            WM_APP_QUIT_ANSWER,
+            WPARAM(answer as usize),
+            LPARAM(0),
+        )
+    };
+    if let Err(err) = posted {
+        error!(%err, ?answer, "PostMessageW failed");
+    }
+}
+
+pub fn add_tray_icon(host: HWND, tip: &str) -> bool {
+    tray::add(host, WM_APP_TRAY, tip)
+}
+
+pub fn unminimize(host: HWND) {
+    // SAFETY: a stale handle makes the calls fail.
+    unsafe {
+        if IsIconic(host).as_bool() {
+            let _ = ShowWindow(host, SW_RESTORE);
+        }
+    }
+}
+
+/// Hides the window and its overlay, or shows them again as they were, in front.
+pub fn set_hidden(host: HWND, hidden: bool) {
+    let overlay = host_state(host).and_then(|state| state.overlay.get());
+    // SAFETY: a stale handle makes the calls fail.
+    unsafe {
+        // The host first when showing: the overlay is placed over it.
+        if !hidden {
+            let _ = ShowWindow(host, SW_SHOW);
+            sync_overlay(host);
+        }
+        if let Some(overlay) = overlay {
+            let _ = ShowWindow(overlay, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+        }
+        if hidden {
+            let _ = ShowWindow(host, SW_HIDE);
+        } else if !SetForegroundWindow(host).as_bool() {
+            debug!("SetForegroundWindow was refused");
+        }
+    }
+}
+
 fn post(hwnd: HWND, message: u32) {
     // SAFETY: a stale handle is reported as an error.
     if let Err(err) = unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) } {
@@ -1049,6 +1138,27 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             (state.handler)(hwnd, HostEvent::CloseRequested);
             Some(LRESULT(0))
         }
+        WM_APP_TRAY => {
+            match tray::click(hwnd, wparam, lparam) {
+                Some(tray::Click::Open) => (state.handler)(hwnd, HostEvent::TrayOpened),
+                Some(tray::Click::Quit) => {
+                    (state.handler)(hwnd, HostEvent::QuitAnswered(Answer::Quit));
+                }
+                None => {}
+            }
+            Some(LRESULT(0))
+        }
+        WM_APP_QUIT_ANSWER => {
+            let answer = [Answer::Stay, Answer::Tray, Answer::Quit]
+                .into_iter()
+                .find(|answer| *answer as usize == wparam.0)?;
+            (state.handler)(hwnd, HostEvent::QuitAnswered(answer));
+            Some(LRESULT(0))
+        }
+        _ if message == tray::taskbar_created() => {
+            (state.handler)(hwnd, HostEvent::TrayLost);
+            None
+        }
         WM_APP_PLAYER_EVENT => {
             (state.handler)(hwnd, HostEvent::PlayerEvent);
             Some(LRESULT(0))
@@ -1204,6 +1314,9 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
     }
     let event = match action {
         Paste => HostEvent::Paste,
+        CopyLink => HostEvent::CopyLink,
+        Download => HostEvent::Download,
+        Downloads => HostEvent::ToggleDownloads,
         History => HostEvent::ToggleHistory,
         Search => HostEvent::ToggleSearch,
         ChannelVideos => HostEvent::ToggleChannelVideos,
@@ -1213,8 +1326,14 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
         Options => HostEvent::ToggleOptions,
         PlayPause => HostEvent::TogglePause,
         Quit => HostEvent::CloseRequested,
-        VolumeUp => HostEvent::AdjustVolume(config.volume_step),
-        VolumeDown => HostEvent::AdjustVolume(-config.volume_step),
+        VolumeUp => HostEvent::AdjustVolume {
+            change: config.volume_step,
+            may_boost: !repeated,
+        },
+        VolumeDown => HostEvent::AdjustVolume {
+            change: -config.volume_step,
+            may_boost: false,
+        },
         Mute => HostEvent::ToggleMute,
         SeekBackward => HostEvent::SeekRelative(-config.seek_step),
         SeekForward => HostEvent::SeekRelative(config.seek_step),
@@ -1293,6 +1412,11 @@ fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
                 (state.handler)(hwnd, HostEvent::ImagePicked(path));
             }
         }
+        WindowAction::PickDownloadFolder => {
+            if let Some(path) = pick_folder(hwnd, state) {
+                (state.handler)(hwnd, HostEvent::DownloadFolderPicked(path));
+            }
+        }
     }
 }
 
@@ -1307,6 +1431,117 @@ fn pick_with_filter(
     filter: PCWSTR,
     title: PCWSTR,
 ) -> Option<String> {
+    run_dialog(state, || {
+        let mut buffer = vec![0u16; 32 * 1024];
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: hwnd,
+            lpstrFilter: filter,
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: title,
+            Flags: OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_HIDEREADONLY
+                | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        // SAFETY: `dialog` and the buffer it points to live through the call, which runs a modal
+        // loop; no state is borrowed mutably meanwhile.
+        let picked = unsafe { GetOpenFileNameW(&mut dialog) }.as_bool();
+        let failure = if picked {
+            None
+        } else {
+            // SAFETY: no preconditions.
+            Some(unsafe { CommDlgExtendedError() })
+        };
+
+        match failure {
+            None => {
+                let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+                Some(String::from_utf16_lossy(&buffer[..length]))
+            }
+            Some(code) if code.0 == 0 => None,
+            Some(code) => {
+                error!("the file dialog failed: 0x{:x}", code.0);
+                None
+            }
+        }
+    })
+}
+
+/// Lets the user choose a folder. `None` if that was cancelled.
+fn pick_folder(hwnd: HWND, state: &HostState) -> Option<String> {
+    run_dialog(state, || {
+        // SAFETY: COM is initialized while this runs. `Show` runs a modal loop, during which no
+        // state is borrowed mutably. The name is freed once, after its last use.
+        let picked = unsafe {
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .and_then(|dialog| {
+                    dialog
+                        .SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+                    dialog.SetTitle(w!("Choose Download Folder"))?;
+                    dialog.Show(Some(hwnd))?;
+                    let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    Ok(take_com_string(name))
+                })
+        };
+        match picked {
+            Ok(path) => path,
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => None,
+            Err(err) => {
+                error!(%err, "the folder dialog failed");
+                None
+            }
+        }
+    })
+}
+
+/// Reads a string that COM allocated, and frees it.
+///
+/// # Safety
+/// `text` must be a NUL-terminated string from the COM allocator that nothing else frees.
+unsafe fn take_com_string(text: PWSTR) -> Option<String> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let string = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast_const().cast()));
+        string
+    }
+}
+
+/// The user's Downloads folder, wherever they moved it.
+pub fn downloads_folder() -> Option<std::path::PathBuf> {
+    // SAFETY: the returned string is ours to free, which happens once.
+    let path = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+            .map(|path| take_com_string(path))
+    };
+    path.inspect_err(|err| warn!(%err, "could not find the Downloads folder"))
+        .ok()
+        .flatten()
+        .map(Into::into)
+}
+
+/// Opens Explorer with `file` selected, or `folder` if the file is unknown or gone.
+pub fn show_in_folder(file: Option<&std::path::Path>, folder: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let mut explorer = std::process::Command::new("explorer.exe");
+    match file.filter(|file| file.is_file()) {
+        // Explorer parses its command line itself: only the path may be quoted. Paths can't
+        // contain quotes.
+        Some(file) => explorer.raw_arg(format!("/select,\"{}\"", file.display())),
+        None => explorer.arg(folder),
+    };
+    if let Err(err) = explorer.spawn() {
+        warn!(%err, "could not open Explorer");
+    }
+}
+
+/// Runs one of the system's modal dialogs with COM initialized, unless one is open already.
+fn run_dialog<T>(state: &HostState, dialog: impl FnOnce() -> Option<T>) -> Option<T> {
     if state.dialog_open.replace(true) {
         return None;
     }
@@ -1323,31 +1558,7 @@ fn pick_with_filter(
     // SAFETY: balanced by CoUninitialize below when it succeeded.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
 
-    let mut buffer = vec![0u16; 32 * 1024];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: filter,
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buffer.as_mut_ptr()),
-        nMaxFile: buffer.len() as u32,
-        lpstrTitle: title,
-        Flags: OFN_EXPLORER
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_HIDEREADONLY
-            | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    // SAFETY: `dialog` and the buffer it points to live through the call, which runs a modal
-    // loop; no state is borrowed mutably meanwhile.
-    let picked = unsafe { GetOpenFileNameW(&mut dialog) }.as_bool();
-    let failure = if picked {
-        None
-    } else {
-        // SAFETY: no preconditions.
-        Some(unsafe { CommDlgExtendedError() })
-    };
+    let picked = dialog();
 
     if com.is_ok() {
         // SAFETY: balances the CoInitializeEx above.
@@ -1360,18 +1571,7 @@ fn pick_with_filter(
         }
     }
     state.dialog_open.set(false);
-
-    match failure {
-        None => {
-            let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-            Some(String::from_utf16_lossy(&buffer[..length]))
-        }
-        Some(code) if code.0 == 0 => None,
-        Some(code) => {
-            error!("the file dialog failed: 0x{:x}", code.0);
-            None
-        }
-    }
+    picked
 }
 
 /// The first dropped file. Always releases the drop handle.
@@ -1420,21 +1620,60 @@ pub enum Clipboard {
     Text(String),
 }
 
+/// Opens the clipboard, trying again if another program has it open just now. The caller closes it.
+fn open_clipboard(host: HWND) -> bool {
+    // SAFETY: `host` is ours.
+    let open = || unsafe { OpenClipboard(Some(host)) };
+    let mut opened = open();
+    for _ in 0..2 {
+        if opened.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        opened = open();
+    }
+    opened
+        .inspect_err(|err| warn!(%err, "could not open the clipboard"))
+        .is_ok()
+}
+
+/// Replaces what the clipboard holds. Returns whether that worked.
+pub fn set_clipboard_text(host: HWND, text: &str) -> bool {
+    if !open_clipboard(host) {
+        return false;
+    }
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the clipboard is open for `host`. The block is as large as `units`, and unlocked
+    // before the clipboard takes it over. If it doesn't, the few bytes are leaked, no more.
+    let result = unsafe {
+        EmptyClipboard()
+            .and_then(|()| GlobalAlloc(GMEM_MOVEABLE, units.len() * size_of::<u16>()))
+            .and_then(|memory| {
+                let data = GlobalLock(memory).cast::<u16>();
+                if data.is_null() {
+                    return Err(windows::core::Error::from_thread());
+                }
+                data.copy_from_nonoverlapping(units.as_ptr(), units.len());
+                // Returns false once the lock count is zero, which isn't an error.
+                let _ = GlobalUnlock(memory);
+                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)))
+            })
+    };
+    // SAFETY: opened above.
+    if let Err(err) = unsafe { CloseClipboard() } {
+        warn!(%err, "could not close the clipboard");
+    }
+    result
+        .inspect_err(|err| warn!(%err, "could not write to the clipboard"))
+        .is_ok()
+}
+
 /// Reads the clipboard. `None` if it holds neither files nor text, or can't be opened.
 pub fn clipboard(host: HWND) -> Option<Clipboard> {
     // SAFETY: the clipboard is opened for `host`, which is ours, and closed before returning.
     // Handles from GetClipboardData belong to the clipboard and are only read while it is open.
     unsafe {
-        let mut opened = OpenClipboard(Some(host));
-        for _ in 0..2 {
-            if opened.is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            opened = OpenClipboard(Some(host));
-        }
-        if let Err(err) = opened {
-            warn!(%err, "could not open the clipboard");
+        if !open_clipboard(host) {
             return None;
         }
         let contents = if IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok() {
@@ -1926,6 +2165,78 @@ fn scale(dip: i32, dpi: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs in a window station of its own, whose clipboard isn't the user's.
+    #[test]
+    fn clipboard_text_round_trip() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowStationW(
+                name: *const u16,
+                flags: u32,
+                access: u32,
+                security: *const c_void,
+            ) -> *mut c_void;
+            fn GetProcessWindowStation() -> *mut c_void;
+            fn SetProcessWindowStation(station: *mut c_void) -> i32;
+            fn CreateDesktopW(
+                name: *const u16,
+                device: *const u16,
+                mode: *const c_void,
+                flags: u32,
+                access: u32,
+                security: *const c_void,
+            ) -> *mut c_void;
+            fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        }
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let link = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&n=ü";
+        // SAFETY: all pointers are null or NUL-terminated strings, and the window is used and
+        // destroyed on this thread. The process gets its window station back.
+        let copied = unsafe {
+            let original = GetProcessWindowStation();
+            let station = CreateWindowStationW(std::ptr::null(), 0, GENERIC_ALL, std::ptr::null());
+            assert!(!station.is_null());
+            assert_ne!(SetProcessWindowStation(station), 0);
+            let desktop = CreateDesktopW(
+                w!("LaternaTest").0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                GENERIC_ALL,
+                std::ptr::null(),
+            );
+            let entered = !desktop.is_null() && SetThreadDesktop(desktop) != 0;
+            let window = entered.then(|| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            let copied = window.and_then(|window| window.ok()).map(|window| {
+                let copied = set_clipboard_text(window, link);
+                let read = clipboard(window);
+                let _ = DestroyWindow(window);
+                (copied, read)
+            });
+            SetProcessWindowStation(original);
+            copied
+        };
+        assert!(
+            matches!(&copied, Some((true, Some(Clipboard::Text(text)))) if text == link),
+            "{copied:?}"
+        );
+    }
 
     const WINDOW: RECT = RECT {
         left: -100,

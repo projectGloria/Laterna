@@ -35,6 +35,7 @@ pub const MPV_EVENT_COMMAND_REPLY: MpvEventId = 5;
 pub const MPV_EVENT_END_FILE: MpvEventId = 7;
 pub const MPV_EVENT_FILE_LOADED: MpvEventId = 8;
 pub const MPV_EVENT_VIDEO_RECONFIG: MpvEventId = 17;
+pub const MPV_EVENT_AUDIO_RECONFIG: MpvEventId = 18;
 pub const MPV_EVENT_PLAYBACK_RESTART: MpvEventId = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: MpvEventId = 22;
 pub const MPV_EVENT_QUEUE_OVERFLOW: MpvEventId = 24;

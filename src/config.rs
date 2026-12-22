@@ -16,6 +16,9 @@ const DEFAULT_TEXT: &str = include_str!("../Laterna.cfg");
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shortcut {
     Paste,
+    CopyLink,
+    Download,
+    Downloads,
     History,
     Search,
     ChannelVideos,
@@ -106,8 +109,12 @@ pub fn startup_preference(storage: &Storage, key: &'static str) -> Option<String
     value
         .and_then(|value| match (key, value) {
             ("mute", Value::Boolean(value)) => Some(if *value { "yes" } else { "no" }.into()),
-            ("enable_intro" | "auto_claim_points", Value::Boolean(value)) => {
-                Some(if *value { "1" } else { "0" }.into())
+            (
+                "enable_intro" | "auto_claim_points" | "skip_sponsors" | "block_ads",
+                Value::Boolean(value),
+            ) => Some(if *value { "1" } else { "0" }.into()),
+            ("download_dir", Value::String(value)) if !value.trim().is_empty() => {
+                Some(value.clone())
             }
             ("volume", value) => number(value)
                 .filter(|value| (0.0..=100.0).contains(value))
@@ -346,6 +353,9 @@ fn shortcut_action(name: &str, menu: bool) -> Option<Shortcut> {
     }
     Some(match name {
         "paste" => Paste,
+        "copy_link" => CopyLink,
+        "download" => Download,
+        "downloads" => Downloads,
         "watch_history" => History,
         "search" => Search,
         "channel_videos" => ChannelVideos,
@@ -394,7 +404,9 @@ mod tests {
             Vec::new(),
         );
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
-        assert_eq!(config.keys.len(), 45);
+        assert_eq!(config.keys.len(), 48);
+        assert_eq!(config.shortcut(chord("Ctrl+C")), Some(Shortcut::CopyLink));
+        assert_eq!(config.shortcut(chord("C")), Some(Shortcut::SubtitleEarlier));
         assert_eq!(
             config.shortcut(chord("Ctrl+Y")),
             Some(Shortcut::YouTubeChannels)
