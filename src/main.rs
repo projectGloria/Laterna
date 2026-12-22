@@ -217,6 +217,14 @@ fn run(api: MpvApi) -> ExitCode {
     // Weak, because the app owns the overlay.
     let weak = Rc::downgrade(&app);
     let callbacks = Callbacks {
+        created: {
+            let app = Rc::downgrade(&app);
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.release_held();
+                }
+            })
+        },
         send: {
             let app = weak.clone();
             Box::new(move |command| {
@@ -668,6 +676,7 @@ fn run(api: MpvApi) -> ExitCode {
         }
         Err(err) => error!(%err, "could not start the points watcher thread"),
     }
+    app.hold_player_until_overlay_ready();
     if let Some(target) = file_argument() {
         app.open(target);
     } else if app.intro_enabled.get() {
@@ -800,6 +809,9 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<RECT> {
 #[derive(Default)]
 struct App {
     player: OnceCell<PlayerClient>,
+    /// Commands kept back while the overlay starts up. See
+    /// [`App::hold_player_until_overlay_ready`].
+    held: RefCell<Option<Vec<PlayerCommand>>>,
     overlay: OnceCell<Overlay>,
     storage: OnceCell<Storage>,
     plugins: OnceCell<PluginHost>,
@@ -1106,8 +1118,35 @@ impl App {
         }
     }
 
+    /// Keeps player commands back until the overlay has its GPU device.
+    ///
+    /// mpv creates its own device on another thread as soon as it has video. Intel's driver isn't
+    /// safe against that: when it happens while the overlay is still trying out the GPUs, the
+    /// process can crash in `ControlLib.dll`.
+    fn hold_player_until_overlay_ready(self: &Rc<Self>) {
+        self.held.replace(Some(Vec::new()));
+        // In case the overlay never says so: a video without controls is better than none.
+        let app = Rc::downgrade(self);
+        slint::Timer::single_shot(Duration::from_secs(3), move || {
+            if let Some(app) = app.upgrade() {
+                app.release_held();
+            }
+        });
+    }
+
+    fn release_held(&self) {
+        let held = self.held.take();
+        for command in held.into_iter().flatten() {
+            self.send(command);
+        }
+    }
+
     fn send(&self, command: PlayerCommand) {
         if self.closing.get() {
+            return;
+        }
+        if let Some(held) = self.held.borrow_mut().as_mut() {
+            held.push(command);
             return;
         }
         if !self.player.get().is_some_and(|player| player.send(command)) {
@@ -1513,7 +1552,12 @@ impl App {
 
     fn update_awake(&self, playback: Playback) {
         self.playback.set(playback);
-        let awake = playback.awake();
+        // The looping intro is only a backdrop: it must not keep the display on.
+        let awake = if self.intro_active.get() {
+            Awake::Nothing
+        } else {
+            playback.awake()
+        };
         if self.awake.replace(Some(awake)) != Some(awake) {
             info!("staying awake for playback: {awake:?}");
             win32::keep_awake(awake);

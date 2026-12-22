@@ -24,6 +24,8 @@ use crate::platform::{overlay as platform, win32};
 
 /// What the overlay's controls do beyond the window itself.
 pub struct Callbacks {
+    /// Called once the overlay has its window and GPU device, or failed to get them.
+    pub created: Box<dyn FnOnce()>,
     /// Controls the player.
     pub send: Box<dyn Fn(PlayerCommand)>,
     /// Gets the index of a plugin's button.
@@ -120,6 +122,7 @@ impl Overlay {
     /// runs.
     pub fn create(host: HWND, callbacks: Callbacks) -> Result<Self, PlatformError> {
         let Callbacks {
+            created,
             send,
             plugin_click,
             menu_pick,
@@ -345,7 +348,7 @@ impl Overlay {
         });
         let hud = Hud::create(&component, send);
         hud.set_window_mode(win32::window_mode(host));
-        attach_when_created(&component, host)?;
+        attach_when_created(&component, host, created)?;
         component.show()?;
         Ok(Self { component, hud })
     }
@@ -395,7 +398,12 @@ fn request_moves(component: &OverlayWindow, host: HWND) {
     });
 }
 
-fn attach_when_created(component: &OverlayWindow, host: HWND) -> Result<(), PlatformError> {
+/// Slint creates the GPU device along with the window, so both exist when `created` is called.
+fn attach_when_created(
+    component: &OverlayWindow,
+    host: HWND,
+    created: Box<dyn FnOnce()>,
+) -> Result<(), PlatformError> {
     let window = component.as_weak();
     slint::spawn_local(async move {
         let Some(component) = window.upgrade() else {
@@ -405,6 +413,7 @@ fn attach_when_created(component: &OverlayWindow, host: HWND) -> Result<(), Plat
             Ok(window) => attach(&window, host),
             Err(err) => error!(%err, "the overlay window wasn't created"),
         }
+        created();
     })
     .map_err(|err| PlatformError::Other(err.to_string()))?;
     Ok(())

@@ -792,7 +792,8 @@ fn serve_pass(
             } else {
                 "video/mp4"
             };
-            segment_cache_put(url, Arc::from(bytes.as_slice()), mime.to_owned());
+            let bytes: Arc<[u8]> = bytes.into();
+            segment_cache_put(url, bytes.clone(), mime.to_owned());
             write!(
                 conn,
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -803,20 +804,21 @@ fn serve_pass(
         }
         if let Some((body, mime)) = take_opening(url) {
             segment_cache_put(url, body.clone(), mime.to_string());
-            if let Some(dk) = disk_key {
-                super::disk_cache::write_segment(&dk.video_id, &dk.key, &body);
-                if let Some((s, e)) = dk.time_range {
-                    super::disk_cache::record_time_range(&dk.video_id, s, e);
-                }
-            }
             let mime = sanitize_header_val(&mime);
             write!(
                 conn,
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )?;
-            conn.write_all(&body)?;
-            return conn.flush();
+            let sent = conn.write_all(&body).and_then(|()| conn.flush());
+            // Playback is waiting for this segment, so the disk comes after it.
+            if let Some(dk) = disk_key {
+                super::disk_cache::write_segment(&dk.video_id, &dk.key, &body);
+                if let Some((s, e)) = dk.time_range {
+                    super::disk_cache::record_time_range(&dk.video_id, s, e);
+                }
+            }
+            return sent;
         }
     }
 

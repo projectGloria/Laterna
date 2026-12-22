@@ -78,6 +78,7 @@ pub struct Config {
     pub speeds: [f64; 3],
     /// mpv's `fast` profile: cheaper scaling, for a GPU that is busy or weak.
     pub fast_render: bool,
+    pub quality_render: bool,
 }
 
 pub fn get() -> &'static Config {
@@ -200,16 +201,19 @@ impl Config {
                 }
             },
         };
-        let fast_render = match values.get("playback").and_then(|v| v.get("fast_render")) {
+        let mut switch = |name| match values.get("playback").and_then(|v| v.get(name)) {
             None => false,
             Some(Value::Boolean(value)) => *value,
             Some(_) => {
-                warnings.push("Invalid playback setting fast_render in Laterna.cfg".into());
+                warnings.push(format!("Invalid playback setting {name} in Laterna.cfg"));
                 false
             }
         };
+        let fast_render = switch("fast_render");
+        let quality_render = switch("quality_render");
         Self {
             fast_render,
+            quality_render,
             values,
             keys,
             menu_keys,
@@ -420,11 +424,16 @@ mod tests {
             volume_step = 3
             repeat = "playlist"
             fast_render = true
+            quality_render = "yes"
         "#
         .parse()
         .unwrap_or_else(|err| panic!("{err}"));
         let config = Config::from_values(values, Vec::new());
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert_eq!(
+            config.warnings,
+            ["Invalid playback setting quality_render in Laterna.cfg"]
+        );
+        assert!(!config.quality_render);
         assert_eq!(config.shortcut(chord("K")), Some(Shortcut::PlayPause));
         assert_eq!(
             config.shortcut(chord("Ctrl+Space")),

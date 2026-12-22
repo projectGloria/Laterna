@@ -36,7 +36,9 @@ const FAILED_TIMEOUT: Duration = Duration::from_millis(3500);
 const INDICATOR_DURATION: Duration = Duration::from_millis(600);
 /// Frame interval (~60 fps) for the centered indicator animation.
 const INDICATOR_FRAME: Duration = Duration::from_millis(16);
-/// What one notch of the mouse wheel changes the volume by.
+/// How often the slow badge pulses are redrawn. Each step repaints the overlay above the video,
+/// and connecting can take minutes.
+const PULSE_FRAME: Duration = Duration::from_millis(66);
 /// Slint's distance for one notch.
 const NOTCH: f32 = 60.0;
 
@@ -593,10 +595,8 @@ impl Hud {
                 let started = Instant::now();
                 let weak = self.component.clone();
                 let timer = Rc::downgrade(&self.connecting_pulse_timer);
-                self.connecting_pulse_timer.start(
-                    TimerMode::Repeated,
-                    Duration::from_millis(33),
-                    move || {
+                self.connecting_pulse_timer
+                    .start(TimerMode::Repeated, PULSE_FRAME, move || {
                         let Some(component) = weak.upgrade() else {
                             if let Some(t) = timer.upgrade() {
                                 t.stop();
@@ -605,8 +605,7 @@ impl Hud {
                         };
                         let pulse = 0.615 + 0.335 * (started.elapsed().as_secs_f32() * 3.8).cos();
                         component.set_connecting_pulse(pulse);
-                    },
-                );
+                    });
             }
         } else {
             self.connecting_pulse_timer.stop();
@@ -657,7 +656,10 @@ impl Hud {
                     0.0
                 };
                 component.set_badge_reveal_progress(progress);
-                component.set_badge_pulse(pulse);
+                // Only the full badges show the pulse; the others need no repaint for it.
+                if !component.get_badges_minimal() {
+                    component.set_badge_pulse(pulse);
+                }
             });
     }
 

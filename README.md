@@ -57,7 +57,7 @@ flowchart LR
 
 ### Installer (Windows)
 
-Download `Laterna_0.9.10_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
+Download `Laterna_0.9.12_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll` and `yt-dlp.exe`, so local playback works out of the box without an internet connection.
 
 ### Build from source
 
@@ -97,7 +97,7 @@ Drop an `.srt` file onto Laterna while a video is open to load and select it as 
 The installer places [Laterna.cfg](Laterna.cfg) next to `laterna.exe`. Laterna reads it on startup and creates a default copy if it is missing. Edit the file in a text editor and restart Laterna to apply changes.
 
 - `[preferences]` contains startup overrides for the options Laterna normally remembers. Leave an option commented out to use your saved value.
-- `[playback]` controls the initial playback settings, seek and volume increments, speed presets, and subtitle delay step. `fast_render = true` switches to cheaper video scaling (mpv's `fast` profile) for busy or weak GPUs.
+- `[playback]` controls the initial playback settings, seek and volume increments, speed presets, and subtitle delay step. By default video scaling is balanced so that integrated GPUs keep up with 4K at 60 fps; `quality_render = true` uses mpv's heavier defaults on strong GPUs, and `fast_render = true` (which wins if both are set) uses mpv's `fast` profile on very weak ones.
 - `[keys]` and `[menu_keys]` list the built-in shortcuts. Use commas for alternate keys and an empty string to disable a shortcut. Invalid or duplicate shortcuts restore the defaults for that section.
 - `[environment]` configures diagnostics and custom paths. An environment variable takes precedence over the corresponding file entry.
 

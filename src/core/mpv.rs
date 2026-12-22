@@ -521,6 +521,8 @@ struct Mpv<'a> {
     cache_ranges_sent: Cell<Option<Instant>>,
     is_network_stream: Cell<bool>,
     is_live_stream: Cell<bool>,
+    /// mpv's `demuxer-via-network` for the loaded file.
+    via_network: Cell<bool>,
     /// Path of the launch intro clip, so it is never recorded to Watch History even if another
     /// file is queued while the intro is loading.
     intro_path: RefCell<Option<String>>,
@@ -599,6 +601,7 @@ impl<'a> Mpv<'a> {
             cache_ranges_sent: Cell::new(None),
             is_network_stream: Cell::new(false),
             is_live_stream: Cell::new(false),
+            via_network: Cell::new(false),
             intro_path: RefCell::new(None),
             pending_load: Cell::new(false),
             pending_replace_ends: Cell::new(0),
@@ -684,9 +687,31 @@ impl<'a> Mpv<'a> {
             // Already logged at ERROR; startup continues without the option.
             let _ = self.set_option(name, value);
         }
-        if crate::config::get().fast_render {
+        let config = crate::config::get();
+        if config.fast_render {
             info!("fast_render: using mpv's fast profile");
             let _ = self.set_option(c"profile", c"fast");
+        } else if config.quality_render {
+            info!("quality_render: using mpv's own scaling defaults");
+        } else {
+            // mpv's defaults add several full-size GPU passes to every frame, which an integrated
+            // GPU can't keep up with in 4K at 60 fps. These settings let it decode, scale and
+            // dither in one pass. Upscaling the picture keeps mpv's sharper filter.
+            for (name, value) in [
+                (c"cscale", c"bilinear"),
+                (c"dscale", c"bilinear"),
+                (c"correct-downscaling", c"no"),
+                (c"linear-downscaling", c"no"),
+            ] {
+                let _ = self.set_option(name, value);
+            }
+        }
+        // libmpv keeps no shader cache unless told where, and would compile them at every start.
+        if let Some(dir) = shader_cache_dir()
+            && let Some(dir) = dir.to_str()
+            && let Ok(dir) = CString::new(dir)
+        {
+            let _ = self.set_option(c"gpu-shader-cache-dir", &dir);
         }
         let forward_secs = crate::config::startup_preference(&self.storage, BUFFER_FORWARD_KEY)
             .and_then(|v| v.parse::<u32>().ok())
@@ -720,7 +745,6 @@ impl<'a> Mpv<'a> {
         {
             let _ = self.set_option(c"demuxer-cache-dir", &c_cache);
         }
-        let config = crate::config::get();
         if let Ok(speed) = CString::new(config.initial_speed.to_string()) {
             let _ = self.set_option(c"speed", &speed);
         }
@@ -1161,8 +1185,15 @@ impl<'a> Mpv<'a> {
         };
         let mut files: Vec<std::path::PathBuf> = entries
             .filter_map(|entry| entry.ok())
+            // The name first, and the type as the listing already gave it: asking the disk about
+            // every file takes long in a big or remote folder. Only links have to be followed.
+            .filter(|entry| is_media_file(std::path::Path::new(&entry.file_name())))
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| {
+                    kind.is_file() || (kind.is_symlink() && entry.path().is_file())
+                })
+            })
             .map(|entry| entry.path())
-            .filter(|p| p.is_file() && is_media_file(p))
             .collect();
         if files.len() <= 1 {
             self.events.send(PlayerEvent::HasPlaylist(false));
@@ -1384,8 +1415,8 @@ impl<'a> Mpv<'a> {
     }
 
     fn on_cache_duration(&self, duration: Option<f64>) {
-        let network = self.get_flag(c"demuxer-via-network") == Some(true);
-        if !network {
+        // Read once per file: asking mpv takes its playback lock, and this runs many times a second.
+        if !self.via_network.get() {
             if self.cache_sent.replace(None).is_some() {
                 self.events.send(PlayerEvent::CacheDuration(None));
             }
@@ -1522,6 +1553,8 @@ impl<'a> Mpv<'a> {
                 let count = self.get_int(c"playlist-count").unwrap_or(0);
                 self.events.send(PlayerEvent::HasPlaylist(count > 1));
                 self.cache_sent.set(None);
+                self.via_network
+                    .set(self.get_flag(c"demuxer-via-network") == Some(true));
                 self.on_cache_duration(self.get_double(c"demuxer-cache-duration"));
                 if let Some(position) = self.resuming.take() {
                     self.events.send(PlayerEvent::Resumed(position));
@@ -1535,6 +1568,7 @@ impl<'a> Mpv<'a> {
                 self.save_progress_ended(reason == ffi::MPV_END_FILE_REASON_EOF);
                 self.current.replace(None);
                 self.file_loaded.set(false);
+                self.via_network.set(false);
                 self.seeking_since.set(None);
                 self.seek_target.set(None);
                 self.cache_sent.set(None);
@@ -1608,23 +1642,23 @@ impl<'a> Mpv<'a> {
                 self.cache_time.set(time.unwrap_or(0.0));
             }
             Event::CacheState { ranges } => {
-                *self.cache_ranges.borrow_mut() = ranges.clone();
                 if self.is_network_stream.get() {
                     let merged = if self.is_live_stream.get() {
                         merge_cache_ranges(&[], &ranges)
                     } else {
                         merge_cache_ranges(&self.cached_ranges_union.borrow(), &ranges)
                     };
-                    *self.cached_ranges_union.borrow_mut() = merged.clone();
                     let due = self
                         .cache_ranges_sent
                         .get()
                         .is_none_or(|sent| sent.elapsed() >= CACHE_INTERVAL);
                     if due {
                         self.cache_ranges_sent.set(Some(Instant::now()));
-                        self.events.send(PlayerEvent::CacheRanges(merged));
+                        self.events.send(PlayerEvent::CacheRanges(merged.clone()));
                     }
+                    self.cached_ranges_union.replace(merged);
                 }
+                self.cache_ranges.replace(ranges);
             }
             Event::Property(event) => {
                 let paused = match &event {
@@ -1778,7 +1812,6 @@ fn playlist_window(len: usize, index: usize, limit: usize) -> (std::ops::Range<u
     (start..end, index - start)
 }
 
-/// A per-file option for `loadfile`, quoted so that the value may hold commas and the like.
 fn is_media_file(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -1828,6 +1861,7 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// A per-file option for `loadfile`, quoted so that the value may hold commas and the like.
 fn option(name: &str, value: &str) -> String {
     format!("{name}=%{}%{value}", value.len())
 }
@@ -1899,6 +1933,18 @@ pub(crate) unsafe fn copy_str(text: *const c_char) -> String {
         .into_owned()
 }
 
+/// Where compiled shaders are kept between runs.
+fn shader_cache_dir() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("Laterna")
+        .join("shader-cache");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        warn!(%err, "could not create the shader cache directory");
+        return None;
+    }
+    Some(dir)
+}
+
 fn playback_cache_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(|d| {
@@ -1913,11 +1959,6 @@ fn playback_cache_dir() -> std::path::PathBuf {
     base
 }
 
-/// Coalesces queued commands before sending them to mpv:
-/// - Drops any commands before the latest `LoadFile`/`LoadStream`/`Stop`.
-/// - Collapses consecutive `SeekAbsolute` to the last one.
-/// - Sums consecutive `SeekRelative` deltas.
-/// - Collapses consecutive `SetVolume` to the last one.
 fn is_global_state_command(cmd: &PlayerCommand) -> bool {
     matches!(
         cmd,
@@ -1933,6 +1974,11 @@ fn is_global_state_command(cmd: &PlayerCommand) -> bool {
     )
 }
 
+/// Coalesces queued commands before sending them to mpv:
+/// - Drops any commands before the latest `LoadFile`/`LoadStream`/`Stop`.
+/// - Collapses consecutive `SeekAbsolute` to the last one.
+/// - Sums consecutive `SeekRelative` deltas.
+/// - Collapses consecutive `SetVolume` to the last one.
 fn coalesce_commands(commands: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
     let start = commands
         .iter()

@@ -13,8 +13,9 @@ use super::keys::KeyChord;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
@@ -255,6 +256,9 @@ type EventHandler = Box<dyn Fn(HWND, HostEvent)>;
 struct HostState {
     video: Cell<HWND>,
     overlay: Cell<Option<HWND>>,
+    /// The corner preference the overlay was last given, so that it isn't set again at every step
+    /// of a drag.
+    overlay_corners: Cell<Option<DWM_WINDOW_CORNER_PREFERENCE>>,
     /// `Some` while in fullscreen: the style and placement to go back to.
     fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     /// `Some` while in picture-in-picture: the placement to go back to, and whether to go back to
@@ -306,6 +310,7 @@ impl HostWindow {
         let state = Rc::new(HostState {
             video: Cell::new(HWND::default()),
             overlay: Cell::new(None),
+            overlay_corners: Cell::new(None),
             fullscreen: Cell::new(None),
             pip: Cell::new(None),
             last_pip: Cell::new(None),
@@ -527,12 +532,13 @@ pub fn set_video_aspect(host: HWND, aspect: Option<f64>) {
 
 /// Sets the window that is kept above the host, and returns the previous one.
 pub fn set_overlay(host: HWND, overlay: Option<HWND>) -> Option<HWND> {
-    let previous = host_state(host)?.overlay.replace(overlay);
+    let state = host_state(host)?;
+    let previous = state.overlay.replace(overlay);
+    state.overlay_corners.set(None);
     sync_overlay(host);
     previous
 }
 
-/// Moves the overlay to where the host is now.
 /// Puts the overlay right above the host. Changing the host's topmost state reorders its owned
 /// windows, and can leave the overlay underneath.
 fn raise_overlay(host: HWND, state: &HostState) {
@@ -561,6 +567,7 @@ fn raise_overlay(host: HWND, state: &HostState) {
     }
 }
 
+/// Moves the overlay to where the host is now.
 pub fn sync_overlay(host: HWND) {
     let Some(state) = host_state(host) else {
         return;
@@ -576,7 +583,9 @@ pub fn sync_overlay(host: HWND) {
     } else {
         DWMWCP_ROUND
     };
-    set_dwm_attribute(overlay, DWMWA_WINDOW_CORNER_PREFERENCE, corners.0 as u32);
+    if state.overlay_corners.replace(Some(corners)) != Some(corners) {
+        set_dwm_attribute(overlay, DWMWA_WINDOW_CORNER_PREFERENCE, corners.0 as u32);
+    }
     if let Some(bounds) = overlay_bounds(host) {
         move_window(
             overlay,

@@ -115,8 +115,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes orphaned `.tmp.*` files left behind by previous crashes.
+/// Removes orphaned `.tmp.*` files left behind by previous crashes. Those of this process may be
+/// being written right now, so they stay.
 fn sweep_stale_tmp_in(root: &Path) {
+    let own = format!(".tmp.{}.", std::process::id());
+    let stale = |name: &std::ffi::OsStr| {
+        let name = name.to_string_lossy();
+        name.starts_with(".tmp.") && !name.starts_with(&own)
+    };
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -125,12 +131,12 @@ fn sweep_stale_tmp_in(root: &Path) {
         if path.is_dir() {
             if let Ok(sub) = fs::read_dir(&path) {
                 for f in sub.flatten() {
-                    if f.file_name().to_string_lossy().starts_with(".tmp.") {
+                    if stale(&f.file_name()) {
                         let _ = fs::remove_file(f.path());
                     }
                 }
             }
-        } else if entry.file_name().to_string_lossy().starts_with(".tmp.") {
+        } else if stale(&entry.file_name()) {
             let _ = fs::remove_file(&path);
         }
     }
@@ -222,9 +228,6 @@ fn write_segment_in(root: &Path, video_id: &str, seg_key: &str, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    if !TMP_SWEPT.swap(true, Ordering::AcqRel) {
-        sweep_stale_tmp_in(root);
-    }
     let Some(path) = segment_path_in(root, video_id, seg_key) else {
         return;
     };
@@ -233,7 +236,30 @@ fn write_segment_in(root: &Path, video_id: &str, seg_key: &str, bytes: &[u8]) {
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(EVICT_CHECK_INTERVAL)
     {
-        evict_if_over_budget(root, video_id, MAX_CACHE_BYTES);
+        clean_up_in_background(root.to_owned(), video_id.to_owned());
+    }
+}
+
+/// Keeps the cache within its budget on another thread. That walks the whole cache, up to
+/// gigabytes of files, which playback must not wait for.
+fn clean_up_in_background(root: PathBuf, keep_video_id: String) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let work = move || {
+        if !TMP_SWEPT.swap(true, Ordering::AcqRel) {
+            sweep_stale_tmp_in(&root);
+        }
+        evict_if_over_budget(&root, &keep_video_id, MAX_CACHE_BYTES);
+        RUNNING.store(false, Ordering::Release);
+    };
+    if std::thread::Builder::new()
+        .name("laterna-cache-cleanup".into())
+        .spawn(work)
+        .is_err()
+    {
+        RUNNING.store(false, Ordering::Release);
     }
 }
 
