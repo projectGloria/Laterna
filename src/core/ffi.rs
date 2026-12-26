@@ -129,25 +129,27 @@ pub struct MpvByteArray {
 
 macro_rules! mpv_api {
     ($($field:ident = $symbol:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
-        /// libmpv entry points. The pointers are valid only while the [`Library`] they came from
-        /// is loaded; `main` drops it after joining the mpv thread.
-        #[derive(Clone, Copy)]
+        /// libmpv entry points. Holds an `Arc<Library>` so the DLL stays loaded for as long as
+        /// any `MpvApi` clone exists.
+        #[derive(Clone)]
         pub struct MpvApi {
+            _library: std::sync::Arc<Library>,
             $(pub $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
         }
 
         impl MpvApi {
-            pub fn resolve(library: &Library) -> Result<Self, libloading::Error> {
+            pub fn resolve(library: std::sync::Arc<Library>) -> Result<Self, libloading::Error> {
                 Ok(Self {
                     $($field: {
                         // SAFETY: the signature is transcribed from the client.h named in the
-                        // module docs, and the caller keeps `library` loaded while it is used.
+                        // module docs, and `Self` retains `Arc<Library>` so pointers stay valid.
                         unsafe {
                             *library.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
                                 $symbol.to_bytes_with_nul(),
                             )?
                         }
                     },)*
+                    _library: library,
                 })
             }
         }

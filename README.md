@@ -7,7 +7,7 @@
 Frameless Windows media player built with Rust, libmpv, and Slint.
 
 <img src="https://img.shields.io/badge/Rust-2024-E70000?style=flat-square" alt="Rust 2024" />
-<img src="https://img.shields.io/badge/version-0.9.10-2b2d34?style=flat-square" alt="Version 0.9.10" />
+<img src="https://img.shields.io/badge/version-0.9.13-2b2d34?style=flat-square" alt="Version 0.9.13" />
 <img src="https://img.shields.io/badge/platform-Windows-2b2d34?style=flat-square" alt="Platform Windows" />
 <img src="https://img.shields.io/github/last-commit/projectGloria/Laterna?style=flat-square&color=E70000" alt="Last commit" />
 
@@ -36,6 +36,7 @@ Laterna is a Windows desktop media player written in Rust that pairs a frameless
 - **Responsive HUD & animations** — Scales top/bottom bars, seekbar, preview thumbnails, status card, and history overlay from Picture-in-Picture through windowed to fullscreen, with asymmetric hover/idle fade transitions and Montserrat Bold typography.
 - **Sandboxed QuickJS plugins** — Hot-reloads `*.js` scripts from `%APPDATA%\Laterna\plugins` with custom keybindings, bottom-bar buttons, toasts, and isolated per-plugin SQLite storage. Plugins can open local files and web links, but not network (UNC) paths.
 - **Personal History (`Ctrl+N`)** — A password-locked view of private watch history. The password (PBKDF2-HMAC-SHA256) only locks the view: the history itself is stored unencrypted with the rest of the database.
+- **Screenshots (`S`)** — Capture a PNG screenshot (including subtitles) of the current video to `Pictures\Laterna` or the folder chosen in Options (`Ctrl+O`), via `S` or the bottom-bar camera button.
 - **Channel points (opt-in)** — When turned on in the Accounts panel, Laterna claims Twitch and Kick channel-point bonuses for signed-in accounts. It is off by default.
 
 ## Screenshots
@@ -59,7 +60,7 @@ flowchart LR
 
 ### Installer (Windows)
 
-Download `Laterna_0.9.12_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll`, `yt-dlp.exe` and `ffmpeg.exe`, so local playback works out of the box without an internet connection.
+Download `Laterna_0.9.13_x64-setup.exe` from the [GitHub Releases](https://github.com/projectGloria/Laterna/releases) page and run it. The installer bundles `libmpv-2.dll`, `yt-dlp.exe` and `ffmpeg.exe`, so local playback works out of the box without an internet connection.
 
 ### Build from source
 
@@ -82,18 +83,24 @@ Drop an `.srt` file onto Laterna while a video is open to load and select it as 
 | `Space` | Play / Pause |
 | `Left` / `Right` | Seek backward / forward |
 | `0`–`9` | Seek to 0%–90% of the video |
-| `Up` / `Down` | Adjust volume. Holding `Up` stops at 100%; press it again to go on to 200%, which a second slider shows |
+| `Up` / `Down` | Adjust volume. Holding `Up` stops at 100%; press it again to go on to 200%, which the same slider shows in amber |
 | `M` | Toggle mute |
 | `F1` / `F2` / `F3` | Set playback speed to 1× / 1.5× / 2× |
 | `Z` / `X` / `C` | Add 0.1 s to subtitle delay, reset to zero, or subtract 0.1 s |
-| `F` | Toggle fullscreen |
+| `F` / `Enter` | Toggle fullscreen |
 | `P` | Toggle Picture-in-Picture |
+| `S` | Take a PNG screenshot (saved to `Pictures\Laterna` by default) |
 | `Ctrl+V` | Open URL or path from clipboard |
 | `Ctrl+C` | Copy the link of the current video |
 | `Ctrl+D` | Download the current video in the quality you are watching |
 | `Ctrl+J` | Show or hide download progress |
 | `Ctrl+H` | Toggle Watch History overlay |
+| `Ctrl+F` | Smart Search across watch history |
+| `Ctrl+G` | Browse videos from the current channel |
 | `Ctrl+Y` | Add, remove, and browse saved YouTube channels by handle or URL |
+| `Ctrl+N` | Toggle Personal History (password-locked) |
+| `Ctrl+U` | Open Accounts panel |
+| `Ctrl+O` | Open Options panel |
 | `Esc` | Close popups, or exit fullscreen / PiP |
 | `Q` | Quit |
 
@@ -108,11 +115,14 @@ The installer places [Laterna.cfg](Laterna.cfg) next to `laterna.exe`. Laterna r
 
 The installer replaces the packaged configuration during upgrades. Keep a copy of your edited file if you want to restore it after updating.
 
-Laterna stores its SQLite database at `%LOCALAPPDATA%\Laterna\laterna.db`, cached thumbnails at `%LOCALAPPDATA%\Laterna\thumbs\`, and user plugins at `%APPDATA%\Laterna\plugins\`.
+Laterna stores its SQLite database at `%LOCALAPPDATA%\Laterna\laterna.db`, cached thumbnails at `%LOCALAPPDATA%\Laterna\thumbs\`, cached media segments at `%LOCALAPPDATA%\Laterna\media-cache\`, and user plugins at `%APPDATA%\Laterna\plugins\`.
 
 | Environment Variable | Purpose | Default |
 | --- | --- | --- |
 | `LATERNA_LOG` | Log verbosity (`error`, `warn`, `info`, `debug`, `trace`) | `info` |
+| `LATERNA_PERF` | Enable startup and seek timing logs (`1` / `true`) | `false` |
+| `LATERNA_IPV4_ONLY` | Force IPv4 for API and proxy requests (`1` / `true`) | `false` |
+| `LATERNA_FORCE_YTDLP` | Skip native YouTube resolver and always use `yt-dlp` | `false` |
 | `LATERNA_YTDLP` | Explicit path to `yt-dlp.exe` | Next to `laterna.exe`, then `PATH` |
 | `LATERNA_FFMPEG` | Explicit path to `ffmpeg.exe`, used by downloads | Next to `laterna.exe`, then `PATH` |
 | `LATERNA_DB` | Custom SQLite database file path | `%LOCALAPPDATA%\Laterna\laterna.db` |

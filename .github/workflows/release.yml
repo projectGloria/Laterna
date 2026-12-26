@@ -84,11 +84,23 @@ jobs:
           if (-not $mpvAsset) { throw "Could not find baseline mpv-dev-x86_64 asset in shinchiro/mpv-winbuild-cmake" }
           $mpvArchive = Join-Path $env:TEMP "mpv-dev.7z"
           Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive
+          if ($mpvAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+            $expectedMpv = $Matches[1].ToLowerInvariant()
+            $actualMpv = (Get-FileHash $mpvArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualMpv -ne $expectedMpv) { throw "libmpv checksum mismatch: $actualMpv, expected $expectedMpv" }
+          }
           7z e $mpvArchive "libmpv-2.dll" "-ostage" -y
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path "stage\libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
 
-          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "stage\yt-dlp.exe"
+          $ytdlpBase = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+          Invoke-WebRequest -Uri "$ytdlpBase/yt-dlp.exe" -OutFile "stage\yt-dlp.exe"
           if (-not (Test-Path "stage\yt-dlp.exe")) { throw "Failed to download yt-dlp.exe" }
+          $ytdlpSums = Invoke-RestMethod -Uri "$ytdlpBase/SHA2-256SUMS"
+          $ytdlpMatch = ($ytdlpSums -split "`n") | Where-Object { $_ -match '^\s*([0-9a-fA-F]{64})\s+\*?yt-dlp\.exe\s*$' } | Select-Object -First 1
+          if (-not $ytdlpMatch -or $ytdlpMatch -notmatch '([0-9a-fA-F]{64})') { throw "Could not find yt-dlp.exe in SHA2-256SUMS" }
+          $expectedYtdlp = $Matches[1].ToLowerInvariant()
+          $actualYtdlp = (Get-FileHash "stage\yt-dlp.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualYtdlp -ne $expectedYtdlp) { throw "yt-dlp.exe checksum mismatch: $actualYtdlp, expected $expectedYtdlp" }
 
           # Joins the video and audio of downloads.
           $ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z"

@@ -543,18 +543,21 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         info!("added plugin storage to the database");
     }
     if version < 3 {
-        let has_title = db
+        let tx = db.unchecked_transaction()?;
+        let has_title = tx
             .prepare("PRAGMA table_info(history)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .any(|name| name.as_deref() == Ok("title"));
         if !has_title {
-            db.execute("ALTER TABLE history ADD COLUMN title TEXT", [])?;
+            tx.execute("ALTER TABLE history ADD COLUMN title TEXT", [])?;
         }
-        db.pragma_update(None, "user_version", 3)?;
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
         info!("added title column to history");
     }
     if version < 4 {
-        let existing: Vec<String> = db
+        let tx = db.unchecked_transaction()?;
+        let existing: Vec<String> = tx
             .prepare("PRAGMA table_info(history)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(Result::ok)
@@ -575,10 +578,11 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
             ),
         ] {
             if !existing.iter().any(|name| name == col) {
-                db.execute(ddl, [])?;
+                tx.execute(ddl, [])?;
             }
         }
-        db.pragma_update(None, "user_version", 4)?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
         info!("upgraded history schema to version 4");
     }
     if version < 5 {
@@ -604,17 +608,19 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         info!("upgraded storage schema to version 5");
     }
     if version < 6 {
-        let has_watch_secs = db
+        let tx = db.unchecked_transaction()?;
+        let has_watch_secs = tx
             .prepare("PRAGMA table_info(channel_points)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .any(|name| name.as_deref() == Ok("watch_secs"));
         if !has_watch_secs {
-            db.execute(
+            tx.execute(
                 "ALTER TABLE channel_points ADD COLUMN watch_secs INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
-        db.pragma_update(None, "user_version", 6)?;
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
         info!("upgraded storage schema to version 6");
     }
     if version < 7 {
@@ -753,7 +759,10 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                      ORDER BY last_played DESC
                      LIMIT ?2",
                 )?
-                .query_map(params![i64::from(personal), limit as i64], map_history_row)?
+                .query_map(
+                    params![i64::from(personal), i64::try_from(limit).unwrap_or(i64::MAX)],
+                    map_history_row,
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let _ = reply.send(Some(entries));
         }
@@ -909,7 +918,11 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
                      watch_secs = channel_points.watch_secs + excluded.watch_secs,
                      last_updated = excluded.last_updated",
             )?
-            .execute(params![site_id, channel, delta_secs as i64])?;
+            .execute(params![
+                site_id,
+                channel,
+                i64::try_from(delta_secs).unwrap_or(i64::MAX)
+            ])?;
         }
         Command::ChannelStats {
             site_id,
@@ -979,7 +992,8 @@ fn execute(db: &Connection, command: Command) -> rusqlite::Result<()> {
             height,
             rgba,
         } => {
-            if !valid_rgba_len(width, height, rgba.len()) {
+            const MAX_CACHED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+            if rgba.len() > MAX_CACHED_IMAGE_BYTES || !valid_rgba_len(width, height, rgba.len()) {
                 return Ok(());
             }
             db.prepare_cached(

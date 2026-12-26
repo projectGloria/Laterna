@@ -8,9 +8,15 @@
     // Cache primordials before any user plugin code runs so scripts cannot bypass checks.
     const isFiniteNumber = Number.isFinite;
     const jsonStringify = JSON.stringify;
+    const jsonParse = JSON.parse;
     const objectFreeze = Object.freeze;
     const objectAssign = Object.assign;
     const objectCreate = Object.create;
+    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
+    const mapGet = Function.prototype.call.bind(Map.prototype.get);
+    const mapSet = Function.prototype.call.bind(Map.prototype.set);
+    const mapHas = Function.prototype.call.bind(Map.prototype.has);
+    const mapDelete = Function.prototype.call.bind(Map.prototype.delete);
 
     const state = objectAssign(objectCreate(null), initial);
     const handlers = new Map(
@@ -19,7 +25,7 @@
             [],
         ]),
     );
-    const apply = {
+    const apply = objectAssign(objectCreate(null), {
         load(path) {
             state.path = path;
         },
@@ -151,32 +157,32 @@
 
     // By the key's canonical name, as `native.bindKey` gives it.
     const bindings = new Map();
-    const keys = Object.freeze({
+    const keys = objectFreeze({
         /** Calls `handler({ key, repeat })` when the key is pressed, e.g. "Ctrl+Shift+K". */
         bind(key, handler) {
             if (typeof handler !== "function") {
                 throw new TypeError("handler must be a function");
             }
             const name = native.bindKey(string(key, "key"));
-            bindings.set(name, handler);
+            mapSet(bindings, name, handler);
             return name;
         },
         unbind(key) {
-            bindings.delete(native.unbindKey(string(key, "key")));
+            mapDelete(bindings, native.unbindKey(string(key, "key")));
         },
     });
 
     // Values are kept as JSON, so that what a plugin gets back is always a copy.
-    const storage = Object.freeze({
+    const storage = objectFreeze({
         get(key, fallback) {
             const json = native.storageGet(string(key, "key"));
-            return json === undefined ? fallback : JSON.parse(json);
+            return json === undefined ? fallback : jsonParse(json);
         },
         has(key) {
             return native.storageGet(string(key, "key")) !== undefined;
         },
         set(key, value) {
-            const json = JSON.stringify(value);
+            const json = jsonStringify(value);
             if (json === undefined) {
                 throw new TypeError("value can't be stored as JSON");
             }
@@ -195,7 +201,7 @@
 
     // By the id `native.addButton` gives.
     const buttons = new Map();
-    const ui = Object.freeze({
+    const ui = objectFreeze({
         /** Shows a short message over the video, for 1 to 10 seconds. */
         toast(message, seconds = 3) {
             native.toast(text(message), finite(seconds, "seconds"));
@@ -206,15 +212,15 @@
                 throw new TypeError("handler must be a function");
             }
             const id = native.addButton(string(label, "label"));
-            buttons.set(id, handler);
-            return Object.freeze({
+            mapSet(buttons, id, handler);
+            return objectFreeze({
                 setLabel(label) {
-                    if (buttons.has(id)) {
+                    if (mapHas(buttons, id)) {
                         native.setButtonLabel(id, string(label, "label"));
                     }
                 },
                 remove() {
-                    if (buttons.delete(id)) {
+                    if (mapDelete(buttons, id)) {
                         native.removeButton(id);
                     }
                 },
@@ -226,7 +232,7 @@
         (level) =>
         (...values) =>
             native.log(level, values.map(text).join(" "));
-    const console = Object.freeze({
+    const console = objectFreeze({
         debug: print(0),
         log: print(1),
         info: print(1),
@@ -242,10 +248,10 @@
 
     return function dispatch(event, value) {
         if (event === "key") {
-            const handler = bindings.get(value.key);
+            const handler = mapGet(bindings, value.key);
             if (handler !== undefined) {
                 try {
-                    handler(Object.freeze(value));
+                    handler(objectFreeze(value));
                 } catch (error) {
                     native.log(3, `the handler for ${value.key} failed: ${text(error)}`);
                 }
@@ -253,7 +259,7 @@
             return;
         }
         if (event === "click") {
-            const handler = buttons.get(value);
+            const handler = mapGet(buttons, value);
             if (handler !== undefined) {
                 try {
                     handler();
@@ -265,7 +271,7 @@
         }
         apply[event](value);
         // A copy, so that handlers may add or remove handlers.
-        for (const handler of handlersOf(event).slice()) {
+        for (const handler of arraySlice(handlersOf(event))) {
             try {
                 handler(value);
             } catch (error) {

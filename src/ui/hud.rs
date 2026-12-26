@@ -72,8 +72,9 @@ pub struct Hud {
     /// mpv reports these twice a second; they are shown only while the HUD is visible.
     cache_duration: Cell<Option<f64>>,
     cache_ranges: RefCell<Vec<(f64, f64)>>,
-    /// Whether the cache state changed since it was last given to the component.
-    cache_dirty: Cell<bool>,
+    /// Whether the cache duration or ranges changed since last given to the component.
+    cache_duration_dirty: Cell<bool>,
+    cache_ranges_dirty: Cell<bool>,
     history_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     search_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
     channel_model: RefCell<Option<Rc<VecModel<HistoryItem>>>>,
@@ -102,7 +103,8 @@ impl Hud {
             speed: Cell::new(1.0),
             cache_duration: Cell::new(None),
             cache_ranges: RefCell::new(Vec::new()),
-            cache_dirty: Cell::new(false),
+            cache_duration_dirty: Cell::new(false),
+            cache_ranges_dirty: Cell::new(false),
             history_model: RefCell::new(None),
             search_model: RefCell::new(None),
             channel_model: RefCell::new(None),
@@ -386,7 +388,7 @@ impl Hud {
     // while the HUD is hidden, so that the overlay isn't repainted for nothing.
     pub fn set_cache_duration(&self, seconds: Option<f64>) {
         if self.cache_duration.replace(seconds) != seconds {
-            self.cache_dirty.set(true);
+            self.cache_duration_dirty.set(true);
             self.update();
         }
     }
@@ -394,7 +396,7 @@ impl Hud {
     pub fn set_cache_ranges(&self, ranges: &[(f64, f64)]) {
         if self.cache_ranges.borrow().as_slice() != ranges {
             *self.cache_ranges.borrow_mut() = ranges.to_vec();
-            self.cache_dirty.set(true);
+            self.cache_ranges_dirty.set(true);
             self.update();
         }
     }
@@ -413,23 +415,24 @@ impl Hud {
     }
 
     fn apply_cache(&self, component: &OverlayWindow) {
-        if !self.cache_dirty.replace(false) {
-            return;
+        if self.cache_duration_dirty.replace(false) {
+            let seconds = self.cache_duration.get();
+            let text = seconds.map(format_cache).unwrap_or_default();
+            component.set_cache_text(text.into());
+            component.set_cache_duration(seconds.unwrap_or(0.0).max(0.0) as f32);
         }
-        let seconds = self.cache_duration.get();
-        let text = seconds.map(format_cache).unwrap_or_default();
-        component.set_cache_text(text.into());
-        component.set_cache_duration(seconds.unwrap_or(0.0).max(0.0) as f32);
-        let items: Vec<CacheRange> = self
-            .cache_ranges
-            .borrow()
-            .iter()
-            .map(|&(start, end)| CacheRange {
-                start: start as f32,
-                end: end as f32,
-            })
-            .collect();
-        component.set_cache_ranges(ModelRc::new(VecModel::from(items)));
+        if self.cache_ranges_dirty.replace(false) {
+            let items: Vec<CacheRange> = self
+                .cache_ranges
+                .borrow()
+                .iter()
+                .map(|&(start, end)| CacheRange {
+                    start: start as f32,
+                    end: end as f32,
+                })
+                .collect();
+            component.set_cache_ranges(ModelRc::new(VecModel::from(items)));
+        }
     }
 
     pub fn set_has_playlist(&self, has_playlist: bool) {
@@ -763,12 +766,25 @@ impl Hud {
 
     pub fn set_downloads_open(&self, open: bool) {
         if let Some(component) = self.component.upgrade() {
+            if open {
+                component.set_menu_open(false);
+                component.set_download_menu_open(false);
+            }
             component.set_downloads_open(open);
         }
     }
 
+    /// Called with every progress update, most of which change nothing here. Only different rows
+    /// close the menu, as the pointer may be on one of them.
     pub fn set_download_menu(&self, rows: Vec<MenuRow>) {
         if let Some(component) = self.component.upgrade() {
+            if component
+                .get_download_rows()
+                .iter()
+                .eq(rows.iter().cloned())
+            {
+                return;
+            }
             component.set_download_menu_open(false);
             component.set_download_rows(ModelRc::new(VecModel::from(rows)));
         }
@@ -785,6 +801,10 @@ impl Hud {
     /// See `download-state` in overlay.slint.
     pub fn set_download_button(&self, state: i32, percent: i32) {
         if let Some(component) = self.component.upgrade() {
+            // While the open video is being downloaded, the button shows that instead of the menu.
+            if matches!(state, 1 | 2) {
+                component.set_download_menu_open(false);
+            }
             component.set_download_state(state);
             component.set_download_percent(percent);
         }
@@ -808,6 +828,19 @@ impl Hud {
         if let Some(component) = self.component.upgrade() {
             component.set_download_folder(folder.into());
             component.set_download_folder_custom(custom);
+        }
+    }
+
+    pub fn set_can_screenshot(&self, can_screenshot: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_can_screenshot(can_screenshot);
+        }
+    }
+
+    pub fn set_screenshot_folder(&self, folder: &str, custom: bool) {
+        if let Some(component) = self.component.upgrade() {
+            component.set_screenshot_folder(folder.into());
+            component.set_screenshot_folder_custom(custom);
         }
     }
 
@@ -884,6 +917,8 @@ impl Hud {
 
     pub fn open_saved_channels(&self) {
         if let Some(component) = self.component.upgrade() {
+            component.set_menu_open(false);
+            component.set_download_menu_open(false);
             component.set_saved_channels_scroll_y(0.0);
             component.set_saved_channels_open(true);
         }
@@ -993,6 +1028,7 @@ impl Hud {
             component.set_edit_open(false);
             component.set_accounts_open(false);
             component.set_options_open(false);
+            component.set_downloads_open(false);
             component.set_quit_open(false);
             component.set_menu_open(false);
             component.set_download_menu_open(false);
@@ -1099,6 +1135,7 @@ impl Hud {
             || component.get_edit_open()
             || component.get_accounts_open()
             || component.get_options_open()
+            || component.get_downloads_open()
             || component.get_quit_open()
         {
             return;

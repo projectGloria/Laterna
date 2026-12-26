@@ -74,6 +74,12 @@ impl App {
         self.set_input_mode(win32::InputMode::TextInput);
         self.search_query.borrow_mut().clear();
         self.search_selected.set(0);
+        let all = self
+            .storage
+            .get()
+            .map(|s| s.all_history(self.private_mode.get()))
+            .unwrap_or_default();
+        *self.search_history_cache.borrow_mut() = all;
         self.refresh_search();
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_search_query("");
@@ -84,12 +90,10 @@ impl App {
 
     pub(crate) fn refresh_search(self: &Rc<Self>) {
         let query = self.search_query.borrow().clone();
-        let all = self
-            .storage
-            .get()
-            .map(|s| s.all_history(self.private_mode.get()))
-            .unwrap_or_default();
-        let ranked = core::search::rank_history(&all, &query, 40);
+        let ranked = {
+            let all = self.search_history_cache.borrow();
+            core::search::rank_history(&all, &query, 40)
+        };
         let now = unix_now();
         let thumbs = self.history_thumbs.borrow();
         let mut missing = Vec::new();

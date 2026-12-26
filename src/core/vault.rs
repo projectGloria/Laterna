@@ -62,7 +62,10 @@ fn parse_current(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     let iterations: u32 = parts.next()?.parse().ok()?;
     let salt = from_hex(parts.next()?)?;
     let hash = from_hex(parts.next()?)?;
-    (parts.next().is_none() && iterations > 0 && salt.len() == SALT_LEN && hash.len() == 32)
+    (parts.next().is_none()
+        && (1..=5_000_000).contains(&iterations)
+        && salt.len() == SALT_LEN
+        && hash.len() == 32)
         .then_some((iterations, salt, hash))
 }
 

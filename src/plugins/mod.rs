@@ -403,14 +403,37 @@ impl Plugins {
                 );
                 continue;
             }
-            let source = match fs::read_to_string(&path) {
-                Ok(source) => source,
-                Err(err) => {
-                    warn!("could not read plugin {name} (will retry): {err}");
-                    retry_needed = true;
-                    continue;
+            let mut source = String::new();
+            let read_res = fs::File::open(&path).and_then(|file| {
+                use std::io::Read;
+                file.take(SIZE_LIMIT + 1).read_to_string(&mut source)
+            });
+            if let Err(err) = read_res {
+                warn!("could not read plugin {name} (will retry): {err}");
+                retry_needed = true;
+                continue;
+            }
+            if source.len() as u64 > SIZE_LIMIT {
+                warn!(
+                    "plugin {name} is larger than {} MiB, not loading it",
+                    SIZE_LIMIT >> 20
+                );
+                let reloading = self
+                    .loaded
+                    .remove(&name)
+                    .is_some_and(|entry| entry.plugin.is_some());
+                if reloading {
+                    info!("unloaded plugin {name}");
                 }
-            };
+                self.loaded.insert(
+                    name,
+                    Entry {
+                        stamp,
+                        plugin: None,
+                    },
+                );
+                continue;
+            }
             // Gone before the new one starts, as plugins share nothing.
             let reloading = self
                 .loaded

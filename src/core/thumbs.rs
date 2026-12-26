@@ -138,8 +138,9 @@ impl Thumbnailer {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.requests = None;
-        // Drain any unread `Outcome::Ready(wake)` so we can wake `wait_for_frame` immediately.
-        if let Some(inbox) = &self.inbox {
+        // Take `inbox` before draining so no late `Outcome::Ready(wake)` can arrive after the
+        // drain and before the channel is dropped.
+        if let Some(inbox) = self.inbox.take() {
             for outcome in inbox.drain() {
                 if let Outcome::Ready(wake) = outcome {
                     self.wake.replace(Some(wake));
@@ -150,9 +151,6 @@ impl Thumbnailer {
         if let Some(wake) = self.wake.take() {
             wake.wake();
         }
-        // Drops a `Ready` that hasn't been read, and makes sending one fail, so the thread never
-        // waits for a wake handle nobody holds.
-        self.inbox = None;
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -249,9 +247,10 @@ impl Drop for Worker<'_> {
 impl Worker<'_> {
     fn ensure_mpv(&mut self) -> bool {
         if self.mpv.is_none() {
-            match HiddenMpv::create(self.api) {
+            match HiddenMpv::create(self.api.clone()) {
                 Ok(mpv) => {
-                    let (wake, released) = WakeHandle::new(self.api, mpv.ctx);
+                    // SAFETY: `mpv.ctx` is a valid handle and `self.released` is waited on before `terminate_destroy`.
+                    let (wake, released) = unsafe { WakeHandle::new(self.api.clone(), mpv.ctx) };
                     if !self.outbox.send(Outcome::Ready(wake)) {
                         return false;
                     }
@@ -313,25 +312,34 @@ impl Worker<'_> {
                     .unwrap_or_default()
             }
             Some(Source::Storyboard(board)) => {
-                let per_fragment = board.columns * board.rows;
-                let fragment = (key / per_fragment) as usize;
-                let Some(url) = board.fragments.get(fragment).cloned() else {
+                let Some(per_fragment) = board
+                    .columns
+                    .checked_mul(board.rows)
+                    .filter(|&n| n > 0 && n <= 1024)
+                else {
                     return Vec::new();
                 };
                 let (columns, tile_width, tile_height) =
                     (board.columns, board.tile_width, board.tile_height);
+                if tile_width == 0 || tile_height == 0 || tile_width > 1024 || tile_height > 1024 {
+                    return Vec::new();
+                }
+                let fragment = (key / per_fragment) as usize;
+                let Some(url) = board.fragments.get(fragment).cloned() else {
+                    return Vec::new();
+                };
                 if self.loaded == Some(fragment) {
                     // Already cut; the main thread has them all unless the request is stale.
                     return Vec::new();
                 }
-                let Ok(bytes) = crate::stream::http::get_bytes(&url, &[]) else {
+                let Ok(bytes) = crate::stream::http::get_bytes_short(&url, 10 * 1024 * 1024) else {
                     self.loaded = None;
                     return Vec::new();
                 };
                 if self.stop.load(Ordering::Acquire) {
                     return Vec::new();
                 }
-                let Ok(decoded) = image::load_from_memory(&bytes) else {
+                let Ok(decoded) = crate::stream::http::decode_image_bounded(&bytes) else {
                     self.loaded = None;
                     return Vec::new();
                 };
@@ -342,18 +350,25 @@ impl Worker<'_> {
                     rgba: rgba_img.into_raw(),
                 };
                 self.loaded = Some(fragment);
+                let Some(base_key) =
+                    u32::try_from(fragment).ok().and_then(|f| f.checked_mul(per_fragment))
+                else {
+                    return Vec::new();
+                };
                 (0..per_fragment)
                     .filter_map(|index| {
-                        let (x, y) = (index % columns * tile_width, index / columns * tile_height);
-                        (x + tile_width <= frame.width && y + tile_height <= frame.height).then(
-                            || Thumbnail {
-                                generation,
-                                key: fragment as u32 * per_fragment + index,
-                                width: tile_width,
-                                height: tile_height,
-                                rgba: frame.crop(x, y, tile_width, tile_height),
-                            },
-                        )
+                        let x = (index % columns).checked_mul(tile_width)?;
+                        let y = (index / columns).checked_mul(tile_height)?;
+                        let x_end = x.checked_add(tile_width)?;
+                        let y_end = y.checked_add(tile_height)?;
+                        let out_key = base_key.checked_add(index)?;
+                        (x_end <= frame.width && y_end <= frame.height).then(|| Thumbnail {
+                            generation,
+                            key: out_key,
+                            width: tile_width,
+                            height: tile_height,
+                            rgba: frame.crop(x, y, tile_width, tile_height),
+                        })
                     })
                     .collect()
             }
@@ -371,10 +386,22 @@ struct Frame {
 impl Frame {
     fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
         let stride = self.width as usize * 4;
-        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in y..y + height {
-            let start = row as usize * stride + x as usize * 4;
-            out.extend_from_slice(&self.rgba[start..start + width as usize * 4]);
+        let row_bytes = width as usize * 4;
+        let mut out = Vec::with_capacity(row_bytes.saturating_mul(height as usize));
+        for row in y..y.saturating_add(height) {
+            let Some(start) = (row as usize)
+                .checked_mul(stride)
+                .and_then(|r| r.checked_add(x as usize * 4))
+            else {
+                break;
+            };
+            let Some(end) = start.checked_add(row_bytes) else {
+                break;
+            };
+            if end > self.rgba.len() {
+                break;
+            }
+            out.extend_from_slice(&self.rgba[start..end]);
         }
         out
     }
@@ -402,7 +429,7 @@ impl HiddenMpv {
         if ctx.is_null() {
             return Err("mpv_create returned NULL".into());
         }
-        let mpv = Self { api, ctx };
+        let mpv = Self { api: api.clone(), ctx };
         for (name, value) in [
             (c"vo", c"null"),
             (c"ao", c"null"),

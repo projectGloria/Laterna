@@ -14,7 +14,7 @@ use super::tray;
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -129,6 +129,8 @@ pub enum HostEvent {
     ImagePicked(String),
     /// A folder for downloads, picked via `WindowAction::PickDownloadFolder`.
     DownloadFolderPicked(String),
+    /// A folder for screenshots, picked via `WindowAction::PickScreenshotFolder`.
+    ScreenshotFolderPicked(String),
     /// A move requested through [`request_move`] is over.
     MoveFinished,
     CloseRequested,
@@ -154,6 +156,8 @@ pub enum HostEvent {
     CopyLink,
     /// Ctrl+D.
     Download,
+    /// S.
+    TakeScreenshot,
     /// Ctrl+J.
     ToggleDownloads,
     /// Ctrl+H.
@@ -216,6 +220,7 @@ pub enum WindowAction {
     OpenFile,
     PickImageFile,
     PickDownloadFolder,
+    PickScreenshotFolder,
 }
 
 impl WindowAction {
@@ -228,6 +233,7 @@ impl WindowAction {
             Self::OpenFile,
             Self::PickImageFile,
             Self::PickDownloadFolder,
+            Self::PickScreenshotFolder,
         ]
         .into_iter()
         .find(|action| *action as usize == wparam.0)
@@ -320,6 +326,10 @@ struct HostState {
     handler: EventHandler,
 }
 
+thread_local! {
+    static ACTIVE_HOST: RefCell<Option<(isize, Rc<HostState>)>> = const { RefCell::new(None) };
+}
+
 /// The host window. Windows owns the actual window; this keeps its state alive.
 pub struct HostWindow {
     hwnd: HWND,
@@ -328,11 +338,18 @@ pub struct HostWindow {
 
 impl Drop for HostWindow {
     fn drop(&mut self) {
+        ACTIVE_HOST.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.as_ref().is_some_and(|(h, _)| *h == self.hwnd.0 as isize) {
+                *guard = None;
+            }
+        });
         // SAFETY: `hwnd` is our window or already destroyed, which IsWindow detects. Clearing the
-        // pointer makes sure that a window that is still alive can't reach the freed state.
+        // pointer and destroying the window makes sure it can't outlive `self`.
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
             }
         }
     }
@@ -380,6 +397,9 @@ impl HostWindow {
             )?
         };
         let window = Self { hwnd, state };
+        ACTIVE_HOST.with(|slot| {
+            *slot.borrow_mut() = Some((hwnd.0 as isize, Rc::clone(&window.state)));
+        });
 
         // SAFETY: plain window creation, with a parent that was just created on this thread.
         let video = unsafe {
@@ -507,11 +527,17 @@ pub fn destroy_host(host: HWND) {
     }
 }
 
-/// The host's state. `None` before its creation and after its destruction.
-fn host_state<'a>(host: HWND) -> Option<&'a HostState> {
-    // SAFETY: the value is null or the HostState that HostWindow keeps alive, and it is only ever
-    // shared. HostWindow resets it before releasing the state, which happens after the event loop.
-    unsafe { (GetWindowLongPtrW(host, GWLP_USERDATA) as *const HostState).as_ref() }
+/// The host's state. `None` before its creation, after its destruction, or for foreign HWNDs.
+fn host_state(host: HWND) -> Option<Rc<HostState>> {
+    if host.0.is_null() {
+        return None;
+    }
+    ACTIVE_HOST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(h, _)| *h == host.0 as isize)
+            .map(|(_, state)| Rc::clone(state))
+    })
 }
 
 /// Where the window is, to open there next time.
@@ -656,7 +682,7 @@ pub fn is_resize_border(host: HWND, lparam: LPARAM) -> bool {
     let Some(state) = host_state(host) else {
         return false;
     };
-    !matches!(hit_test(host, state, lparam), HTCLIENT | HTCAPTION)
+    !matches!(hit_test(host, &state, lparam), HTCLIENT | HTCAPTION)
 }
 
 /// A rect at `origin` with the given `width` and `height`. `None` if empty.
@@ -710,7 +736,7 @@ pub fn set_plugin_keys(host: HWND, keys: BTreeSet<KeyChord>) {
 }
 
 pub fn window_mode(host: HWND) -> WindowMode {
-    host_state(host).map_or_else(WindowMode::default, |state| current_mode(host, state))
+    host_state(host).map_or_else(WindowMode::default, |state| current_mode(host, &state))
 }
 
 fn current_mode(hwnd: HWND, state: &HostState) -> WindowMode {
@@ -924,10 +950,17 @@ pub fn log_child_windows(host: HWND, when: &str) {
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, list: LPARAM) -> BOOL {
-    // SAFETY: `list` is the Vec that `log_child_windows` passed, and nothing else uses it during
-    // the enumeration.
-    unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
-    true.into()
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `list` is the Vec that `log_child_windows` passed, and nothing else uses it
+        // during the enumeration.
+        if let Some(vec) = unsafe { (list.0 as *mut Vec<HWND>).as_mut() } {
+            vec.push(hwnd);
+            true
+        } else {
+            false
+        }
+    }));
+    ok.unwrap_or(false).into()
 }
 
 type WindowProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -987,14 +1020,22 @@ unsafe extern "system" fn video_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match message {
-        WM_ERASEBKGND => LRESULT(1),
+    let handled = catch_unwind(AssertUnwindSafe(|| match message {
+        WM_ERASEBKGND => Some(LRESULT(1)),
         WM_PAINT => {
             paint_black(hwnd);
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }));
+    match handled {
+        Ok(Some(res)) => res,
+        // SAFETY: forwards the arguments this procedure was called with.
+        Ok(None) => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        Err(_) => {
+            error!(message, "the video window procedure panicked");
             LRESULT(0)
         }
-        // SAFETY: forwards the arguments this procedure was called with.
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -1024,18 +1065,20 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         // SAFETY: for WM_NCCREATE `lparam` is a CREATESTRUCTW, whose lpCreateParams is the
         // HostState pointer given to CreateWindowExW.
         unsafe {
-            let create = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            if let Some(create) = (lparam.0 as *const CREATESTRUCTW).as_ref() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            }
         }
         return None;
     }
 
-    let state = host_state(hwnd)?;
+    let state_rc = host_state(hwnd)?;
+    let state = &*state_rc;
 
     match message {
         WM_NCCALCSIZE => {
             // SAFETY: `lparam` is a RECT, or an NCCALCSIZE_PARAMS that starts with that RECT.
-            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            let rect = unsafe { (lparam.0 as *mut RECT).as_mut()? };
             *rect = client_area(hwnd, state, *rect);
             Some(LRESULT(0))
         }
@@ -1065,7 +1108,7 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         WM_SIZING => {
             let aspect = state.video_aspect.get()?;
             // SAFETY: `lparam` points to the proposed window rect, which we may change.
-            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            let rect = unsafe { (lparam.0 as *mut RECT).as_mut()? };
             *rect = on_sizing(hwnd, wparam.0 as u32, aspect, *rect);
             Some(LRESULT(1))
         }
@@ -1074,7 +1117,7 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
                 cover_monitor(hwnd);
             } else {
                 // SAFETY: `lparam` points to the suggested window rect.
-                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                let suggested = *unsafe { (lparam.0 as *const RECT).as_ref()? };
                 move_window(hwnd, suggested, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             // The resize border scales too, even if the window stays where it is.
@@ -1155,7 +1198,10 @@ fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
             (state.handler)(hwnd, HostEvent::QuitAnswered(answer));
             Some(LRESULT(0))
         }
-        _ if message == tray::taskbar_created() => {
+        _ if {
+            let msg = tray::taskbar_created();
+            msg != 0 && message == msg
+        } => {
             (state.handler)(hwnd, HostEvent::TrayLost);
             None
         }
@@ -1356,6 +1402,7 @@ fn on_key(hwnd: HWND, state: &HostState, key: VIRTUAL_KEY, alt: bool, repeated: 
             toggle_pip(hwnd, state);
             return true;
         }
+        Screenshot => HostEvent::TakeScreenshot,
         LeaveFullscreenOrPip => {
             (state.handler)(hwnd, HostEvent::ClosePopups);
             if state.fullscreen.get().is_some() {
@@ -1415,6 +1462,11 @@ fn run_action(hwnd: HWND, state: &HostState, action: WindowAction) {
         WindowAction::PickDownloadFolder => {
             if let Some(path) = pick_folder(hwnd, state) {
                 (state.handler)(hwnd, HostEvent::DownloadFolderPicked(path));
+            }
+        }
+        WindowAction::PickScreenshotFolder => {
+            if let Some(path) = pick_folder(hwnd, state) {
+                (state.handler)(hwnd, HostEvent::ScreenshotFolderPicked(path));
             }
         }
     }
@@ -1540,6 +1592,28 @@ pub fn show_in_folder(file: Option<&std::path::Path>, folder: &std::path::Path) 
     }
 }
 
+struct DialogGuard<'a> {
+    state: &'a HostState,
+    overlay: Option<HWND>,
+    com_initialized: bool,
+}
+
+impl Drop for DialogGuard<'_> {
+    fn drop(&mut self) {
+        if self.com_initialized {
+            // SAFETY: balances the `CoInitializeEx` in `run_dialog`.
+            unsafe { CoUninitialize() };
+        }
+        if let Some(overlay) = self.overlay {
+            // SAFETY: `overlay` is our window; a stale handle is ignored.
+            unsafe {
+                let _ = EnableWindow(overlay, true);
+            }
+        }
+        self.state.dialog_open.set(false);
+    }
+}
+
 /// Runs one of the system's modal dialogs with COM initialized, unless one is open already.
 fn run_dialog<T>(state: &HostState, dialog: impl FnOnce() -> Option<T>) -> Option<T> {
     if state.dialog_open.replace(true) {
@@ -1555,23 +1629,14 @@ fn run_dialog<T>(state: &HostState, dialog: impl FnOnce() -> Option<T>) -> Optio
     }
     // The dialog uses the shell, which wants COM on this thread. S_FALSE means that it already
     // was, which still has to be balanced; another apartment type is left alone.
-    // SAFETY: balanced by CoUninitialize below when it succeeded.
+    // SAFETY: balanced by `DialogGuard::drop` when it succeeded.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-
-    let picked = dialog();
-
-    if com.is_ok() {
-        // SAFETY: balances the CoInitializeEx above.
-        unsafe { CoUninitialize() };
-    }
-    if let Some(overlay) = overlay {
-        // SAFETY: as above.
-        unsafe {
-            let _ = EnableWindow(overlay, true);
-        }
-    }
-    state.dialog_open.set(false);
-    picked
+    let _guard = DialogGuard {
+        state,
+        overlay,
+        com_initialized: com.is_ok(),
+    };
+    dialog()
 }
 
 /// The first dropped file. Always releases the drop handle.
@@ -1643,20 +1708,26 @@ pub fn set_clipboard_text(host: HWND, text: &str) -> bool {
         return false;
     }
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: the clipboard is open for `host`. The block is as large as `units`, and unlocked
-    // before the clipboard takes it over. If it doesn't, the few bytes are leaked, no more.
+    // SAFETY: the clipboard is open for `host`. The block is as large as `units`, unlocked before
+    // the clipboard takes it over, and freed with `GlobalFree` if locking or `SetClipboardData` fails.
     let result = unsafe {
         EmptyClipboard()
             .and_then(|()| GlobalAlloc(GMEM_MOVEABLE, units.len() * size_of::<u16>()))
             .and_then(|memory| {
                 let data = GlobalLock(memory).cast::<u16>();
                 if data.is_null() {
-                    return Err(windows::core::Error::from_thread());
+                    let err = windows::core::Error::from_thread();
+                    let _ = GlobalFree(Some(memory));
+                    return Err(err);
                 }
                 data.copy_from_nonoverlapping(units.as_ptr(), units.len());
                 // Returns false once the lock count is zero, which isn't an error.
                 let _ = GlobalUnlock(memory);
-                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)))
+                let set = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0)));
+                if set.is_err() {
+                    let _ = GlobalFree(Some(memory));
+                }
+                set
             })
     };
     // SAFETY: opened above.
@@ -1701,17 +1772,20 @@ pub fn clipboard(host: HWND) -> Option<Clipboard> {
 /// # Safety
 /// `memory` must hold UTF-16 text, and stay valid during the call.
 unsafe fn global_text(memory: HGLOBAL) -> Option<String> {
-    // SAFETY: the caller guarantees `memory`; the slice stays within its size, and the block is
-    // unlocked after its last use.
+    // SAFETY: the caller guarantees `memory`; we scan via raw pointer reads up to the NUL
+    // terminator within `size` so uninitialized trailing bytes are never part of `&[u16]`.
     unsafe {
         let size = GlobalSize(memory) / 2;
         let data = GlobalLock(memory).cast::<u16>();
         if data.is_null() {
             return None;
         }
-        let units = std::slice::from_raw_parts(data, size);
-        let length = units.iter().position(|&unit| unit == 0).unwrap_or(size);
-        let text = String::from_utf16_lossy(&units[..length]);
+        let mut length = 0;
+        while length < size && *data.add(length) != 0 {
+            length += 1;
+        }
+        let units = std::slice::from_raw_parts(data, length);
+        let text = String::from_utf16_lossy(units);
         // Returns false once the lock count is zero, which isn't an error.
         let _ = GlobalUnlock(memory);
         Some(text)
@@ -2122,7 +2196,7 @@ pub fn set_dwm_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) 
             hwnd,
             attribute,
             (&raw const value).cast(),
-            size_of::<COLORREF>() as u32,
+            size_of::<u32>() as u32,
         )
     };
     if let Err(err) = result {

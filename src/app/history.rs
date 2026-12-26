@@ -137,8 +137,11 @@ impl App {
     /// Keeps a decoded thumbnail for the next time its row is shown.
     pub(crate) fn remember_thumb(&self, path: String, image: slint::Image) {
         let mut thumbs = self.history_thumbs.borrow_mut();
-        if thumbs.len() >= MAX_REMEMBERED_THUMBS && !thumbs.contains_key(&path) {
-            thumbs.clear();
+        if thumbs.len() >= MAX_REMEMBERED_THUMBS
+            && !thumbs.contains_key(&path)
+            && let Some(evict) = thumbs.keys().next().cloned()
+        {
+            thumbs.remove(&evict);
         }
         thumbs.insert(path, image);
     }
@@ -398,7 +401,19 @@ impl App {
         let Some(dest) = storage::history_thumb_path(&path) else {
             return;
         };
-        let Ok(img) = image::open(&picked) else {
+        let Ok(meta) = std::fs::metadata(&picked) else {
+            self.toast("Could not read that image", ERROR_TOAST);
+            return;
+        };
+        if meta.len() > 16 * 1024 * 1024 {
+            self.toast("Image file is too large", ERROR_TOAST);
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&picked) else {
+            self.toast("Could not read that image", ERROR_TOAST);
+            return;
+        };
+        let Ok(img) = crate::stream::http::decode_image_bounded(&bytes) else {
             self.toast("Could not read that image", ERROR_TOAST);
             return;
         };
@@ -471,6 +486,11 @@ const LOADS_PER_TICK: usize = 4;
 /// The decoded thumbnails kept between panel openings, so memory stays bounded.
 const MAX_REMEMBERED_THUMBS: usize = 200;
 
+/// Thumbnails are shrunk to just cover this. Rows show them smaller still, but mpv captures local
+/// videos in their full resolution, which would take up to 33 MB of memory each.
+const THUMB_WIDTH: u32 = 480;
+const THUMB_HEIGHT: u32 = 270;
+
 /// A row the worker loads for.
 pub(crate) struct LoadRow {
     pub(crate) index: usize,
@@ -538,9 +558,14 @@ pub(crate) fn spawn_loader(rows: Vec<LoadRow>, cache_sizes: bool) -> mpsc::Recei
 fn read_thumb(index: usize, path: &str) -> Option<Load> {
     let file = storage::history_thumb_path(path)?;
     // Most items have no thumbnail of their own.
+    let modified = modified_at(&file);
     let bytes = std::fs::read(&file).ok()?;
-    match image::load_from_memory(&bytes) {
-        Ok(image) => {
+    match crate::stream::http::decode_image_bounded(&bytes) {
+        Ok(mut image) => {
+            if let Some((width, height)) = shrunk_size(image.width(), image.height()) {
+                image = image.resize_exact(width, height, image::imageops::FilterType::Triangle);
+                replace_thumb(&file, &image, modified);
+            }
             let rgba = image.into_rgba8();
             Some(Load::Thumb {
                 index,
@@ -555,5 +580,75 @@ fn read_thumb(index: usize, path: &str) -> Option<Load> {
             let _ = std::fs::remove_file(&file);
             None
         }
+    }
+}
+
+/// The size that just covers a thumbnail's box, or `None` if the image is no bigger than that.
+fn shrunk_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width <= THUMB_WIDTH || height <= THUMB_HEIGHT {
+        return None;
+    }
+    let scale = (f64::from(THUMB_WIDTH) / f64::from(width))
+        .max(f64::from(THUMB_HEIGHT) / f64::from(height));
+    let scaled = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    Some((scaled(width), scaled(height)))
+}
+
+fn modified_at(file: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+/// Saves the shrunk thumbnail, so that the big one is only decoded once. Leaves the file alone if
+/// it was changed or removed since `modified`.
+fn replace_thumb(
+    file: &Path,
+    image: &image::DynamicImage,
+    modified: Option<std::time::SystemTime>,
+) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = file.with_extension(format!("small.{}.{seq}", std::process::id()));
+    let saved = image
+        .to_rgb8()
+        .save_with_format(&tmp, image::ImageFormat::Jpeg)
+        .is_ok();
+    let unchanged = modified.is_some() && modified_at(file) == modified;
+    if !(saved && unchanged && std::fs::rename(&tmp, file).is_ok()) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinks_only_big_thumbnails() {
+        assert_eq!(shrunk_size(3840, 2160), Some((480, 270)));
+        assert_eq!(shrunk_size(1080, 1920), Some((480, 853)));
+        assert_eq!(shrunk_size(1920, 816), Some((635, 270)));
+        assert_eq!(shrunk_size(480, 360), None);
+        assert_eq!(shrunk_size(480, 270), None);
+    }
+
+    #[test]
+    fn replaces_a_thumbnail_unless_it_changed() {
+        let file = std::env::temp_dir().join(format!("laterna_thumb_{}.jpg", std::process::id()));
+        let size = || image::image_dimensions(&file).ok();
+        let big = image::DynamicImage::new_rgb8(960, 540);
+        assert!(
+            big.save_with_format(&file, image::ImageFormat::Jpeg)
+                .is_ok()
+        );
+        let small = image::DynamicImage::new_rgb8(480, 270);
+        replace_thumb(&file, &small, Some(std::time::UNIX_EPOCH));
+        assert_eq!(size(), Some((960, 540)));
+        replace_thumb(&file, &small, modified_at(&file));
+        assert_eq!(size(), Some((480, 270)));
+        let _ = std::fs::remove_file(&file);
+        replace_thumb(&file, &small, None);
+        assert!(!file.exists());
     }
 }

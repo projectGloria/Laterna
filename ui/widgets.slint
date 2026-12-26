@@ -39,6 +39,9 @@ export component BarButton inherits TouchArea {
     in property <string> stroke-commands;
     in property <color> tint: #ffffff;
     in property <float> ui-scale: 1.0;
+    in property <string> label: "Button";
+    accessible-role: button;
+    accessible-label: self.label;
     width: 40px * self.ui-scale;
     height: 48px * self.ui-scale;
 
@@ -75,6 +78,8 @@ export component BarButton inherits TouchArea {
 // A plugin's button on the bar: its label, on a faint background so that it reads as a button.
 export component PluginButton inherits TouchArea {
     in property <string> label;
+    accessible-role: button;
+    accessible-label: self.label;
     preferred-width: min(text.preferred-width + 20px, 160px);
     horizontal-stretch: 0;
     height: 28px;
@@ -99,6 +104,8 @@ export component PluginButton inherits TouchArea {
 // A row of the quality and track menu: a heading, or a choice that may be ticked.
 export component MenuItem inherits TouchArea {
     in property <MenuRow> entry;
+    accessible-role: button;
+    accessible-label: self.entry.label;
     height: self.entry.heading ? 26px : 28px;
     enabled: !self.entry.heading;
 
@@ -137,6 +144,9 @@ export component MenuItem inherits TouchArea {
 export component CaptionButton inherits TouchArea {
     in property <string> glyph;
     in property <brush> hover-background: #ffffff24;
+    in property <string> label: "Window button";
+    accessible-role: button;
+    accessible-label: self.label;
     width: 46px;
     height: 32px;
 

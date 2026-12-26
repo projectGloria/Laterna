@@ -25,13 +25,22 @@ pub fn is_expired(cookie: &StoredCookie, now_unix_secs: i64) -> bool {
     cookie.expires > 0 && cookie.expires <= now_unix_secs
 }
 
+fn has_ctl_or_tab(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\t' || b == 0)
+}
+
 /// Formats cookies as an HTTP `Cookie` request header value (`name=value; ...`),
-/// deduplicating by cookie name and skipping empty names.
+/// deduplicating by cookie name and skipping empty names or delimiter-injected entries.
 pub fn to_cookie_header(cookies: &[StoredCookie]) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut out = String::new();
     for c in cookies {
-        if c.name.is_empty() || !seen.insert(c.name.as_str()) {
+        if c.name.is_empty()
+            || c.name.contains(';')
+            || has_ctl_or_tab(&c.name)
+            || has_ctl_or_tab(&c.value)
+            || !seen.insert(c.name.as_str())
+        {
             continue;
         }
         if !out.is_empty() {
@@ -95,7 +104,13 @@ fn process_is_running(pid: u32) -> bool {
 pub fn to_netscape_jar(cookies: &[StoredCookie]) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
     for c in cookies {
-        if c.name.is_empty() || c.domain.is_empty() {
+        if c.name.is_empty()
+            || c.domain.is_empty()
+            || has_ctl_or_tab(&c.domain)
+            || has_ctl_or_tab(&c.path)
+            || has_ctl_or_tab(&c.name)
+            || has_ctl_or_tab(&c.value)
+        {
             continue;
         }
         let domain = if c.include_subdomains && !c.domain.starts_with('.') {
@@ -185,13 +200,24 @@ pub struct TempCookieFile {
 impl TempCookieFile {
     /// Writes `cookies` to a unique temporary file in `%TEMP%`.
     pub fn write(platform_tag: &str, cookies: &[StoredCookie]) -> Result<Self, String> {
+        use std::io::Write as _;
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path =
-            std::env::temp_dir().join(format!("laterna_cookies_{platform_tag}_{pid}_{seq}.txt"));
+        let rand_tag: u64 = rand::random();
+        let path = std::env::temp_dir().join(format!(
+            "laterna_cookies_{platform_tag}_{pid}_{seq}_{rand_tag:016x}.txt"
+        ));
         let content = to_netscape_jar(cookies);
-        std::fs::write(&path, content.as_bytes())
-            .map_err(|err| format!("could not write temp cookie file: {err}"))?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|err| format!("could not create temp cookie file: {err}"))?;
+        if let Err(err) = file.write_all(content.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("could not write temp cookie file: {err}"));
+        }
         Ok(Self { path })
     }
 
@@ -202,6 +228,14 @@ impl TempCookieFile {
 
 impl Drop for TempCookieFile {
     fn drop(&mut self) {
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path)
+        {
+            use std::io::Write as _;
+            let zeros = vec![0u8; (meta.len() as usize).min(64 * 1024)];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -292,5 +326,43 @@ mod tests {
             guard.path().to_path_buf()
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn strips_injected_delimiters_from_cookies() {
+        let dirty = vec![
+            StoredCookie {
+                domain: ".example.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "bad\r\nname".into(),
+                value: "1".into(),
+            },
+            StoredCookie {
+                domain: ".example.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "ok".into(),
+                value: "val\t2".into(),
+            },
+            StoredCookie {
+                domain: ".example.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "clean".into(),
+                value: "yes".into(),
+            },
+        ];
+        assert_eq!(to_cookie_header(&dirty), "clean=yes");
+        let jar = to_netscape_jar(&dirty);
+        assert!(jar.contains("clean\tyes"));
+        assert!(!jar.contains("bad"));
+        assert!(!jar.contains("val\t2"));
     }
 }

@@ -202,6 +202,7 @@ impl StoredAccount {
 pub struct AuthStore {
     accounts: RwLock<HashMap<Platform, (u64, StoredAccount)>>,
     next_gen: std::sync::atomic::AtomicU64,
+    persist_lock: parking_lot::Mutex<()>,
 }
 
 static GLOBAL_STORE: OnceLock<AuthStore> = OnceLock::new();
@@ -210,6 +211,7 @@ pub fn global() -> &'static AuthStore {
     GLOBAL_STORE.get_or_init(|| AuthStore {
         accounts: RwLock::new(HashMap::new()),
         next_gen: std::sync::atomic::AtomicU64::new(1),
+        persist_lock: parking_lot::Mutex::new(()),
     })
 }
 
@@ -221,7 +223,9 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("bin.tmp.{}.{seq}", std::process::id()));
     if let Err(err) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -336,7 +340,10 @@ impl AuthStore {
             changed = true;
         }
         if changed {
-            let _ = Self::persist_account(acct);
+            let _persist_guard = self.persist_lock.lock();
+            if let Err(err) = Self::persist_account(acct) {
+                warn!(platform = platform.slug(), %err, "failed to persist updated profile");
+            }
         }
     }
 
@@ -368,22 +375,19 @@ impl AuthStore {
     pub fn cookie_header_for_domain(
         &self,
         platform: Platform,
-        domain_suffix: &str,
+        request_host: &str,
     ) -> Option<String> {
         let now = now_unix_secs();
         let guard = self.accounts.read();
         let (_, account) = guard.get(&platform)?;
-        let suffix = domain_suffix.to_ascii_lowercase();
+        let host = request_host.trim_end_matches('.').to_ascii_lowercase();
         let mut seen = HashSet::new();
         let mut filtered = Vec::new();
         for c in &account.cookies {
             if cookies::is_expired(c, now) {
                 continue;
             }
-            let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
-            if (dom == suffix || dom.ends_with(&format!(".{suffix}")))
-                && seen.insert(c.name.as_str())
-            {
+            if cookie_matches_host(c, &host) && seen.insert(c.name.as_str()) {
                 filtered.push(c.clone());
             }
         }
@@ -395,27 +399,17 @@ impl AuthStore {
         &self,
         platform: Platform,
         name: &str,
-        domain_suffix: &str,
+        request_host: &str,
     ) -> Option<String> {
         let now = now_unix_secs();
         let guard = self.accounts.read();
         let (_, account) = guard.get(&platform)?;
-        let suffix = domain_suffix.to_ascii_lowercase();
+        let host = request_host.trim_end_matches('.').to_ascii_lowercase();
         account
             .cookies
             .iter()
             .find(|c| {
-                if c.name != name || cookies::is_expired(c, now) {
-                    return false;
-                }
-                let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
-                dom == suffix || dom.ends_with(&format!(".{suffix}"))
-            })
-            .or_else(|| {
-                account
-                    .cookies
-                    .iter()
-                    .find(|c| c.name == name && !cookies::is_expired(c, now))
+                c.name == name && !cookies::is_expired(c, now) && cookie_matches_host(c, &host)
             })
             .map(|c| c.value.clone())
     }
@@ -461,6 +455,7 @@ impl AuthStore {
     }
 
     pub fn save_account(&self, account: StoredAccount) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock();
         Self::persist_account(&account)?;
         let platform = account.platform;
         info!(
@@ -694,23 +689,21 @@ fn fetch_platform_profile(platform: Platform) -> (Option<String>, Option<String>
             (name, avatar)
         }
         Platform::YouTube => {
-            let Some(cookie) = store
-                .cookie_header_for_domain(Platform::YouTube, "youtube.com")
-                .or_else(|| store.cookie_header(Platform::YouTube))
+            let Some(cookie) = store.cookie_header_for_domain(Platform::YouTube, "www.youtube.com")
             else {
                 return (None, None);
             };
             let sapisid =
-                store.cookie_value_for_domain(Platform::YouTube, "SAPISID", "youtube.com");
+                store.cookie_value_for_domain(Platform::YouTube, "SAPISID", "www.youtube.com");
             let sapisid1p = store.cookie_value_for_domain(
                 Platform::YouTube,
                 "__Secure-1PAPISID",
-                "youtube.com",
+                "www.youtube.com",
             );
             let sapisid3p = store.cookie_value_for_domain(
                 Platform::YouTube,
                 "__Secure-3PAPISID",
-                "youtube.com",
+                "www.youtube.com",
             );
             let ts = u64::try_from(now_unix_secs()).unwrap_or(0);
             let mut found_name: Option<String> = None;
@@ -948,9 +941,30 @@ pub fn parse_youtube_feed_you_data(val: &Value) -> (Option<String>, Option<Strin
     (name, avatar)
 }
 
+fn cookie_matches_host(cookie: &StoredCookie, request_host_lower: &str) -> bool {
+    let dom = cookie
+        .domain
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if dom.is_empty() {
+        return false;
+    }
+    if request_host_lower == dom {
+        return true;
+    }
+    cookie.include_subdomains
+        && request_host_lower
+            .strip_suffix(&dom)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 fn download_and_decode_user_avatar(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if crate::stream::http::validate_public_url(url).is_err() {
+        return None;
+    }
     let bytes = crate::stream::http::get_bytes_with_fallback(url, &[]).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?;
+    let decoded = crate::stream::http::decode_image_bounded(&bytes).ok()?;
     let rgba = decoded
         .resize_to_fill(64, 64, image::imageops::FilterType::Triangle)
         .to_rgba8();

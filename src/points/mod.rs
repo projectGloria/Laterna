@@ -180,6 +180,12 @@ impl PointsWatcher {
     }
 }
 
+impl Drop for PointsWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn points_thread(cmds: UnboundedReceiver<Cmd>, outbox: Outbox<PointsEvent>, initial_enabled: bool) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -429,6 +435,17 @@ async fn run_auto_watch(
 ) {
     let mut fast_fail_backoff_secs: u64 = 5;
     loop {
+        if let Some(platform) = crate::auth::Platform::from_site(site)
+            && !crate::auth::global().is_signed_in(platform)
+        {
+            outbox.send(PointsEvent::Health {
+                site,
+                channel: String::new(),
+                health: WatchHealth::AuthError,
+                detail: Some("Sign in required".to_owned()),
+            });
+            return;
+        }
         outbox.send(PointsEvent::Health {
             site,
             channel: String::new(),
@@ -437,7 +454,11 @@ async fn run_auto_watch(
         });
 
         let mut picked: Option<String> = None;
-        for candidate in &candidates {
+        let mut rate_limited = false;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             let ch = candidate.clone();
             let live = tokio::task::spawn_blocking(move || match site {
                 Site::Twitch => twitch::is_channel_live(&ch),
@@ -456,8 +477,16 @@ async fn run_auto_watch(
                 }
                 Err(err) => {
                     debug!(?site, channel = %candidate, %err, "auto-watch probe failed");
+                    if err.contains("429") {
+                        rate_limited = true;
+                        break;
+                    }
                 }
             }
+        }
+        if rate_limited {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            continue;
         }
 
         if let Some(channel) = picked {

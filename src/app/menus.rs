@@ -157,6 +157,7 @@ impl App {
         self.history_hover_timer.stop();
         self.channel_thumb_timer.stop();
         self.channel_request.set(0);
+        self.downloads_open.set(false);
         *self.modal.borrow_mut() = ActiveModal::None;
         self.options_input_target.set(0);
         self.set_input_mode(win32::InputMode::Normal);

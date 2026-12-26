@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -378,37 +378,18 @@ pub fn is_googlevideo_url(url: &str) -> bool {
 }
 
 fn is_disallowed_host(u: &url::Url) -> bool {
-    let Some(host) = u.host_str() else {
-        return true;
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower == "0.0.0.0" {
-        return true;
+    super::http::is_disallowed_url_host(u, !cfg!(test))
+}
+
+fn validate_upstream_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|err| format!("invalid URL: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("unsupported URL scheme: {}", parsed.scheme()));
     }
-    let ip_str = lower.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_str.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                return v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified();
-            }
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified();
-                }
-                return v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xfe00 == 0xfc00)
-                    || (v6.segments()[0] & 0xffc0 == 0xfe80);
-            }
-        }
+    if !cfg!(test) && is_disallowed_host(&parsed) {
+        return Err("URL host is not allowed".into());
     }
-    false
+    Ok(parsed)
 }
 
 fn register(
@@ -525,6 +506,9 @@ pub fn local_hls(
     audio: Option<&str>,
     video_id: Option<&str>,
 ) -> String {
+    if validate_upstream_url(url).is_err() {
+        return url.to_owned();
+    }
     let Some(p) = proxy() else {
         return url.to_owned();
     };
@@ -562,6 +546,7 @@ pub fn shared_url(
     headers: &Arc<Headers>,
     download: bool,
 ) -> Option<String> {
+    validate_upstream_url(url).ok()?;
     let p = proxy()?;
     let disk_key = Some(DiskKey {
         video_id: cache_id.to_owned(),
@@ -587,6 +572,7 @@ pub fn hls_parts(
     cache_id: &str,
     headers: &Arc<Headers>,
 ) -> Option<(String, Option<String>)> {
+    validate_upstream_url(master_url).ok()?;
     let p = proxy()?;
     let text = playlist_text(master_url, headers)?;
     let selected = select_master(&text, max_height, None)?;
@@ -614,6 +600,9 @@ pub fn hls_parts(
 
 /// Serves a Twitch live playlist without its ads.
 pub fn local_twitch(url: &str) -> String {
+    if validate_upstream_url(url).is_err() {
+        return url.to_owned();
+    }
     match proxy() {
         Some(p) => format!(
             "{}/h/{}.m3u8?ads=skip",
@@ -922,19 +911,44 @@ pub(crate) fn playlist_url(base: &str, uri: &str) -> Option<String> {
     Some(resolved.into())
 }
 
-/// A request for `url` as the site expects it.
-fn request(url: &str, headers: &Headers) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+/// A request for `url` as the site expects it, following up to 5 validated redirects.
+fn call_validated(
+    url: &str,
+    headers: &Headers,
+    range: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut current = match validate_upstream_url(url) {
+        Ok(u) => u,
+        Err(err) => return Err(ureq::Error::Other(err.into())),
+    };
     let agent = headers.user_agent.as_deref().unwrap_or(BROWSER_UA);
-    let request = proxy_agent().get(url).header("User-Agent", agent);
-    match &headers.referer {
-        Some(referer) => request.header("Referer", referer),
-        None => request,
+    for _ in 0..=5 {
+        let mut req = proxy_agent().get(current.as_str()).header("User-Agent", agent);
+        if let Some(referer) = &headers.referer {
+            req = req.header("Referer", referer);
+        }
+        if let Some(rg) = range {
+            req = req.header("Range", rg);
+        }
+        let resp = req.call()?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+        {
+            let next = current
+                .join(loc)
+                .map_err(|err| ureq::Error::Other(Box::new(err)))?;
+            current = validate_upstream_url(next.as_str())
+                .map_err(|err| ureq::Error::Other(err.into()))?;
+            continue;
+        }
+        return Ok(resp);
     }
+    Err(ureq::Error::TooManyRedirects)
 }
 
 fn fetch_playlist(url: &str, headers: &Headers) -> Option<String> {
-    let mut response = request(url, headers)
-        .call()
+    let mut response = call_validated(url, headers, None)
         .ok()
         .filter(|response| response.status().as_u16() < 400)?;
     let body = response.body_mut().with_config().limit(16 << 20);
@@ -1158,9 +1172,14 @@ fn serve_pass(
                 .and_then(|last| usize::try_from(last).ok())
                 .map_or(body.len(), |last| last.saturating_add(1).min(body.len()));
             if from < to {
+                let mime = if dk.key.ends_with(".ts") {
+                    "video/MP2T"
+                } else {
+                    "video/mp4"
+                };
                 write!(
                     conn,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
                     to - from,
                     to - 1,
                     body.len()
@@ -1195,7 +1214,7 @@ fn serve_pass(
     let length = hdr("content-length");
     let expected_len: Option<u64> = length.as_deref().and_then(|l| l.parse::<u64>().ok());
     let can_have_body = status >= 200 && status != 204 && status != 304;
-    let chunked = length.is_none() && can_have_body;
+    let chunked = expected_len.is_none() && can_have_body;
     // Sent in chunks, a body that breaks off is an error, and one that ends is complete. YouTube
     // sends its segments like this.
     let ends_marked = hdr("transfer-encoding").is_some_and(|coding| coding.contains("chunked"));
@@ -1208,10 +1227,14 @@ fn serve_pass(
     let end = if status == 200 {
         expected_len.filter(|l| *l > 0).map(|l| l - 1)
     } else {
-        req_end.or_else(|| expected_len.filter(|l| *l > 0).map(|l| stream_base + l - 1))
+        req_end.or_else(|| {
+            expected_len
+                .filter(|l| *l > 0)
+                .and_then(|l| stream_base.checked_add(l - 1))
+        })
     };
-    if let Some(l) = length {
-        head.push_str(&format!("Content-Length: {l}\r\n"));
+    if let Some(exp) = expected_len {
+        head.push_str(&format!("Content-Length: {exp}\r\n"));
     } else if chunked {
         head.push_str("Transfer-Encoding: chunked\r\n");
     }
@@ -1281,7 +1304,10 @@ fn serve_pass(
             if consecutive_resumes > 5 || total_resumes > 16 {
                 return Err(e);
             }
-            let Some(r) = open_pass(url, headers, Some((stream_base + sent, end))) else {
+            let Some(resume_at) = stream_base.checked_add(sent) else {
+                return Err(e);
+            };
+            let Some(r) = open_pass(url, headers, Some((resume_at, end))) else {
                 return Err(e);
             };
             let whole = r.status().as_u16() == 200;
@@ -1344,16 +1370,11 @@ fn open_pass(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-        let mut req = request(url, headers);
-        let rg;
-        if let Some((a, b)) = range {
-            rg = match b {
-                Some(b) => format!("bytes={a}-{b}"),
-                None => format!("bytes={a}-"),
-            };
-            req = req.header("Range", &rg);
-        }
-        if let Ok(r) = req.call()
+        let rg = range.map(|(a, b)| match b {
+            Some(b) => format!("bytes={a}-{b}"),
+            None => format!("bytes={a}-"),
+        });
+        if let Ok(r) = call_validated(url, headers, rg.as_deref())
             && r.status().as_u16() < 400
         {
             return Some(r);
@@ -1363,10 +1384,7 @@ fn open_pass(
 }
 
 fn probe_len(url: &str, headers: &Headers) -> Option<u64> {
-    let r = request(url, headers)
-        .header("Range", "bytes=0-0")
-        .call()
-        .ok()?;
+    let r = call_validated(url, headers, Some("bytes=0-0")).ok()?;
     let cr = r.headers().get("content-range")?.to_str().ok()?;
     cr.rsplit('/').next()?.trim().parse().ok()
 }
@@ -1377,9 +1395,7 @@ fn fetch_range(
     start: u64,
     end: u64,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    request(url, headers)
-        .header("Range", &format!("bytes={start}-{end}"))
-        .call()
+    call_validated(url, headers, Some(&format!("bytes={start}-{end}")))
 }
 
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
@@ -1717,7 +1733,9 @@ impl SharedFile {
             }
             // From here on whole blocks. A player whose buffer is full stops reading, and would
             // keep a download from getting on with a block that is only half there.
-            if (index + 1) * BLOCK <= end {
+            if index.checked_add(1).and_then(|n| n.checked_mul(BLOCK)).is_some_and(|off| off <= end)
+                && self.known(index + 1).is_none()
+            {
                 self.read_ahead(index + 1, download);
             }
             let block = self.block(index, download);
@@ -1747,7 +1765,10 @@ impl SharedFile {
         mut fetching: Option<Fetching>,
     ) -> std::io::Result<u64> {
         debug!(file = self.disk_key.key, start, "passing on");
-        let end = end.min((start + BLOCK).div_ceil(BLOCK) * BLOCK - 1);
+        let end = start
+            .checked_add(BLOCK)
+            .map(|v| v.div_ceil(BLOCK).saturating_mul(BLOCK).saturating_sub(1))
+            .map_or(end, |v| end.min(v));
         let response = match fetch_range(&self.url, &self.headers, start, end) {
             Ok(response) if response.status().as_u16() == 206 => response,
             _ => return Ok(0),
@@ -1798,11 +1819,24 @@ impl SharedFile {
     }
 
     fn read_ahead(&self, index: u64, download: bool) {
+        static ACTIVE_READ_AHEAD: AtomicUsize = AtomicUsize::new(0);
+        const MAX_READ_AHEAD: usize = 4;
+        if ACTIVE_READ_AHEAD.load(Ordering::Relaxed) >= MAX_READ_AHEAD {
+            return;
+        }
+        ACTIVE_READ_AHEAD.fetch_add(1, Ordering::Relaxed);
         let file = self.clone();
         // Without a thread, the block is fetched when it is needed.
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("stream-proxy-ahead".into())
-            .spawn(move || file.block(index, download));
+            .spawn(move || {
+                let _ = file.block(index, download);
+                ACTIVE_READ_AHEAD.fetch_sub(1, Ordering::Relaxed);
+            })
+            .is_err()
+        {
+            ACTIVE_READ_AHEAD.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// The name of a block in the disk cache.
@@ -2128,7 +2162,7 @@ fn take_opening(url: &str) -> Option<Body> {
             .created_at
             .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
         {
-            state.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+            state.slots.clear();
             state.bytes = 0;
             state.created_at = None;
         }
@@ -2164,11 +2198,7 @@ pub(super) fn fetch_bytes(url: &str) -> Option<Body> {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-        let Ok(mut r) = proxy_agent()
-            .get(url)
-            .header("User-Agent", BROWSER_UA)
-            .call()
-        else {
+        let Ok(mut r) = call_validated(url, &Headers::default(), None) else {
             continue;
         };
         if r.status().as_u16() >= 400 {

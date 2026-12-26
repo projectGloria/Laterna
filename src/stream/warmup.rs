@@ -39,7 +39,13 @@ pub fn results(notifier: HostNotifier) -> Inbox<Warmed> {
 /// Has the proxy fetch what the player will ask of these addresses from `start` on. Returns the
 /// id that the result will have.
 pub fn start(urls: Vec<String>, start: f64, duration: Option<f64>) -> u64 {
+    static ACTIVE_WARMUPS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     let id = CURRENT.fetch_add(1, Ordering::Relaxed) + 1;
+    if ACTIVE_WARMUPS.load(Ordering::Relaxed) >= 4 {
+        return id;
+    }
+    ACTIVE_WARMUPS.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("stream-warmup".into())
         .spawn(move || {
@@ -49,12 +55,14 @@ pub fn start(urls: Vec<String>, start: f64, duration: Option<f64>) -> u64 {
                     CURRENT.load(Ordering::Relaxed) == id
                 })
             };
+            ACTIVE_WARMUPS.fetch_sub(1, Ordering::Relaxed);
             debug!(start, ?until, "warmed up");
             if let Some(results) = RESULTS.get() {
                 results.send(Warmed { id, start, until });
             }
         });
     if let Err(err) = spawned {
+        ACTIVE_WARMUPS.fetch_sub(1, Ordering::Relaxed);
         error!(%err, "could not start the warmup thread");
     }
     id
@@ -99,7 +107,12 @@ fn warm(
         }
         match part.range {
             // A slow site's block can take longer than a request may. The proxy still gets it.
-            Some(range) => (0..3).find_map(|_| read(&part.url, range))?,
+            Some(range) => (0..3).find_map(|_| {
+                if !wanted() || began.elapsed() > LIMIT {
+                    return None;
+                }
+                read(&part.url, range)
+            })?,
             None => drop(fetch_bytes(&part.url)?),
         }
     }
@@ -132,6 +145,9 @@ fn read(url: &str, (first, last): (u64, u64)) -> Option<()> {
         .header("Range", format!("bytes={first}-{last}"))
         .call()
         .ok()?;
+    if response.status().as_u16() != 206 {
+        return None;
+    }
     let mut body = response.into_body().into_reader();
     let read = std::io::copy(&mut body, &mut std::io::sink()).ok()?;
     (read == last - first + 1).then_some(())
@@ -143,6 +159,9 @@ fn file_size(url: &str) -> Option<u64> {
         .header("Range", "bytes=0-0")
         .call()
         .ok()?;
+    if response.status().as_u16() != 206 {
+        return None;
+    }
     let range = response.headers().get("content-range")?.to_str().ok()?;
     range.rsplit('/').next()?.parse().ok()
 }
@@ -150,8 +169,11 @@ fn file_size(url: &str) -> Option<u64> {
 /// The blocks of a plain file that are played from about `start` on. Its beginning and end tell
 /// the player what is where.
 fn blocks(url: &str, size: u64, start: f64, duration: f64) -> Vec<Part> {
+    if size == 0 || !duration.is_finite() || duration <= 0.0 {
+        return Vec::new();
+    }
     let count = size.div_ceil(BLOCK);
-    let per_block = duration * BLOCK as f64 / size.max(1) as f64;
+    let per_block = duration * BLOCK as f64 / size as f64;
     // The bitrate varies, so it may be a bit earlier.
     let from = ((start / per_block) as u64).saturating_sub(1);
     (0..count)

@@ -5,4 +5,4 @@ main_exe = "laterna.exe"
 icon = "Laterna.ico"
 accent = "#FF6B00"
 description = "Laterna desktop application"
-data_folders = ['%APPDATA%\Laterna']
+data_folders = ['%APPDATA%\Laterna', '%LOCALAPPDATA%\Laterna']

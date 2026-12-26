@@ -113,6 +113,10 @@ pub struct Callbacks {
     pub downloads_close: Box<dyn Fn()>,
     /// Goes back to the default download folder.
     pub download_folder_reset: Box<dyn Fn()>,
+    /// Takes a screenshot of the current video.
+    pub take_screenshot: Box<dyn Fn()>,
+    /// Goes back to the default screenshot folder.
+    pub screenshot_folder_reset: Box<dyn Fn()>,
     /// Focuses one of the channel input fields (1=Twitch, 2=Kick).
     pub options_focus_input: Box<dyn Fn(i32)>,
     /// Adds the typed channel to Twitch (0) or Kick (1) watch order.
@@ -185,6 +189,8 @@ impl Overlay {
             downloads_clear,
             downloads_close,
             download_folder_reset,
+            take_screenshot,
+            screenshot_folder_reset,
             options_focus_input,
             options_add_channel,
             options_reorder_channel,
@@ -378,6 +384,11 @@ impl Overlay {
         component.on_download_folder_reset(download_folder_reset);
         component.on_download_folder_change(move || {
             win32::request(host, WindowAction::PickDownloadFolder);
+        });
+        component.on_take_screenshot(take_screenshot);
+        component.on_screenshot_folder_reset(screenshot_folder_reset);
+        component.on_screenshot_folder_change(move || {
+            win32::request(host, WindowAction::PickScreenshotFolder);
         });
         component.on_quit_answered(move |answer| {
             let answer = match answer {

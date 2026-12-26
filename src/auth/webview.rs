@@ -114,7 +114,14 @@ fn run_popup_thread(platform: Platform, parent_hwnd: Option<isize>, outbox: Outb
     // SAFETY: Standard STA COM initialization for this dedicated UI thread; paired with
     // `CoUninitialize` before the thread exits.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let com_initialized = hr.is_ok();
+    if hr.is_err() {
+        error!(platform = platform.slug(), ?hr, "CoInitializeEx failed");
+        outbox.send(AuthEvent::Failed {
+            platform,
+            error: format!("COM initialization failed: {hr:?}"),
+        });
+        return;
+    }
 
     if let Err(err) = run_popup_inner(platform, parent_hwnd, &outbox) {
         error!(platform = platform.slug(), %err, "WebView2 login failed");
@@ -128,9 +135,27 @@ fn run_popup_thread(platform: Platform, parent_hwnd: Option<isize>, outbox: Outb
         *slot.borrow_mut() = None;
     });
 
-    if com_initialized {
-        // SAFETY: `CoInitializeEx` succeeded on this thread.
-        unsafe { CoUninitialize() };
+    // SAFETY: `CoInitializeEx` succeeded on this thread.
+    unsafe { CoUninitialize() };
+
+    if let Some(wv_dir) = webview_profile_dir(platform)
+        && wv_dir.exists()
+    {
+        let _ = std::fs::remove_dir_all(&wv_dir);
+    }
+}
+
+struct PopupHwndGuard(Option<HWND>);
+
+impl Drop for PopupHwndGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take() {
+            // SAFETY: `hwnd` was created on this thread and not yet handed to the message loop.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), CHECK_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 }
 
@@ -158,6 +183,8 @@ fn run_popup_inner(
         .filter(|&h| h != 0)
         .map(|h| HWND(h as *mut c_void));
 
+    // Pass `None` as `hwndParent` to avoid cross-thread `AttachThreadInput` deadlocks with the
+    // main UI thread; `owner` is only used to center the popup over the host window.
     // SAFETY: `AUTH_CLASS` is registered and `title` is a valid null-terminated UTF-16 string.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -169,7 +196,7 @@ fn run_popup_inner(
             CW_USEDEFAULT,
             POPUP_WIDTH_DIP,
             POPUP_HEIGHT_DIP,
-            owner,
+            None,
             None,
             Some(hinstance.into()),
             None,
@@ -177,11 +204,14 @@ fn run_popup_inner(
     }
     .map_err(|err| format!("CreateWindowExW failed: {err}"))?;
 
+    let mut hwnd_guard = PopupHwndGuard(Some(hwnd));
     center_popup(hwnd, owner);
     // SAFETY: `hwnd` is a valid window handle we just created.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(Some(hwnd), CHECK_TIMER_ID, CHECK_INTERVAL_MS, None);
+        if SetTimer(Some(hwnd), CHECK_TIMER_ID, CHECK_INTERVAL_MS, None) == 0 {
+            warn!(platform = platform.slug(), "SetTimer failed for WebView2 popup");
+        }
     }
 
     let state = Rc::new(PopupState {
@@ -203,11 +233,24 @@ fn run_popup_inner(
     });
 
     init_webview2(Rc::clone(&state))?;
+    hwnd_guard.0 = None;
 
     let mut msg = MSG::default();
-    // SAFETY: Standard Win32 message loop for the popup window on this thread.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    loop {
+        // SAFETY: Standard Win32 message loop for the popup window on this thread.
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if ret <= 0 {
+            if ret == -1 {
+                error!(
+                    platform = platform.slug(),
+                    err = %windows::core::Error::from_thread(),
+                    "GetMessageW failed in WebView2 popup"
+                );
+            }
+            break;
+        }
+        // SAFETY: `msg` was populated by a successful `GetMessageW` call.
+        unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -434,6 +477,7 @@ fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Control
         unsafe {
             let _ = settings.SetIsScriptEnabled(true);
             let _ = settings.SetAreDefaultContextMenusEnabled(true);
+            let _ = settings.SetAreDevToolsEnabled(false);
             let _ = settings.SetIsWebMessageEnabled(false);
         }
         if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
@@ -451,8 +495,10 @@ fn on_controller_created(state: Rc<PopupState>, controller: ICoreWebView2Control
     let state_for_nav = Rc::clone(&state);
     let mut token = 0i64;
     let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
-        maybe_open_kick_login_modal(&state_for_nav);
-        trigger_cookie_check(Rc::clone(&state_for_nav));
+        if !state_for_nav.closed.get() {
+            maybe_open_kick_login_modal(&state_for_nav);
+            trigger_cookie_check(Rc::clone(&state_for_nav));
+        }
         Ok(())
     }));
     // SAFETY: `webview` is valid on this STA thread.
@@ -498,7 +544,7 @@ fn resize_controller(controller: &ICoreWebView2Controller, hwnd: HWND) {
 }
 
 fn trigger_cookie_check(state: Rc<PopupState>) {
-    if state.finished.get() || state.checking.get() {
+    if state.closed.get() || state.finished.get() || state.checking.get() {
         return;
     }
     let Some(webview) = state.webview.borrow().clone() else {
@@ -644,7 +690,7 @@ fn evaluate_login(
     current_url: &str,
     cookies: Vec<StoredCookie>,
 ) {
-    if state.finished.get() {
+    if state.closed.get() || state.finished.get() {
         state.checking.set(false);
         return;
     }
@@ -659,12 +705,16 @@ fn evaluate_login(
 
     match state.platform {
         Platform::Twitch => {
+            let on_twitch = url::Url::parse(current_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .is_some_and(|h| h == "twitch.tv" || h.ends_with(".twitch.tv"));
             let auth_token = cookie_val(&cookies, "auth-token");
             let login = cookie_val(&cookies, "login")
                 .or_else(|| cookie_val(&cookies, "name"))
                 .map(str::to_owned)
                 .or_else(|| cookie_val(&cookies, "twilight-user").and_then(parse_twilight_login));
-            let off_login_page = !current_url.contains("/login");
+            let off_login_page = on_twitch && !current_url.contains("/login");
             if auth_token.is_some_and(|v| !v.is_empty()) && (login.is_some() || off_login_page) {
                 finish_login(
                     state,
@@ -694,6 +744,9 @@ fn evaluate_login(
                 let state_cb = Rc::clone(&state);
                 let handler =
                     ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
+                        if state_cb.closed.get() {
+                            return Ok(());
+                        }
                         let (u, a) = parse_js_profile_result(&json_res);
                         finish_login(
                             state_cb,
@@ -712,9 +765,8 @@ fn evaluate_login(
             state.checking.set(false);
         }
         Platform::Kick => {
-            let session_token = cookie_val(&cookies, "session_token")
-                .filter(|v| !v.is_empty())
-                .map(crate::stream::http::urldecode);
+            let has_session_token =
+                cookie_val(&cookies, "session_token").is_some_and(|v| !v.is_empty());
             let has_kick_session =
                 cookie_val(&cookies, "kick_session").is_some_and(|v| !v.is_empty());
             let on_kick = url::Url::parse(current_url)
@@ -722,27 +774,27 @@ fn evaluate_login(
                 .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
                 .is_some_and(|h| h == "kick.com" || h == "www.kick.com");
 
-            if on_kick && (session_token.is_some() || has_kick_session) {
-                let has_bearer = session_token.is_some();
-                let bearer_js = match session_token {
-                    Some(tok) => serde_json::to_string(&format!("Bearer {tok}"))
-                        .unwrap_or_else(|_| "null".to_owned()),
-                    None => "null".to_owned(),
-                };
-                let script_src = format!(
-                    "(function(){{try{{var x=new XMLHttpRequest();x.open('GET','/api/v1/user',false);x.withCredentials=true;x.setRequestHeader('Accept','application/json');var b={bearer_js};if(b)x.setRequestHeader('Authorization',b);x.send(null);if(x.status===200){{var d=JSON.parse(x.responseText);var u=(d&&(d.username||(d.data&&d.data.username)))||null;var a=(d&&(d.profilepic||d.profile_pic||(d.data&&(d.data.profilepic||d.data.profile_pic))))||null;return JSON.stringify({{u:u,a:a}});}}return null;}}catch(e){{return null;}}}})()"
+            if on_kick && has_session_token {
+                // Do not inject the HttpOnly `session_token` into page JS; `auth::fetch_platform_profile`
+                // fetches the Kick username and avatar directly from Rust.
+                finish_login(state, cookies, Some("Kick Account".to_owned()), None);
+                return;
+            }
+            if on_kick && has_kick_session {
+                let script = CoTaskMemPWSTR::from(
+                    "(function(){try{var x=new XMLHttpRequest();x.open('GET','/api/v1/user',false);x.withCredentials=true;x.setRequestHeader('Accept','application/json');x.send(null);if(x.status===200){var d=JSON.parse(x.responseText);var u=(d&&(d.username||(d.data&&d.data.username)))||null;var a=(d&&(d.profilepic||d.profile_pic||(d.data&&(d.data.profilepic||d.data.profile_pic))))||null;return JSON.stringify({u:u,a:a});}return null;}catch(e){return null;}})()",
                 );
-                let script = CoTaskMemPWSTR::from(script_src.as_str());
                 let script_ref = CoTaskMemRef::from(&script);
                 let state_cb = Rc::clone(&state);
                 let cookies_cb = cookies.clone();
                 let handler =
                     ExecuteScriptCompletedHandler::create(Box::new(move |_, json_res| {
+                        if state_cb.closed.get() {
+                            return Ok(());
+                        }
                         let (u, a) = parse_js_profile_result(&json_res);
                         if let Some(username) = u {
                             finish_login(state_cb, cookies_cb, Some(username), a);
-                        } else if has_bearer {
-                            finish_login(state_cb, cookies_cb, Some("Kick Account".to_owned()), a);
                         } else {
                             state_cb.checking.set(false);
                         }
@@ -750,11 +802,7 @@ fn evaluate_login(
                     }));
                 // SAFETY: `webview`, `script_ref`, and `handler` are valid on this STA thread.
                 if unsafe { webview.ExecuteScript(*script_ref.as_pcwstr(), &handler) }.is_err() {
-                    if has_bearer {
-                        finish_login(state, cookies, Some("Kick Account".to_owned()), None);
-                    } else {
-                        state.checking.set(false);
-                    }
+                    state.checking.set(false);
                 }
                 return;
             }
@@ -857,6 +905,19 @@ unsafe extern "system" fn popup_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        popup_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    match result {
+        Ok(lresult) => lresult,
+        Err(_) => {
+            error!("panic caught in WebView2 popup_wnd_proc");
+            LRESULT(0)
+        }
+    }
+}
+
+fn popup_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
             // Clone the COM pointer out of `POPUP_STATE`/`RefCell` before calling `SetBounds` so

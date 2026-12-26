@@ -99,42 +99,52 @@ fn run_ws_loop(
     stop: &AtomicBool,
     stop_when_offline: bool,
 ) -> WatchStopReason {
-    outbox.send(PointsEvent::Health {
+    let emit = |event: PointsEvent| {
+        if !stop.load(Ordering::Acquire) {
+            outbox.send(event);
+        }
+    };
+    emit(PointsEvent::Health {
         site: Site::Kick,
         channel: slug.to_owned(),
         health: WatchHealth::Connecting,
         detail: None,
     });
 
-    let cookie = global().cookie_header(Platform::Kick).unwrap_or_default();
-    let bearer = global()
-        .cookie_value(Platform::Kick, "session_token")
-        .filter(|v| !v.is_empty())
-        .map(|v| format!("Bearer {}", http::urldecode(&v)))
-        .unwrap_or_default();
-    let xsrf = global()
-        .cookie_value(Platform::Kick, "XSRF-TOKEN")
-        .map(|v| http::urldecode(&v))
-        .unwrap_or_default();
-    let ua = global()
-        .user_agent(Platform::Kick)
-        .unwrap_or_else(|| http::BROWSER_UA.to_owned());
-
     let mut backoff_secs = 5u64;
     let mut last_balance: Option<u32> = None;
+    let mut meta_failures = 0u8;
 
     while !stop.load(Ordering::Acquire) {
+        let cookie = global().cookie_header(Platform::Kick).unwrap_or_default();
+        let bearer = global()
+            .cookie_value(Platform::Kick, "session_token")
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("Bearer {}", http::urldecode(&v)))
+            .unwrap_or_default();
+        let xsrf = global()
+            .cookie_value(Platform::Kick, "XSRF-TOKEN")
+            .map(|v| http::urldecode(&v))
+            .unwrap_or_default();
+        let ua = global()
+            .user_agent(Platform::Kick)
+            .unwrap_or_else(|| http::BROWSER_UA.to_owned());
+
         let meta = match fetch_channel_meta(slug, &cookie, &bearer) {
-            Ok(m) => m,
+            Ok(m) => {
+                meta_failures = 0;
+                m
+            }
             Err(err) => {
                 warn!(channel = %slug, %err, "could not resolve Kick channel metadata");
-                outbox.send(PointsEvent::Health {
+                emit(PointsEvent::Health {
                     site: Site::Kick,
                     channel: slug.to_owned(),
                     health: WatchHealth::Reconnecting,
                     detail: Some(err),
                 });
-                if stop_when_offline {
+                meta_failures = meta_failures.saturating_add(1);
+                if stop_when_offline && meta_failures >= 2 {
                     return WatchStopReason::Offline;
                 }
                 sleep_interruptible(jitter_secs(backoff_secs), stop);
@@ -153,7 +163,7 @@ fn run_ws_loop(
             Ok(tok) => tok,
             Err(TokenError::Auth(msg)) => {
                 warn!(channel = %slug, %msg, "Kick viewer token rejected auth");
-                outbox.send(PointsEvent::Health {
+                emit(PointsEvent::Health {
                     site: Site::Kick,
                     channel: slug.to_owned(),
                     health: WatchHealth::AuthError,
@@ -163,7 +173,7 @@ fn run_ws_loop(
             }
             Err(TokenError::Transient(msg)) => {
                 debug!(channel = %slug, %msg, "Kick viewer token failed, retrying");
-                outbox.send(PointsEvent::Health {
+                emit(PointsEvent::Health {
                     site: Site::Kick,
                     channel: slug.to_owned(),
                     health: WatchHealth::Reconnecting,
@@ -200,15 +210,15 @@ fn run_ws_loop(
             req.headers_mut().insert("Authorization", val);
         }
 
-        let mut socket = match tungstenite::connect(req) {
-            Ok((ws, _)) => ws,
+        let mut socket = match connect_ws_with_timeout(req, Duration::from_secs(10)) {
+            Ok(ws) => ws,
             Err(err) => {
                 debug!(channel = %slug, %err, "Kick WebSocket connect failed");
-                outbox.send(PointsEvent::Health {
+                emit(PointsEvent::Health {
                     site: Site::Kick,
                     channel: slug.to_owned(),
                     health: WatchHealth::Reconnecting,
-                    detail: Some(err.to_string()),
+                    detail: Some(err),
                 });
                 sleep_interruptible(jitter_secs(backoff_secs), stop);
                 backoff_secs = (backoff_secs * 2).min(60);
@@ -216,7 +226,7 @@ fn run_ws_loop(
             }
         };
 
-        set_read_timeout(socket.get_mut(), Some(SOCKET_READ_TIMEOUT));
+        set_socket_timeouts(socket.get_mut(), Some(SOCKET_READ_TIMEOUT));
 
         let handshake = build_channel_handshake(channel_id);
         let mut user_event = livestream_id.map(|ls_id| build_watch_user_event(channel_id, ls_id));
@@ -380,19 +390,53 @@ fn run_ws_loop(
             return WatchStopReason::Offline;
         }
 
-        outbox.send(PointsEvent::Health {
-            site: Site::Kick,
-            channel: slug.to_owned(),
-            health: WatchHealth::Reconnecting,
-            detail: None,
-        });
-        sleep_interruptible(Duration::from_secs(backoff_secs), stop);
-        backoff_secs = (backoff_secs * 2).min(30);
+        if !stop.load(Ordering::Acquire) {
+            outbox.send(PointsEvent::Health {
+                site: Site::Kick,
+                channel: slug.to_owned(),
+                health: WatchHealth::Reconnecting,
+                detail: None,
+            });
+        }
+        sleep_interruptible(jitter_secs(backoff_secs), stop);
+        backoff_secs = (backoff_secs * 2).min(60);
     }
     WatchStopReason::Offline
 }
 
-fn set_read_timeout<S>(stream: &mut MaybeTlsStream<S>, timeout: Option<Duration>)
+fn connect_ws_with_timeout(
+    req: tungstenite::http::Request<()>,
+    timeout: Duration,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>, String> {
+    use std::net::ToSocketAddrs;
+    let host = req
+        .uri()
+        .host()
+        .ok_or_else(|| "missing WebSocket host".to_owned())?;
+    let port = req.uri().port_u16().unwrap_or(443);
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("DNS resolve failed: {err}"))?
+        .collect();
+    let mut last_err = None;
+    for addr in addrs {
+        match std::net::TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => {
+                let _ = tcp.set_read_timeout(Some(timeout));
+                let _ = tcp.set_write_timeout(Some(timeout));
+                return tungstenite::client_tls(req, tcp)
+                    .map(|(ws, _)| ws)
+                    .map_err(|err| format!("TLS/WS handshake failed: {err}"));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "no addresses resolved".to_owned()))
+}
+
+fn set_socket_timeouts<S>(stream: &mut MaybeTlsStream<S>, timeout: Option<Duration>)
 where
     S: std::io::Read + std::io::Write + 'static,
 {
@@ -400,6 +444,7 @@ where
         MaybeTlsStream::Plain(tcp) => {
             if let Some(sock) = (tcp as &dyn std::any::Any).downcast_ref::<std::net::TcpStream>() {
                 let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
             }
         }
         MaybeTlsStream::Rustls(tls) => {
@@ -407,6 +452,7 @@ where
                 (tls.get_ref() as &dyn std::any::Any).downcast_ref::<std::net::TcpStream>()
             {
                 let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
             }
         }
         _ => {}

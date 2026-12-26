@@ -15,7 +15,7 @@ use crate::stream::info::channel_from_live_url;
 
 /// Ranks and filters `entries` for `query`, returning at most `limit` results.
 pub fn rank_history(entries: &[HistoryEntry], query: &str, limit: usize) -> Vec<HistoryEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     let mut seen_live: HashSet<String> = HashSet::new();
 
     if q.is_empty() {
@@ -44,17 +44,17 @@ pub fn rank_history(entries: &[HistoryEntry], query: &str, limit: usize) -> Vec<
             .or(live_handle.as_deref());
 
         let title = entry.title.as_deref().unwrap_or("");
-        let title_low = title.to_ascii_lowercase();
-        let path_low = entry.path.to_ascii_lowercase();
+        let title_low = title.to_lowercase();
+        let path_low = entry.path.to_lowercase();
 
         let score = if let Some(ch) = effective_channel {
-            let ch_low = ch.to_ascii_lowercase();
+            let ch_low = ch.to_lowercase();
             if ch_low.starts_with(&q) {
                 let exact = u8::from(ch_low != q);
                 Some((0u8, exact))
             } else if live_handle
                 .as_deref()
-                .is_some_and(|h| h.to_ascii_lowercase().starts_with(&q))
+                .is_some_and(|h| h.to_lowercase().starts_with(&q))
             {
                 Some((0u8, 1))
             } else if ch_low.contains(&q) {

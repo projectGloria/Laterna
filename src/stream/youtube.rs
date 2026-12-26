@@ -555,7 +555,14 @@ pub fn parse_storyboard(spec: &str, duration_secs: f64) -> Option<Storyboard> {
     let columns: u32 = fields[3].parse().ok()?;
     let rows: u32 = fields[4].parse().ok()?;
     let interval_ms: u64 = fields[5].parse().ok()?;
-    if tile_width == 0 || tile_height == 0 || columns == 0 || rows == 0 || count == 0 {
+    if tile_width == 0
+        || tile_height == 0
+        || tile_width > 1024
+        || tile_height > 1024
+        || columns == 0
+        || rows == 0
+        || count == 0
+    {
         return None;
     }
     let tile_seconds = if interval_ms > 0 {
@@ -565,8 +572,11 @@ pub fn parse_storyboard(spec: &str, duration_secs: f64) -> Option<Storyboard> {
     } else {
         2.0
     };
-    let per_fragment = columns.checked_mul(rows).filter(|&n| n > 0)?;
+    let per_fragment = columns.checked_mul(rows).filter(|&n| n > 0 && n <= 1024)?;
     let fragment_count = count.div_ceil(per_fragment).max(1);
+    if fragment_count > 2000 {
+        return None;
+    }
     let expanded = base
         .replace("$L", &level_idx.to_string())
         .replace("$N", fields[6]);

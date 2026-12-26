@@ -242,6 +242,8 @@ export component HistoryRow inherits TouchArea {
 
         clear-cache-btn := TouchArea {
             visible: root.has-cache-btn && root.row-hovered;
+            accessible-role: button;
+            accessible-label: "Clear cached segments";
             x: parent.width - (root.show-personal-move ? 110px : 84px) * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -271,6 +273,8 @@ export component HistoryRow inherits TouchArea {
 
         move-btn := TouchArea {
             visible: root.editable && root.show-personal-move && root.row-hovered;
+            accessible-role: button;
+            accessible-label: "Move to personal history";
             x: parent.width - 84px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -300,6 +304,8 @@ export component HistoryRow inherits TouchArea {
 
         edit-btn := TouchArea {
             visible: root.editable && root.row-hovered;
+            accessible-role: button;
+            accessible-label: "Edit item";
             x: parent.width - 58px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;
@@ -329,6 +335,8 @@ export component HistoryRow inherits TouchArea {
 
         remove-btn := TouchArea {
             visible: root.editable && root.row-hovered;
+            accessible-role: button;
+            accessible-label: "Remove item";
             x: parent.width - 32px * root.ui-scale;
             y: (parent.height - self.height) / 2;
             width: 24px * root.ui-scale;

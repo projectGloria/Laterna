@@ -70,6 +70,7 @@ pub fn detach(host: HWND) {
     };
     // SAFETY: the host clears the handle when the overlay is destroyed, so it is still valid.
     unsafe {
+        let _ = RemoveWindowSubclass(overlay, Some(subclass_proc), SUBCLASS_ID);
         let _ = ShowWindow(overlay, SW_HIDE);
         SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, 0);
     }
@@ -110,9 +111,10 @@ fn handle_message(
         // winit rewrites all extended styles whenever one of its own flags changes.
         WM_STYLECHANGING if wparam.0 as i32 == GWL_EXSTYLE.0 => {
             // SAFETY: `lparam` is a STYLESTRUCT whose new style may be changed.
-            let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
-            styles.styleNew |= (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0;
-            styles.styleNew &= !WS_EX_APPWINDOW.0;
+            if let Some(styles) = unsafe { (lparam.0 as *mut STYLESTRUCT).as_mut() } {
+                styles.styleNew |= (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0;
+                styles.styleNew &= !WS_EX_APPWINDOW.0;
+            }
             None
         }
         // Let the host handle resizing along its outer edges even though the overlay covers the

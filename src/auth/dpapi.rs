@@ -5,6 +5,23 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
+struct DpapiBuffer(CRYPT_INTEGER_BLOB);
+
+impl Drop for DpapiBuffer {
+    fn drop(&mut self) {
+        if !self.0.pbData.is_null() {
+            // SAFETY: `pbData` was allocated by DPAPI via `LocalAlloc` for `cbData` bytes.
+            unsafe {
+                let len = self.0.cbData as usize;
+                for i in 0..len {
+                    std::ptr::write_volatile(self.0.pbData.add(i), 0);
+                }
+                let _ = LocalFree(Some(HLOCAL(self.0.pbData.cast())));
+            }
+        }
+    }
+}
+
 /// Encrypts `plain` using the current Windows user's DPAPI key.
 pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
@@ -27,22 +44,15 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     }
     .map_err(|err| format!("CryptProtectData failed: {err}"))?;
 
-    if output.pbData.is_null() {
+    let guard = DpapiBuffer(output);
+    if guard.0.pbData.is_null() {
         return Err("CryptProtectData returned null buffer".to_owned());
     }
-    // SAFETY: `output.pbData` is valid for `output.cbData` bytes and was allocated by DPAPI
-    // via LocalAlloc; we copy it, zero the OS buffer, and immediately release it with `LocalFree`.
-    let result = unsafe {
-        let len = output.cbData as usize;
-        let slice = std::slice::from_raw_parts(output.pbData, len);
-        let vec = slice.to_vec();
-        for i in 0..len {
-            std::ptr::write_volatile(output.pbData.add(i), 0);
-        }
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        vec
+    // SAFETY: `guard.0.pbData` is valid for `guard.0.cbData` bytes; `guard` zeroes and frees it on drop.
+    let vec = unsafe {
+        std::slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize).to_vec()
     };
-    Ok(result)
+    Ok(vec)
 }
 
 /// Decrypts a blob previously produced by [`protect`].
@@ -67,22 +77,15 @@ pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     }
     .map_err(|err| format!("CryptUnprotectData failed: {err}"))?;
 
-    if output.pbData.is_null() {
+    let guard = DpapiBuffer(output);
+    if guard.0.pbData.is_null() {
         return Err("CryptUnprotectData returned null buffer".to_owned());
     }
-    // SAFETY: `output.pbData` is valid for `output.cbData` bytes and was allocated by DPAPI
-    // via LocalAlloc; we copy it, zero the OS buffer, and immediately release it with `LocalFree`.
-    let result = unsafe {
-        let len = output.cbData as usize;
-        let slice = std::slice::from_raw_parts(output.pbData, len);
-        let vec = slice.to_vec();
-        for i in 0..len {
-            std::ptr::write_volatile(output.pbData.add(i), 0);
-        }
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        vec
+    // SAFETY: `guard.0.pbData` is valid for `guard.0.cbData` bytes; `guard` zeroes and frees it on drop.
+    let vec = unsafe {
+        std::slice::from_raw_parts(guard.0.pbData, guard.0.cbData as usize).to_vec()
     };
-    Ok(result)
+    Ok(vec)
 }
 
 #[cfg(test)]

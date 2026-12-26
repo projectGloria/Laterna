@@ -160,10 +160,19 @@ impl Source {
     }
 
     fn local(&self, media: &Media, download: bool) -> Option<String> {
+        let kind = if media.key == "a"
+            || matches!(
+                media.extension.as_str(),
+                "m4a" | "aac" | "opus" | "ogg" | "mp3" | "flac" | "weba"
+            ) {
+            "audio"
+        } else {
+            "video"
+        };
         proxy::shared_url(
             &media.url,
             media.playlist,
-            &format!("video/{}", media.extension),
+            &format!("{kind}/{}", media.extension),
             &self.cache_id,
             &media.key,
             &self.headers,
@@ -195,10 +204,10 @@ impl Source {
                 audio_only,
             } => {
                 let (video, audio) = proxy::hls_parts(url, *height, &self.cache_id, &self.headers)?;
-                let part = |url| (url, true, "mp4".to_owned());
+                let part = |url, ext: &str| (url, true, ext.to_owned());
                 match (audio_only, audio) {
                     (true, audio) => (None, Some((audio?, true, "m4a".to_owned()))),
-                    (false, audio) => (Some(part(video)), audio.map(part)),
+                    (false, audio) => (Some(part(video, "mp4")), audio.map(|u| part(u, "m4a"))),
                 }
             }
             Parts::Separate { video, audio } => {

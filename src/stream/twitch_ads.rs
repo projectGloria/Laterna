@@ -9,6 +9,8 @@ struct Segment<'a> {
     ad: bool,
     /// The `EXT-X-MAP` in force.
     map: Option<&'a str>,
+    /// The `EXT-X-KEY` in force.
+    key: Option<&'a str>,
 }
 
 /// The playlist without ads: `text` as it is if there are none, or `None` if nothing else is left.
@@ -23,6 +25,7 @@ pub fn strip(text: &str) -> Option<String> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut lines = Vec::new();
     let mut map = None;
+    let mut key = None;
     let mut ad = false;
     let mut ended = false;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -32,6 +35,7 @@ pub fn strip(text: &str) -> Option<String> {
                 lines: std::mem::take(&mut lines),
                 ad,
                 map,
+                key,
             });
             ad = false;
         } else if line == "#EXT-X-ENDLIST" {
@@ -43,6 +47,8 @@ pub fn strip(text: &str) -> Option<String> {
                 ad = info.split_once(',').map(|(_, title)| title.trim()) != Some("live");
             } else if line.starts_with("#EXT-X-MAP:") {
                 map = Some(line);
+            } else if line.starts_with("#EXT-X-KEY:") {
+                key = Some(line);
             }
             let belongs_to_segment = line.starts_with("#EXTINF:")
                 || line.starts_with("#EXT-X-MAP:")
@@ -72,16 +78,25 @@ pub fn strip(text: &str) -> Option<String> {
             .strip_prefix("#EXT-X-MEDIA-SEQUENCE:")
             .and_then(|number| number.trim().parse::<u64>().ok());
         match sequence {
-            Some(first) => push(&format!("#EXT-X-MEDIA-SEQUENCE:{}", first + start as u64)),
+            Some(first) => push(&format!(
+                "#EXT-X-MEDIA-SEQUENCE:{}",
+                first.saturating_add(start as u64)
+            )),
             None => push(line),
         }
     }
     let kept = &segments[start..end];
-    if let Some(first) = kept.first()
-        && let Some(map) = first.map
-        && !first.lines.contains(&map)
-    {
-        push(map);
+    if let Some(first) = kept.first() {
+        if let Some(key) = first.key
+            && !first.lines.contains(&key)
+        {
+            push(key);
+        }
+        if let Some(map) = first.map
+            && !first.lines.contains(&map)
+        {
+            push(map);
+        }
     }
     for line in kept.iter().flat_map(|segment| &segment.lines) {
         push(line);
@@ -150,5 +165,17 @@ mod tests {
         assert_eq!(out.matches("live.mp4").count(), 1);
         assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:2\n"));
         assert!(out.ends_with("b\n#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn preserves_key_and_saturates_max_sequence() {
+        let text = format!(
+            "{HEADER}#EXT-X-MEDIA-SEQUENCE:{}\n{AD_RANGE}#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n\
+             #EXTINF:2.0,Ad\na\n#EXTINF:2.0,live\nb\n",
+            u64::MAX
+        );
+        let out = strip(&text).unwrap_or_default();
+        assert!(out.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n"));
+        assert!(out.contains(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", u64::MAX)));
     }
 }

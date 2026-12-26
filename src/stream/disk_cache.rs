@@ -19,6 +19,7 @@ static RANGES_CACHE: Mutex<Option<RangesMap>> = Mutex::new(None);
 static RANGES_IO_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+static WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 static TMP_SWEPT: AtomicBool = AtomicBool::new(false);
 /// When each video's [`LAST_USED_FILE`] was last touched by this process.
 static LAST_TOUCHED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
@@ -62,9 +63,40 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     Err(std::io::Error::last_os_error())
 }
 
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_valid_video_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
+        && !is_reserved_windows_name(id)
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -75,6 +107,7 @@ fn is_valid_seg_key(key: &str) -> bool {
         && key.len() <= 64
         && !key.contains("..")
         && !key.starts_with('.')
+        && !is_reserved_windows_name(key)
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
@@ -98,13 +131,22 @@ fn segment_path_in(root: &Path, video_id: &str, seg_key: &str) -> Option<PathBuf
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp = path.with_file_name(format!(".tmp.{pid}.{seq}"));
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        if path.file_name().is_some_and(|n| n == "ranges.json") {
+            f.sync_data()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -177,9 +219,13 @@ fn evict_if_over_budget(root: &Path, keep_video_id: &str, max_bytes: u64) {
         if name == keep_video_id {
             continue;
         }
+        let _io_guard = RANGES_IO_LOCK.lock();
         let _ = fs::remove_dir_all(&path);
         if let Some(map) = RANGES_CACHE.lock().as_mut() {
             map.remove(&name);
+        }
+        if let Some(touched) = LAST_TOUCHED.lock().as_mut() {
+            touched.remove(&name);
         }
         total = total.saturating_sub(size);
     }
@@ -231,12 +277,17 @@ fn write_segment_in(root: &Path, video_id: &str, seg_key: &str, bytes: &[u8]) {
     let Some(path) = segment_path_in(root, video_id, seg_key) else {
         return;
     };
-    if atomic_write(&path, bytes).is_ok()
-        && WRITE_COUNT
+    if atomic_write(&path, bytes).is_ok() {
+        const EVICT_CHECK_BYTES: u64 = 32 * 1024 * 1024;
+        let count_due = WRITE_COUNT
             .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(EVICT_CHECK_INTERVAL)
-    {
-        clean_up_in_background(root.to_owned(), video_id.to_owned());
+            .is_multiple_of(EVICT_CHECK_INTERVAL);
+        let prev_bytes = WRITE_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let bytes_due = prev_bytes / EVICT_CHECK_BYTES
+            != prev_bytes.saturating_add(bytes.len() as u64) / EVICT_CHECK_BYTES;
+        if count_due || bytes_due {
+            clean_up_in_background(root.to_owned(), video_id.to_owned());
+        }
     }
 }
 
@@ -413,6 +464,9 @@ fn clear_video_cache_in(root: &Path, video_id: &str) {
     if let Some(map) = RANGES_CACHE.lock().as_mut() {
         map.remove(video_id);
     }
+    if let Some(touched) = LAST_TOUCHED.lock().as_mut() {
+        touched.remove(video_id);
+    }
 }
 
 pub fn clear_all_cache() {
@@ -436,6 +490,9 @@ fn clear_all_cache_in(root: &Path) {
     }
     if let Some(map) = RANGES_CACHE.lock().as_mut() {
         map.clear();
+    }
+    if let Some(touched) = LAST_TOUCHED.lock().as_mut() {
+        touched.clear();
     }
 }
 

@@ -383,7 +383,7 @@ fn label(format: &Map<String, Value>, height: Option<u32>) -> String {
     match height {
         Some(height) => {
             let fps = number(format, "fps").unwrap_or(0.0);
-            if fps > 30.5 {
+            if fps.is_finite() && fps > 30.5 && fps <= 1000.0 {
                 format!("{height}p{}", fps.round() as u32)
             } else {
                 format!("{height}p")
@@ -448,24 +448,34 @@ fn storyboard(formats: &[&Map<String, Value>]) -> Option<Storyboard> {
         .iter()
         .filter(|format| is_storyboard(format))
         .filter_map(|format| {
-            let int = |key| {
+            let int = |key, max| {
                 number(format, key)
-                    .filter(|n| n.is_finite() && *n >= 1.0 && *n <= f64::from(u32::MAX))
+                    .filter(|n| n.is_finite() && *n >= 1.0 && *n <= f64::from(max))
                     .map(|n| n as u32)
             };
             let fps = number(format, "fps").filter(|fps| fps.is_finite() && *fps > 0.0)?;
+            let tile_seconds = 1.0 / fps;
+            if !tile_seconds.is_finite() {
+                return None;
+            }
+            let tile_width = int("width", 1024)?;
+            let tile_height = int("height", 1024)?;
+            let columns = int("columns", 1024)?;
+            let rows = int("rows", 1024)?;
+            columns.checked_mul(rows).filter(|&p| p <= 1024)?;
             let fragments: Vec<String> = format
                 .get("fragments")?
                 .as_array()?
                 .iter()
+                .take(2001)
                 .filter_map(|fragment| fragment.get("url")?.as_str().map(str::to_owned))
                 .collect();
-            (!fragments.is_empty()).then_some(Storyboard {
-                tile_width: int("width")?,
-                tile_height: int("height")?,
-                columns: int("columns")?,
-                rows: int("rows")?,
-                tile_seconds: 1.0 / fps,
+            (!fragments.is_empty() && fragments.len() <= 2000).then_some(Storyboard {
+                tile_width,
+                tile_height,
+                columns,
+                rows,
+                tile_seconds,
                 fragments,
             })
         })

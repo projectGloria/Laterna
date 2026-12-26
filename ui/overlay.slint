@@ -137,6 +137,9 @@ export component OverlayWindow inherits Window {
     in property <bool> block-ads: true;
     in property <string> download-folder;
     in property <bool> download-folder-custom;
+    in property <string> screenshot-folder;
+    in property <bool> screenshot-folder-custom;
+    in property <bool> can-screenshot;
     // Downloads (Ctrl+D), and their panel (Ctrl+J).
     in property <bool> can-download;
     in-out property <bool> download-menu-open;
@@ -195,7 +198,7 @@ export component OverlayWindow inherits Window {
         || speed-button.pressed || repeat-button.pressed || open.pressed || pip-button.pressed
         || fullscreen-button.pressed || minimize.pressed || maximize.pressed || close.pressed
         || resumed.pressed || menu-button.pressed || history-button.pressed
-        || download-button.pressed || boost-bar.pressed;
+        || download-button.pressed;
     // The downloads panel is shown, and the pointer neither on it nor on the button that toggles it.
     out property <bool> outside-downloads: downloads-panel.visible
         && !(touch.mouse-x >= downloads-panel.x && touch.mouse-x < downloads-panel.x + downloads-panel.width
@@ -273,6 +276,9 @@ export component OverlayWindow inherits Window {
     callback downloads-closed();
     callback download-folder-change();
     callback download-folder-reset();
+    callback take-screenshot();
+    callback screenshot-folder-change();
+    callback screenshot-folder-reset();
     callback options-focus-input(target: int);
     callback options-add-channel(site: int);
     callback options-reorder-channel(site: int, from-index: int, to-index: int);
@@ -748,12 +754,7 @@ export component OverlayWindow inherits Window {
             property <bool> has-menu: root.menu-rows.length > 0;
             property <bool> show-quality: self.has-menu || root.quality-label != "";
             property <length> btn-w: 38px * self.s;
-            property <length> after-vol: self.wide ? 128px * self.s + self.boost-width : 44px * self.s;
-            // The second slider, for the volume beyond 100. It stays while either is held, so that
-            // nothing moves under the pointer.
-            property <bool> boosted: self.wide && (root.volume > 100 || boost-bar.pressed
-                || (volume-bar.pressed && volume-bar.was-boosted));
-            property <length> boost-width: self.boosted ? 64px * self.s : 0px;
+            property <length> after-vol: self.wide ? 128px * self.s : 44px * self.s;
             property <length> speed-width: self.wide
                 ? max(speed-text.preferred-width + 16px * self.s, self.btn-w) : 0px;
             property <length> menu-width: self.show-quality
@@ -764,8 +765,9 @@ export component OverlayWindow inherits Window {
             property <length> download-width: !root.can-download ? 0px
                 : self.downloading ? max(download-widest.preferred-width + 14px * self.s, self.btn-w) : self.btn-w;
             property <bool> downloading: root.download-state == 1 || root.download-state == 2;
+            property <length> screenshot-width: root.can-screenshot ? self.btn-w : 0px;
             property <length> right-width: root.width < 340px ? 0px
-                : self.after-vol + self.speed-width + 5 * self.btn-w + self.download-width + self.menu-width + 4px * self.s;
+                : self.after-vol + self.speed-width + 5 * self.btn-w + self.download-width + self.screenshot-width + self.menu-width + 4px * self.s;
             property <length> cache-width: self.wide && root.cache-text != ""
                 ? cache-label.preferred-width + 14px * self.s : 0px;
             // The plugins' buttons, between the seekbar and the controls on the right. They show
@@ -1056,22 +1058,27 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
+                // Beyond 100, the same slider goes from 100 to 200, in amber over the full bar.
                 volume-bar := TouchArea {
                     visible: bar.wide;
                     x: 40px * bar.s;
                     width: 84px * bar.s;
                     property <float> pointed: clamp((self.mouse-x - 4px * bar.s) / max(self.width - 8px * bar.s, 1px), 0, 1);
-                    property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100, 0, 1);
-                    property <bool> was-boosted;
+                    property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100 - (self.boosted ? 1 : 0), 0, 1);
+                    // Whether it was beyond 100 when it was pressed. A drag keeps to its range, so
+                    // that the volume doesn't jump under the pointer.
+                    property <bool> held-boosted;
+                    property <bool> boosted: self.pressed ? self.held-boosted : root.volume > 100;
+                    property <float> pointed-volume: (self.held-boosted ? 100 : 0) + self.pointed * 100;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                            self.was-boosted = root.volume > 100;
-                            root.set-volume(self.pointed * 100);
+                            self.held-boosted = root.volume > 100;
+                            root.set-volume(self.pointed-volume);
                         }
                     }
                     moved => {
                         if (self.pressed) {
-                            root.set-volume(self.pointed * 100);
+                            root.set-volume(self.pointed-volume);
                         }
                     }
 
@@ -1084,9 +1091,17 @@ export component OverlayWindow inherits Window {
 
                         Rectangle {
                             x: 0;
-                            width: parent.width * volume-bar.shown;
+                            width: parent.width * (volume-bar.boosted ? 1 : volume-bar.shown);
                             border-radius: parent.border-radius;
                             background: root.muted ? #ffffff80 : white;
+                        }
+
+                        Rectangle {
+                            visible: volume-bar.boosted;
+                            x: 0;
+                            width: parent.width * volume-bar.shown;
+                            border-radius: parent.border-radius;
+                            background: root.muted ? #c0c0c0 : #ffb020;
                         }
                     }
 
@@ -1095,58 +1110,16 @@ export component OverlayWindow inherits Window {
                         width: max(12px * bar.s, 9px);
                         height: self.width;
                         border-radius: self.width / 2;
-                        background: root.muted ? #c0c0c0 : white;
-                    }
-                }
-
-                // From 100 to 200.
-                boost-bar := TouchArea {
-                    visible: bar.boosted;
-                    x: volume-bar.x + volume-bar.width;
-                    width: 64px * bar.s;
-                    property <float> pointed: clamp((self.mouse-x - 4px * bar.s) / max(self.width - 8px * bar.s, 1px), 0, 1);
-                    property <float> shown: self.pressed ? self.pointed : clamp(root.volume / 100 - 1, 0, 1);
-                    pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                            root.set-volume(100 + self.pointed * 100);
-                        }
-                    }
-                    moved => {
-                        if (self.pressed) {
-                            root.set-volume(100 + self.pointed * 100);
-                        }
-                    }
-
-                    Rectangle {
-                        x: 4px * bar.s;
-                        width: parent.width - 8px * bar.s;
-                        height: max(4px * bar.s, 3px);
-                        border-radius: self.height / 2;
-                        background: #ffb02050;
-
-                        Rectangle {
-                            x: 0;
-                            width: parent.width * boost-bar.shown;
-                            border-radius: parent.border-radius;
-                            background: root.muted ? #ffffff80 : #ffb020;
-                        }
-                    }
-
-                    Rectangle {
-                        x: 4px * bar.s + (parent.width - 8px * bar.s - self.width) * boost-bar.shown;
-                        width: max(12px * bar.s, 9px);
-                        height: self.width;
-                        border-radius: self.width / 2;
-                        background: root.muted ? #c0c0c0 : #ffb020;
+                        background: root.muted ? #c0c0c0 : volume-bar.boosted ? #ffb020 : white;
                     }
                 }
 
                 // The volume beyond 100, over its slider or, without one, over the speaker.
                 Text {
                     visible: root.volume > 100;
-                    x: bar.wide ? boost-bar.x : 0px;
+                    x: bar.wide ? volume-bar.x : 0px;
                     y: 3px * bar.s;
-                    width: bar.wide ? boost-bar.width : mute.width;
+                    width: bar.wide ? volume-bar.width : mute.width;
                     horizontal-alignment: center;
                     text: Math.round(root.volume) + "%";
                     color: root.muted ? #ffffff80 : #ffb020;
@@ -1368,10 +1341,23 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                history-button := BarButton {
+                screenshot-button := BarButton {
+                    visible: root.can-screenshot;
                     x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width + bar.download-width;
+                    width: bar.screenshot-width;
+                    ui-scale: bar.s;
+                    label: "Take screenshot";
+                    stroke-commands: "M 2 4.5 H 4.8 L 5.8 3 H 10.2 L 11.2 4.5 H 14 A 1 1 0 0 1 15 5.5 V 12.5 A 1 1 0 0 1 14 13.5 H 2 A 1 1 0 0 1 1 12.5 V 5.5 A 1 1 0 0 1 2 4.5 Z M 8 6.5 A 2.2 2.2 0 1 0 8 10.9 A 2.2 2.2 0 1 0 8 6.5 Z";
+                    clicked => {
+                        root.take-screenshot();
+                    }
+                }
+
+                history-button := BarButton {
+                    x: bar.after-vol + bar.speed-width + bar.btn-w + bar.menu-width + bar.download-width + bar.screenshot-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
+                    label: "Watch history";
                     stroke-commands: "M 8 2 A 6 6 0 1 1 2.8 5 M 2.5 2 V 5.5 H 6 M 8 4.8 V 8.2 L 10.5 9.8";
                     clicked => {
                         root.toggle-history();
@@ -1379,9 +1365,10 @@ export component OverlayWindow inherits Window {
                 }
 
                 open := BarButton {
-                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width + bar.download-width;
+                    x: bar.after-vol + bar.speed-width + 2 * bar.btn-w + bar.menu-width + bar.download-width + bar.screenshot-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
+                    label: "Open file";
                     fill-commands: "M 1 2.5 H 6 L 7.5 4 H 15 V 13.5 H 1 Z";
                     clicked => {
                         root.open-file();
@@ -1389,9 +1376,10 @@ export component OverlayWindow inherits Window {
                 }
 
                 pip-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width + bar.download-width;
+                    x: bar.after-vol + bar.speed-width + 3 * bar.btn-w + bar.menu-width + bar.download-width + bar.screenshot-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
+                    label: "Picture-in-Picture";
                     fill-commands: root.pip ? "M 3 4 H 9 V 8.5 H 3 Z" : "M 8 8 H 13 V 12 H 8 Z";
                     stroke-commands: "M 1.5 2.5 H 14.5 V 13.5 H 1.5 Z";
                     clicked => {
@@ -1400,9 +1388,10 @@ export component OverlayWindow inherits Window {
                 }
 
                 fullscreen-button := BarButton {
-                    x: bar.after-vol + bar.speed-width + 4 * bar.btn-w + bar.menu-width + bar.download-width;
+                    x: bar.after-vol + bar.speed-width + 4 * bar.btn-w + bar.menu-width + bar.download-width + bar.screenshot-width;
                     width: bar.btn-w;
                     ui-scale: bar.s;
+                    label: "Fullscreen";
                     stroke-commands: root.fullscreen
                         ? "M 5.5 1 V 5.5 H 1 M 10.5 1 V 5.5 H 15 M 15 10.5 H 10.5 V 15 M 5.5 15 V 10.5 H 1"
                         : "M 1.5 5.5 V 1.5 H 5.5 M 10.5 1.5 H 14.5 V 5.5 M 14.5 10.5 V 14.5 H 10.5 M 5.5 14.5 H 1.5 V 10.5";
@@ -3723,12 +3712,94 @@ export component OverlayWindow inherits Window {
                             }
                         }
                     }
+
+                    // Row 6b: Screenshot folder
+                    Rectangle {
+                        height: 36px * options-card.s;
+                        background: #14171f;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+
+                        Text {
+                            x: 12px * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "Screenshot folder";
+                            color: #ffffffe0;
+                            font-size: max(12px * options-card.s, 10px);
+                        }
+
+                        Text {
+                            x: 128px * options-card.s;
+                            width: parent.width - self.x - (root.screenshot-folder-custom ? 152px : 90px) * options-card.s;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            text: root.screenshot-folder;
+                            overflow: elide;
+                            color: #5cb8ff;
+                            font-size: max(11px * options-card.s, 9.5px);
+                        }
+
+                        ss-folder-reset-btn := TouchArea {
+                            visible: root.screenshot-folder-custom;
+                            x: parent.width - 142px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 56px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Reset screenshot folder";
+                            clicked => { root.screenshot-folder-reset(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff28;
+                                background: ss-folder-reset-btn.has-hover ? #ffffff1c : #ffffff0c;
+
+                                Text {
+                                    text: "Reset";
+                                    color: #ffffffe0;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        ss-folder-change-btn := TouchArea {
+                            x: parent.width - 80px * options-card.s;
+                            y: (parent.height - self.height) / 2;
+                            width: 70px * options-card.s;
+                            height: 24px * options-card.s;
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Change screenshot folder";
+                            clicked => { root.screenshot-folder-change(); }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #ffffff28;
+                                background: ss-folder-change-btn.has-hover ? #ffffff1c : #ffffff0c;
+
+                                Text {
+                                    text: "Change…";
+                                    color: #ffffffe0;
+                                    font-size: max(11px * options-card.s, 9.5px);
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Watch Order / History header bar
                 Text {
                     x: options-card.pad;
-                    y: options-card.header-h + 276px * options-card.s;
+                    y: options-card.header-h + 318px * options-card.s;
                     height: 24px * options-card.s;
                     vertical-alignment: center;
                     text: root.options-history-view ? "POINTS & WATCH HISTORY" : "WATCH ORDERS (DRAG)";
@@ -3740,7 +3811,7 @@ export component OverlayWindow inherits Window {
                 Text {
                     visible: root.options-watch-summary != "";
                     x: options-card.pad + 150px * options-card.s;
-                    y: options-card.header-h + 276px * options-card.s;
+                    y: options-card.header-h + 318px * options-card.s;
                     width: parent.width - self.x - options-card.pad - 114px * options-card.s;
                     height: 24px * options-card.s;
                     vertical-alignment: center;
@@ -3754,7 +3825,7 @@ export component OverlayWindow inherits Window {
 
                 see-history-btn := TouchArea {
                     x: parent.width - options-card.pad - 108px * options-card.s;
-                    y: options-card.header-h + 276px * options-card.s;
+                    y: options-card.header-h + 318px * options-card.s;
                     width: 108px * options-card.s;
                     height: 24px * options-card.s;
                     mouse-cursor: pointer;
@@ -3782,7 +3853,7 @@ export component OverlayWindow inherits Window {
                 HorizontalLayout {
                     visible: !root.options-history-view;
                     x: options-card.pad;
-                    y: options-card.header-h + 306px * options-card.s;
+                    y: options-card.header-h + 348px * options-card.s;
                     width: parent.width - 2 * options-card.pad;
                     height: parent.height - self.y - 16px * options-card.s;
                     spacing: 10px * options-card.s;
@@ -4195,7 +4266,7 @@ export component OverlayWindow inherits Window {
                 Rectangle {
                     visible: root.options-history-view;
                     x: options-card.pad;
-                    y: options-card.header-h + 306px * options-card.s;
+                    y: options-card.header-h + 348px * options-card.s;
                     width: parent.width - 2 * options-card.pad;
                     height: parent.height - self.y - 16px * options-card.s;
                     background: #14171f;

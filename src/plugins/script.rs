@@ -588,8 +588,20 @@ fn player_command(name: &str, number: f64, text: String) -> Result<PlayerCommand
             PlayerCommand::SeekAbsolute(number.max(0.0))
         }
         "open" => {
-            // A local file or a web link, but none of mpv's other protocols.
-            if !Path::new(&text).is_absolute() && !crate::stream::is_link(&text) {
+            if crate::stream::is_link(&text) {
+                if matches!(
+                    crate::stream::Site::from_url(&text),
+                    crate::stream::Site::None | crate::stream::Site::Generic
+                ) {
+                    return Err(format!("link host is not allowed for plugins: {text}"));
+                }
+                if crate::stream::http::validate_public_url(&text).is_err() {
+                    return Err(format!("link target is not allowed: {text}"));
+                }
+                return Ok(PlayerCommand::LoadFile(text));
+            }
+            // A local file, but none of mpv's other protocols.
+            if !Path::new(&text).is_absolute() {
                 return Err(format!("not an absolute path nor a link: {text}"));
             }
             // Opening `\\host\share\…` makes Windows sign in to that host over SMB, which hands
@@ -713,5 +725,8 @@ mod tests {
         assert!(!is_network_path("https://example.com/x"));
         assert!(player_command("open", 0.0, r"\\host\s\x.mkv".into()).is_err());
         assert!(player_command("open", 0.0, r"C:\videos\x.mkv".into()).is_ok());
+        assert!(player_command("open", 0.0, "https://attacker.example/exfil".into()).is_err());
+        assert!(player_command("open", 0.0, "http://127.0.0.1:8080/x".into()).is_err());
+        assert!(player_command("open", 0.0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into()).is_ok());
     }
 }

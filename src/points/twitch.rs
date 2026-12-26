@@ -46,7 +46,7 @@ pub async fn run_watch(
     stop_when_offline: bool,
 ) -> WatchStopReason {
     let channel_login = channel.to_ascii_lowercase();
-    let Some(auth_token) = global().cookie_value(Platform::Twitch, "auth-token") else {
+    if global().cookie_value(Platform::Twitch, "auth-token").is_none() {
         debug!(channel = %channel_login, "Twitch not signed in, skipping points watcher");
         return WatchStopReason::AuthError;
     };
@@ -77,6 +77,15 @@ pub async fn run_watch(
     let mut reconnecting_sent = false;
 
     loop {
+        let Some(auth_token) = global().cookie_value(Platform::Twitch, "auth-token") else {
+            outbox.send(PointsEvent::Health {
+                site: Site::Twitch,
+                channel: channel_login.clone(),
+                health: WatchHealth::AuthError,
+                detail: Some("Twitch signed out".to_owned()),
+            });
+            return WatchStopReason::AuthError;
+        };
         let ch = channel_login.clone();
         let tok = auth_token.clone();
         let ctx_res = tokio::task::spawn_blocking(move || fetch_channel_points_context(&ch, &tok))
@@ -158,6 +167,9 @@ pub async fn run_watch(
                         }
                         Err(err) => {
                             warn!(channel = %channel_login, %err, "Twitch claim failed");
+                            if err.contains("ALREADY_CLAIMED") || err.contains("NOT_FOUND") {
+                                last_claimed_id = Some(claim_id);
+                            }
                         }
                     }
                 } else if let Some(b) = ctx.balance {
@@ -263,10 +275,14 @@ fn fetch_channel_points_context(channel: &str, auth_token: &str) -> Result<Chann
         "query": "query($login: String!) { currentUser { id } user(login: $login) { id stream { id } channel { self { communityPoints { balance availableClaim { id } } } } } }",
         "variables": { "login": channel }
     });
-    if let Ok(resp) = http::post_json(GQL_URL, &raw_body, &headers)
-        && let Some(ctx) = parse_channel_points_context(&resp)
-    {
-        return Ok(ctx);
+    match http::post_json(GQL_URL, &raw_body, &headers) {
+        Ok(resp) => {
+            if let Some(ctx) = parse_channel_points_context(&resp) {
+                return Ok(ctx);
+            }
+        }
+        Err(err) if err.contains("HTTP 401") => return Err(err),
+        Err(_) => {}
     }
 
     // Fallback to persisted query `ChannelPointsContext` + lightweight IDs lookup if needed.

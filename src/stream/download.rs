@@ -523,13 +523,46 @@ struct InfoFile(PathBuf);
 
 impl InfoFile {
     fn write(info: &serde_json::Value) -> Result<Self, String> {
+        use std::io::Write as _;
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("laterna_download_{}_{number}.json", std::process::id());
-        let file = Self(std::env::temp_dir().join(name));
-        std::fs::write(&file.0, info.to_string())
-            .map_err(|err| format!("could not write {}: {err}", file.0.display()))?;
-        Ok(file)
+        let rand_tag: u64 = rand::random();
+        let name = format!(
+            "laterna_download_{}_{number}_{rand_tag:016x}.json",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|err| format!("could not create {}: {err}", path.display()))?;
+        if let Err(err) = f.write_all(info.to_string().as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("could not write {}: {err}", path.display()));
+        }
+        Ok(Self(path))
+    }
+}
+
+/// Removes orphaned `laterna_download_*.json` files left behind by prior crashes.
+pub fn cleanup_stale_info_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix("laterna_download_")
+            && name.ends_with(".json")
+            && let Some(pid_str) = rest.split('_').next()
+            && let Ok(pid) = pid_str.parse::<u32>()
+            && pid != my_pid
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -602,8 +635,10 @@ async fn run(
         } else if let Some(path) = line.strip_prefix(FILE) {
             file = parse::<PathBuf>(path);
         } else if line.starts_with("ERROR:") {
-            errors.push_str(&line);
-            errors.push('\n');
+            if errors.len() < 16 * 1024 {
+                errors.push_str(&line);
+                errors.push('\n');
+            }
         } else {
             debug!("yt-dlp: {line}");
         }
@@ -636,11 +671,19 @@ fn lines<R: AsyncRead + Unpin>(pipe: R) -> Lines<R> {
 /// The next line, or `None` with `pipe` cleared at its end. Never returns for a cleared one.
 /// Nothing is lost if this is dropped while it waits.
 async fn next_line<R: AsyncRead + Unpin>(pipe: &mut Option<Lines<R>>) -> Option<String> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
     let Some(lines) = pipe.as_mut() else {
         return std::future::pending().await;
     };
     match lines.next_segment().await {
-        Ok(Some(line)) => Some(String::from_utf8_lossy(&line).trim_end().to_owned()),
+        Ok(Some(line)) => {
+            let capped = if line.len() > MAX_LINE_BYTES {
+                &line[..MAX_LINE_BYTES]
+            } else {
+                &line[..]
+            };
+            Some(String::from_utf8_lossy(capped).trim_end().to_owned())
+        }
         _ => {
             *pipe = None;
             None

@@ -36,8 +36,9 @@ const ERROR_LIMIT: usize = 160;
 
 /// Whether `text` is a link to resolve rather than a file.
 pub fn is_link(text: &str) -> bool {
-    let lower = text.get(..8).unwrap_or(text).to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let b = text.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
 }
 
 /// Known streaming sites that get a branded icon in the title bar and loading overlay.
@@ -144,10 +145,8 @@ impl Site {
 }
 
 fn extract_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host = host_port.split(':').next()?;
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.');
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
@@ -703,6 +702,9 @@ fn channel_avatar_cache_put(channel_id: &str, pixels: AvatarPixels) {
 }
 
 fn download_and_decode_avatar(url: &str) -> Option<AvatarPixels> {
+    if http::validate_public_url(url).is_err() {
+        return None;
+    }
     let bytes = match http::get_bytes_with_fallback(url, &[]) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -710,7 +712,7 @@ fn download_and_decode_avatar(url: &str) -> Option<AvatarPixels> {
             return None;
         }
     };
-    let decoded = match image::load_from_memory(&bytes) {
+    let decoded = match http::decode_image_bounded(&bytes) {
         Ok(img) => img,
         Err(err) => {
             debug!(url, %err, "avatar image decode failed");
@@ -1011,6 +1013,7 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     let site = Site::from_url(url);
     let (mut command, _cookies) = ytdlp_command(&program, site);
     command.args([
+        "--ignore-config",
         "-J",
         "--no-playlist",
         "--no-warnings",
@@ -1022,23 +1025,72 @@ async fn resolve_ytdlp(url: &str) -> Result<StreamInfo, ResolveError> {
     if site == Site::YouTube {
         command.args(["--extractor-args", "youtube:skip=translated_subs"]);
     }
-    command.arg("--").arg(url).stdin(Stdio::null());
-    let (child, _job) = spawn_ytdlp(&mut command).map_err(failed)?;
-    let output = tokio::time::timeout(RESOLVE_TIMEOUT, child.wait_with_output())
+    command
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, _job) = spawn_ytdlp(&mut command).map_err(failed)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_capped = |pipe: Option<tokio::process::ChildStdout>, limit: usize| async move {
+        let Some(mut pipe) = pipe else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        while out.len() < limit {
+            match tokio::io::AsyncReadExt::read(&mut pipe, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let keep = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..keep]);
+                }
+            }
+        }
+        out
+    };
+    let read_err_capped = |pipe: Option<tokio::process::ChildStderr>, limit: usize| async move {
+        let Some(mut pipe) = pipe else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while out.len() < limit {
+            match tokio::io::AsyncReadExt::read(&mut pipe, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let keep = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..keep]);
+                }
+            }
+        }
+        out
+    };
+    let output_fut = async {
+        let (out_bytes, err_bytes, status) = tokio::join!(
+            read_capped(stdout, 16 * 1024 * 1024),
+            read_err_capped(stderr, 64 * 1024),
+            child.wait()
+        );
+        status.map(|s| (s, out_bytes, err_bytes))
+    };
+    let (status, out_bytes, err_bytes) = tokio::time::timeout(RESOLVE_TIMEOUT, output_fut)
         .await
         .map_err(|_| failed("yt-dlp took too long".into()))?
         .map_err(|err| failed(format!("yt-dlp failed: {err}")))?;
     let elapsed = started.elapsed().as_secs_f64();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err_bytes);
         warn!(
             "yt-dlp failed after {elapsed:.1} s ({}): {}",
-            output.status,
+            status,
             stderr.trim()
         );
         return Err(failed(error_line(&stderr)));
     }
-    let json = String::from_utf8_lossy(&output.stdout);
+    let json = String::from_utf8_lossy(&out_bytes);
     let info = StreamInfo::parse(&json, url).map_err(failed)?;
     info!(
         "resolved in {elapsed:.1} s: {:?}, {} qualities, audio: {}, {} subtitles, storyboard: {}, live: {}",

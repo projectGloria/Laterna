@@ -20,7 +20,6 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use libloading::os::windows::Library;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, trace, warn};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -54,11 +53,12 @@ fn main() -> ExitCode {
     for warning in &settings.warnings {
         warn!("{warning}");
     }
+    if !ffi::set_c_numeric_locale() {
+        error!("setlocale(LC_NUMERIC, \"C\") failed");
+    }
     platform::win32::disable_power_throttling();
 
-    // Declared before everything that uses its function pointers, so it is unloaded last. `run`
-    // joins the mpv thread before it returns.
-    let Some((_library, api)) = load_mpv() else {
+    let Some(api) = load_mpv() else {
         return ExitCode::FAILURE;
     };
     run(api)
@@ -89,7 +89,7 @@ fn show_startup_error(message: &str) {
     }
 }
 
-fn load_mpv() -> Option<(Library, MpvApi)> {
+fn load_mpv() -> Option<MpvApi> {
     let path = match std::env::current_exe() {
         Ok(exe) => exe.with_file_name("libmpv-2.dll"),
         Err(err) => {
@@ -101,7 +101,7 @@ fn load_mpv() -> Option<(Library, MpvApi)> {
         }
     };
     let library = match ffi::load_library(&path) {
-        Ok(library) => library,
+        Ok(library) => std::sync::Arc::new(library),
         Err(err) => {
             let reason = describe(&err);
             error!("could not load {}: {}", path.display(), reason);
@@ -109,7 +109,7 @@ fn load_mpv() -> Option<(Library, MpvApi)> {
             return None;
         }
     };
-    let api = match MpvApi::resolve(&library) {
+    let api = match MpvApi::resolve(library) {
         Ok(api) => api,
         Err(err) => {
             let reason = describe(&err);
@@ -118,7 +118,7 @@ fn load_mpv() -> Option<(Library, MpvApi)> {
             return None;
         }
     };
-    // SAFETY: this function has no preconditions, and `library` is loaded.
+    // SAFETY: this function has no preconditions, and `api` holds `Arc<Library>`.
     let version = unsafe { (api.client_api_version)() };
     let (major, minor) = (version >> 16, version & 0xffff);
     let header = format!("{}.{}", ffi::MPV_MAJOR_VERSION, ffi::MPV_MINOR_VERSION);
@@ -133,7 +133,7 @@ fn load_mpv() -> Option<(Library, MpvApi)> {
         "loaded {} (client API {major}.{minor}, header {header})",
         path.display()
     );
-    Some((library, api))
+    Some(api)
 }
 
 /// An error with its causes, which is where libloading keeps the OS error.
@@ -157,6 +157,7 @@ fn run(api: MpvApi) -> ExitCode {
         }
     };
     auth::global().load_all();
+    stream::download::cleanup_stale_info_files();
     let layout = load_layout(&storage);
     let app = Rc::new(App::default());
     app.storage.get_or_init(|| storage.clone());
@@ -197,6 +198,9 @@ fn run(api: MpvApi) -> ExitCode {
         .set(config::startup_preference(&storage, SKIP_SPONSORS_KEY).is_none_or(|val| val != "0"));
     app.download_dir.replace(app::downloads::configured_folder(
         config::startup_preference(&storage, DOWNLOAD_DIR_KEY),
+    ));
+    app.screenshot_dir.replace(app::downloads::configured_folder(
+        config::startup_preference(&storage, SCREENSHOT_DIR_KEY),
     ));
     app.block_ads
         .set(config::startup_preference(&storage, BLOCK_ADS_KEY).is_none_or(|val| val != "0"));
@@ -609,6 +613,22 @@ fn run(api: MpvApi) -> ExitCode {
                 }
             })
         },
+        take_screenshot: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.take_screenshot();
+                }
+            })
+        },
+        screenshot_folder_reset: {
+            let app = weak.clone();
+            Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    app.set_screenshot_folder(None);
+                }
+            })
+        },
         options_focus_input: {
             let app = weak.clone();
             Box::new(move |target| {
@@ -683,6 +703,7 @@ fn run(api: MpvApi) -> ExitCode {
     }
     app.show_blocking();
     app.show_download_folder();
+    app.show_screenshot_folder();
     app.refresh_options_lists();
     for platform in Platform::ALL {
         if auth::global().is_signed_in(platform) {
@@ -722,7 +743,7 @@ fn run(api: MpvApi) -> ExitCode {
         );
     }
     let player =
-        match PlayerClient::spawn(api, window.video_id(), window.notifier(), storage.clone()) {
+        match PlayerClient::spawn(api.clone(), window.video_id(), window.notifier(), storage.clone()) {
             Ok(player) => app.player.get_or_init(|| player),
             Err(err) => {
                 error!(%err, "could not start the mpv thread");
@@ -754,7 +775,7 @@ fn run(api: MpvApi) -> ExitCode {
         }
         Err(err) => error!(%err, "could not start the download thread"),
     }
-    match Thumbnailer::spawn(api, window.notifier()) {
+    match Thumbnailer::spawn(api.clone(), window.notifier()) {
         Ok(thumbs) => {
             app.thumbs.replace(Some(thumbs));
         }
@@ -855,6 +876,7 @@ const ENABLE_INTRO_KEY: &str = "enable_intro";
 const SKIP_SPONSORS_KEY: &str = "skip_sponsors";
 const BLOCK_ADS_KEY: &str = "block_ads";
 const DOWNLOAD_DIR_KEY: &str = "download_dir";
+const SCREENSHOT_DIR_KEY: &str = "screenshot_dir";
 const YOUTUBE_CHANNELS_KEY: &str = "youtube_channels";
 const ERROR_TOAST: Duration = Duration::from_secs(8);
 
@@ -961,6 +983,10 @@ struct App {
     warmups: RefCell<Option<core::mailbox::Inbox<stream::warmup::Warmed>>>,
     /// Where downloads go, unless it is the default.
     download_dir: RefCell<Option<PathBuf>>,
+    /// Where screenshots go, unless it is the default.
+    screenshot_dir: RefCell<Option<PathBuf>>,
+    /// Title of the currently loaded media.
+    media_title: RefCell<String>,
     /// Downloaded copies of the open video.
     saved: RefCell<Vec<app::downloads::Copy>>,
     /// The sponsored parts of the current stream.
@@ -995,6 +1021,12 @@ struct App {
     history_thumb_timer: slint::Timer,
     /// The same for the search panel's thumbnails.
     search_thumb_timer: slint::Timer,
+    /// Cached history snapshot while the Search modal is open.
+    search_history_cache: RefCell<Vec<HistoryEntry>>,
+    /// Cancels in-flight channel-videos thumbnail workers when a new batch starts.
+    channel_thumb_cancel: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// Monotonic ID for player load commands to ignore stale `LoadFailed` events.
+    next_load_id: Cell<u64>,
     /// Waits for a cache clear running on another thread to finish.
     cache_clear_timer: slint::Timer,
     /// The last known size of each history item's video cache, as shown, keyed by its `path`.
@@ -1211,6 +1243,8 @@ impl App {
             HostEvent::Download => self.download_watched(),
             HostEvent::ToggleDownloads => self.toggle_downloads(),
             HostEvent::DownloadFolderPicked(path) => self.set_download_folder(Some(path)),
+            HostEvent::TakeScreenshot => self.take_screenshot(),
+            HostEvent::ScreenshotFolderPicked(path) => self.set_screenshot_folder(Some(path)),
             HostEvent::ToggleHistory => self.toggle_history(false),
             HostEvent::ToggleSearch => self.toggle_search(),
             HostEvent::ToggleChannelVideos => self.toggle_channel_videos(),
@@ -1287,9 +1321,20 @@ impl App {
         }
     }
 
-    fn send(&self, command: PlayerCommand) {
+    fn send(&self, mut command: PlayerCommand) {
         if self.closing.get() {
             return;
+        }
+        if let PlayerCommand::LoadStream(stream) = &mut command {
+            let id = self.next_load_id.get().wrapping_add(1).max(1);
+            self.next_load_id.set(id);
+            stream.load_id = id;
+        } else if matches!(
+            command,
+            PlayerCommand::LoadFile(_) | PlayerCommand::LoadIntro(_) | PlayerCommand::Stop
+        ) {
+            let id = self.next_load_id.get().wrapping_add(1).max(1);
+            self.next_load_id.set(id);
         }
         if let Some(held) = self.held.borrow_mut().as_mut() {
             held.push(command);
@@ -1561,6 +1606,7 @@ impl App {
                 PlayerEvent::Title(title) => {
                     debug!(?title);
                     let title = title.unwrap_or_default();
+                    *self.media_title.borrow_mut() = title.clone();
                     if let Some(overlay) = self.overlay.get() {
                         overlay.hud().set_title(title.clone());
                     }
@@ -1620,7 +1666,21 @@ impl App {
                         overlay.hud().set_has_playlist(has);
                     }
                 }
-                PlayerEvent::LoadFailed(reason) => {
+                PlayerEvent::ScreenshotSaved(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("screenshot.png");
+                    self.toast(&format!("Screenshot saved: {name}"), Duration::from_secs(3));
+                }
+                PlayerEvent::ScreenshotFailed(err) => {
+                    self.toast(&format!("Screenshot failed: {err}"), ERROR_TOAST);
+                }
+                PlayerEvent::LoadFailed { load_id, reason } => {
+                    if load_id != 0 && load_id != self.next_load_id.get() {
+                        debug!(load_id, current = self.next_load_id.get(), "ignoring stale LoadFailed");
+                        continue;
+                    }
                     stream::proxy::set_player_starving(false);
                     if self.stop_sharing() {
                         continue;
@@ -1706,6 +1766,11 @@ impl App {
 
     fn update_awake(&self, playback: Playback) {
         self.playback.set(playback);
+        if let Some(overlay) = self.overlay.get() {
+            overlay
+                .hud()
+                .set_can_screenshot(playback.loaded && !self.intro_active.get());
+        }
         // The looping intro is only a backdrop: it must not keep the display on.
         let awake = if self.in_tray.get() {
             // Not left to playback, which is paused.
@@ -1841,15 +1906,22 @@ fn format_history_item(
 
 /// Downloads a stream's cover thumbnail in the background via the pooled HTTP client.
 fn download_history_thumbnail(page_url: String, thumb_url: String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE_THUMBS: AtomicUsize = AtomicUsize::new(0);
+    if ACTIVE_THUMBS.load(Ordering::Relaxed) >= 4 {
+        return;
+    }
     let Some(dest) = storage::history_thumb_path(&page_url) else {
         return;
     };
     if dest.exists() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    ACTIVE_THUMBS.fetch_add(1, Ordering::Relaxed);
+    if std::thread::Builder::new()
         .name("history-thumb".into())
         .spawn(move || {
+            let _guard = scopeguard_decrement(&ACTIVE_THUMBS);
             if let Some(dir) = dest.parent()
                 && std::fs::create_dir_all(dir).is_err()
             {
@@ -1874,7 +1946,21 @@ fn download_history_thumbnail(page_url: String, thumb_url: String) {
             } else {
                 let _ = std::fs::remove_file(&tmp);
             }
-        });
+        })
+        .is_err()
+    {
+        ACTIVE_THUMBS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn scopeguard_decrement(counter: &'static std::sync::atomic::AtomicUsize) -> impl Drop {
+    struct Guard(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Guard(counter)
 }
 
 fn rgba_to_slint_image(width: u32, height: u32, raw: &[u8]) -> Option<slint::Image> {

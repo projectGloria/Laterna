@@ -81,6 +81,9 @@ impl App {
         if let Some(points) = self.points.borrow().as_ref() {
             points.set_enabled(next);
         }
+        if next {
+            self.start_background_auto_watch();
+        }
         if let Some(overlay) = self.overlay.get() {
             overlay.hud().set_auto_claim_points(next);
         }
@@ -276,18 +279,17 @@ impl App {
                                 entry.balance = Some(balance);
                                 if entry.earned > entry.persisted_earned
                                     && !entry.channel.is_empty()
-                                    && let Some(storage) = self.storage.get()
                                 {
                                     let delta = entry.earned - entry.persisted_earned;
                                     entry.persisted_earned = entry.earned;
-                                    storage.add_channel_points(site.id(), &entry.channel, delta);
-                                }
-                                if entry.earned > 0 && !entry.channel.is_empty() {
+                                    if let Some(storage) = self.storage.get() {
+                                        storage.add_channel_points(site.id(), &entry.channel, delta);
+                                    }
                                     let mut sess = self.session_earned.borrow_mut();
                                     let prev = sess
                                         .entry((platform, entry.channel.to_ascii_lowercase()))
                                         .or_insert(0);
-                                    *prev = (*prev).max(entry.earned);
+                                    *prev = prev.saturating_add(delta);
                                 }
                                 true
                             } else {
@@ -389,18 +391,17 @@ impl App {
                                 }
                                 if entry.earned > entry.persisted_earned
                                     && !entry.channel.is_empty()
-                                    && let Some(storage) = self.storage.get()
                                 {
                                     let delta = entry.earned - entry.persisted_earned;
                                     entry.persisted_earned = entry.earned;
-                                    storage.add_channel_points(site.id(), &entry.channel, delta);
-                                }
-                                if entry.earned > 0 && !entry.channel.is_empty() {
+                                    if let Some(storage) = self.storage.get() {
+                                        storage.add_channel_points(site.id(), &entry.channel, delta);
+                                    }
                                     let mut sess = self.session_earned.borrow_mut();
                                     let prev = sess
                                         .entry((platform, entry.channel.to_ascii_lowercase()))
                                         .or_insert(0);
-                                    *prev = (*prev).max(entry.earned);
+                                    *prev = prev.saturating_add(delta);
                                 }
                                 matched = true;
                             }
@@ -839,11 +840,15 @@ impl App {
         if pending.is_empty() {
             return;
         }
+        if let Some(prev) = self.channel_thumb_cancel.borrow_mut().take() {
+            prev.store(true, std::sync::atomic::Ordering::Release);
+        }
         let workers = pending.len().min(6);
         let queue = std::sync::Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from(
             pending,
         )));
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *self.channel_thumb_cancel.borrow_mut() = Some(std::sync::Arc::clone(&cancelled));
         let (tx, rx) = crossbeam_channel::unbounded::<(usize, String, u32, u32, Vec<u8>)>();
         for i in 0..workers {
             let queue = std::sync::Arc::clone(&queue);
@@ -860,9 +865,10 @@ impl App {
                         let Some((idx, id, url)) = next else {
                             break;
                         };
-                        if let Ok(bytes) = stream::http::get_bytes(&url, &[])
+                        if stream::http::validate_public_url(&url).is_ok()
+                            && let Ok(bytes) = stream::http::get_bytes(&url, &[])
                             && !cancelled.load(std::sync::atomic::Ordering::Acquire)
-                            && let Ok(decoded) = image::load_from_memory(&bytes)
+                            && let Ok(decoded) = stream::http::decode_image_bounded(&bytes)
                         {
                             let rgba = decoded.to_rgba8();
                             let w = rgba.width();
@@ -897,8 +903,11 @@ impl App {
                             };
                             {
                                 let mut cache = app.channel_thumbs.borrow_mut();
-                                if cache.len() >= 200 {
-                                    cache.clear();
+                                if cache.len() >= 200
+                                    && !cache.contains_key(&id)
+                                    && let Some(evict) = cache.keys().next().cloned()
+                                {
+                                    cache.remove(&evict);
                                 }
                                 cache.insert(id, img.clone());
                             }

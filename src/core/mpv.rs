@@ -114,6 +114,10 @@ pub enum PlayerCommand {
         forward_secs: u32,
         backward_secs: u32,
     },
+    TakeScreenshot {
+        dest: std::path::PathBuf,
+        include_subtitles: bool,
+    },
     Quit,
 }
 
@@ -136,6 +140,7 @@ pub struct StreamLoad {
     pub audio_only: bool,
     pub is_personal: bool,
     pub initial_cache_ranges: Vec<(f64, f64)>,
+    pub load_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +200,11 @@ pub enum PlayerEvent {
     /// Whether the playlist has more than one item (enables prev/next buttons).
     HasPlaylist(bool),
     /// Opening or playing a file/stream failed.
-    LoadFailed(String),
+    LoadFailed { load_id: u64, reason: String },
+    /// A screenshot was saved to disk.
+    ScreenshotSaved(std::path::PathBuf),
+    /// Taking a screenshot failed.
+    ScreenshotFailed(String),
     /// The mpv thread wants to destroy its handle and waits for the [`WakeHandle`] to be dropped.
     Exiting,
 }
@@ -215,8 +224,12 @@ pub struct WakeHandle {
 unsafe impl Send for WakeHandle {}
 
 impl WakeHandle {
-    /// The receiver disconnects once the handle is dropped; `ctx` must outlive that.
-    pub(crate) fn new(api: MpvApi, ctx: *mut ffi::MpvHandle) -> (Self, Receiver<Infallible>) {
+    /// Creates a [`WakeHandle`] for `ctx`.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid, non-null `mpv_handle` that remains alive until the returned
+    /// `Receiver<Infallible>` disconnects (when this [`WakeHandle`] is dropped).
+    pub(crate) unsafe fn new(api: MpvApi, ctx: *mut ffi::MpvHandle) -> (Self, Receiver<Infallible>) {
         let (release, released) = unbounded();
         let wake = Self {
             ctx,
@@ -555,6 +568,7 @@ struct Mpv<'a> {
     pending_load: Cell<bool>,
     /// Number of superseded `EndFile` events expected from replaced files.
     pending_replace_ends: Cell<u32>,
+    current_load_id: Cell<u64>,
     buffer_forward_secs: Cell<u32>,
     buffer_backward_secs: Cell<u32>,
 }
@@ -590,15 +604,13 @@ impl<'a> Mpv<'a> {
         events: &'a EventSender,
         storage: Storage,
     ) -> Result<(Self, WakeHandle), String> {
-        if !ffi::set_c_numeric_locale() {
-            error!("setlocale(LC_NUMERIC, \"C\") failed");
-        }
-        // SAFETY: no preconditions besides LC_NUMERIC, which mpv checks itself.
+        // SAFETY: `LC_NUMERIC` was set to `"C"` on the main thread at startup.
         let ctx = unsafe { (api.create)() };
         if ctx.is_null() {
             return Err("mpv_create returned NULL".into());
         }
-        let (wake, released) = WakeHandle::new(api, ctx);
+        // SAFETY: `ctx` is a valid newly created handle and `released` is waited on before `terminate_destroy`.
+        let (wake, released) = unsafe { WakeHandle::new(api.clone(), ctx) };
         let mpv = Self {
             api,
             ctx,
@@ -633,6 +645,7 @@ impl<'a> Mpv<'a> {
             intro_path: RefCell::new(None),
             pending_load: Cell::new(false),
             pending_replace_ends: Cell::new(0),
+            current_load_id: Cell::new(0),
             buffer_forward_secs: Cell::new(DEFAULT_BUFFER_FORWARD_SECS),
             buffer_backward_secs: Cell::new(DEFAULT_BUFFER_BACKWARD_SECS),
         };
@@ -799,12 +812,19 @@ impl<'a> Mpv<'a> {
     fn restore_volume(&self) {
         let volume = crate::config::startup_preference(&self.storage, VOLUME_KEY)
             .and_then(|text| text.parse::<f64>().ok())
-            .filter(|volume| (0.0..=100.0).contains(volume));
-        if let Some(volume) = volume
-            && let Ok(value) = CString::new(format!("{volume:.1}"))
-        {
-            let _ = self.set_option(c"volume", &value);
+            .filter(|volume| (0.0..=200.0).contains(volume));
+        if let Some(volume) = volume {
+            if let Ok(value) = CString::new(format!("{:.1}", volume.min(100.0))) {
+                let _ = self.set_option(c"volume", &value);
+            }
             self.volume.set(volume);
+            if volume > 100.0 && !self.can_boost.replace(true) {
+                let filter = format!(
+                    "@{BOOST}:lavfi=[volume=volume={:.4},alimiter=limit=0.98:level=disabled]",
+                    boost_factor(volume)
+                );
+                let _ = self.command_async_with_id(BOOST_REPLY_ID, &["af", "add", &filter]);
+            }
         }
         if crate::config::startup_preference(&self.storage, MUTE_KEY).as_deref() == Some("yes") {
             let _ = self.set_option(c"mute", c"yes");
@@ -1005,6 +1025,7 @@ impl<'a> Mpv<'a> {
     fn execute(&self, command: PlayerCommand) {
         match command {
             PlayerCommand::LoadFile(path) => {
+                self.current_load_id.set(0);
                 // Reopening the same file picks up where it is now.
                 self.save_progress();
                 self.reset_stream_cache_state(false, false);
@@ -1019,6 +1040,7 @@ impl<'a> Mpv<'a> {
                 }
             }
             PlayerCommand::LoadIntro(path) => {
+                self.current_load_id.set(0);
                 self.pending_playlist.replace(None);
                 self.stream.replace(None);
                 self.current.replace(None);
@@ -1028,6 +1050,7 @@ impl<'a> Mpv<'a> {
                 self.load(&path, "aid=no,loop-file=inf", None);
             }
             PlayerCommand::LoadStream(stream) => {
+                self.current_load_id.set(stream.load_id);
                 self.pending_playlist.replace(None);
                 self.save_progress();
                 self.reset_stream_cache_state(true, stream.live);
@@ -1231,6 +1254,30 @@ impl<'a> Mpv<'a> {
                 let _ = self.command_async(&["set", "demuxer-max-bytes", &format!("{fwd_mib}MiB")]);
                 let _ = self.command_async(&["set", "demuxer-max-back-bytes", &bwd_str]);
             }
+            PlayerCommand::TakeScreenshot {
+                dest,
+                include_subtitles,
+            } => {
+                let result = (|| -> Result<(), String> {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|err| format!("could not create folder: {err}"))?;
+                    }
+                    let dest_str = dest
+                        .to_str()
+                        .ok_or_else(|| "screenshot path is not valid UTF-8".to_owned())?;
+                    let mode = if include_subtitles {
+                        "subtitles"
+                    } else {
+                        "video"
+                    };
+                    self.command(&["screenshot-to-file", dest_str, mode])
+                })();
+                match result {
+                    Ok(()) => self.events.send(PlayerEvent::ScreenshotSaved(dest)),
+                    Err(err) => self.events.send(PlayerEvent::ScreenshotFailed(err)),
+                }
+            }
             // Ends the thread's loop before it gets here.
             PlayerCommand::Quit => {}
         }
@@ -1330,7 +1377,10 @@ impl<'a> Mpv<'a> {
                 true
             }
             Err(err) => {
-                self.events.send(PlayerEvent::LoadFailed(err));
+                self.events.send(PlayerEvent::LoadFailed {
+                    load_id: self.current_load_id.get(),
+                    reason: err,
+                });
                 false
             }
         }
@@ -1665,7 +1715,10 @@ impl<'a> Mpv<'a> {
                         self.pending_playlist.replace(None);
                         let message = self.error_text(error);
                         error!("playback failed: {message} ({error})");
-                        self.events.send(PlayerEvent::LoadFailed(message));
+                        self.events.send(PlayerEvent::LoadFailed {
+                            load_id: self.current_load_id.get(),
+                            reason: message,
+                        });
                     } else {
                         debug!(reason, "file ended");
                     }
@@ -2181,12 +2234,15 @@ fn merge_cache_ranges(existing: &[(f64, f64)], incoming: &[(f64, f64)]) -> Vec<(
 }
 
 /// # Safety
-/// `node` must be a valid `MpvNode`.
+/// `node` must be a valid `MpvNode`, and `format` must be `MPV_FORMAT_NODE_ARRAY` or
+/// `MPV_FORMAT_NODE_MAP`.
 unsafe fn node_entries(
     node: &ffi::MpvNode,
     format: ffi::MpvFormat,
 ) -> Option<(&ffi::MpvNodeList, &[ffi::MpvNode])> {
-    if node.format != format {
+    if !matches!(format, ffi::MPV_FORMAT_NODE_ARRAY | ffi::MPV_FORMAT_NODE_MAP)
+        || node.format != format
+    {
         return None;
     }
     // SAFETY: when `format` is `NODE_ARRAY` or `NODE_MAP`, `u.list` points to `MpvNodeList`.

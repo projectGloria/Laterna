@@ -29,6 +29,7 @@ pub enum Shortcut {
     PlayPause,
     Fullscreen,
     PictureInPicture,
+    Screenshot,
     LeaveFullscreenOrPip,
     Quit,
     VolumeUp,
@@ -113,11 +114,11 @@ pub fn startup_preference(storage: &Storage, key: &'static str) -> Option<String
                 "enable_intro" | "auto_claim_points" | "skip_sponsors" | "block_ads",
                 Value::Boolean(value),
             ) => Some(if *value { "1" } else { "0" }.into()),
-            ("download_dir", Value::String(value)) if !value.trim().is_empty() => {
+            ("download_dir" | "screenshot_dir", Value::String(value)) if !value.trim().is_empty() => {
                 Some(value.clone())
             }
             ("volume", value) => number(value)
-                .filter(|value| (0.0..=100.0).contains(value))
+                .filter(|value| (0.0..=200.0).contains(value))
                 .map(|value| value.to_string()),
             ("buffer_forward_secs", Value::Integer(value)) if (5..=300).contains(value) => {
                 Some(value.to_string())
@@ -151,9 +152,26 @@ fn number(value: &Value) -> Option<f64> {
 impl Config {
     fn load() -> Self {
         let mut warnings = Vec::new();
-        let values = match std::env::current_exe()
-            .and_then(|path| read_or_create(&path.with_file_name("Laterna.cfg")))
-        {
+        let cfg_result = std::env::current_exe().and_then(|path| {
+            let exe_cfg = path.with_file_name("Laterna.cfg");
+            match read_or_create(&exe_cfg) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    if let Some(appdata) = std::env::var_os("APPDATA") {
+                        let fallback = std::path::PathBuf::from(appdata)
+                            .join("Laterna")
+                            .join("Laterna.cfg");
+                        if let Some(parent) = fallback.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        read_or_create(&fallback)
+                    } else {
+                        Err(err)
+                    }
+                }
+                other => other,
+            }
+        });
+        let values = match cfg_result {
             Ok(text) => match text.trim_start_matches('﻿').parse() {
                 Ok(table) => table,
                 Err(error) => {
@@ -218,6 +236,13 @@ impl Config {
         };
         let fast_render = switch("fast_render");
         let quality_render = switch("quality_render");
+        if fast_render && quality_render {
+            warnings.push(
+                "Both fast_render and quality_render are enabled in Laterna.cfg; fast_render will take precedence"
+                    .into(),
+            );
+        }
+        validate_config_tables(&values, &mut warnings);
         Self {
             fast_render,
             quality_render,
@@ -249,6 +274,73 @@ impl Config {
 
     pub fn menu_shortcut_label(&self, action: Shortcut) -> String {
         binding_label(&self.menu_keys, action)
+    }
+}
+
+fn validate_config_tables(values: &Table, warnings: &mut Vec<String>) {
+    const KNOWN_SECTIONS: &[&str] = &["preferences", "playback", "environment", "keys", "menu_keys"];
+    const KNOWN_PLAYBACK: &[&str] = &[
+        "seek_step_seconds",
+        "volume_step",
+        "subtitle_delay_step_seconds",
+        "initial_speed",
+        "initial_subtitle_delay_seconds",
+        "repeat",
+        "fast_render",
+        "quality_render",
+        "speed_1",
+        "speed_2",
+        "speed_3",
+    ];
+    const KNOWN_PREFS: &[&str] = &[
+        "volume",
+        "mute",
+        "buffer_forward_secs",
+        "buffer_backward_secs",
+        "stream_height",
+        "enable_intro",
+        "badge_style",
+        "skip_sponsors",
+        "block_ads",
+        "download_dir",
+        "screenshot_dir",
+        "auto_claim_points",
+        "twitch_watch_order",
+        "kick_watch_order",
+    ];
+    for key in values.keys() {
+        if !KNOWN_SECTIONS.contains(&key.as_str()) {
+            warnings.push(format!("Unknown section [{key}] in Laterna.cfg"));
+        }
+    }
+    if let Some(playback) = values.get("playback").and_then(Value::as_table) {
+        for key in playback.keys() {
+            if !KNOWN_PLAYBACK.contains(&key.as_str()) {
+                warnings.push(format!("Unknown playback setting {key} in Laterna.cfg"));
+            }
+        }
+    }
+    if let Some(prefs) = values.get("preferences").and_then(Value::as_table) {
+        for (key, val) in prefs {
+            if !KNOWN_PREFS.contains(&key.as_str()) {
+                warnings.push(format!("Unknown preference {key} in Laterna.cfg"));
+                continue;
+            }
+            let valid = match (key.as_str(), val) {
+                ("mute" | "enable_intro" | "auto_claim_points" | "skip_sponsors" | "block_ads", Value::Boolean(_)) => true,
+                ("download_dir" | "screenshot_dir", Value::String(s)) => !s.trim().is_empty(),
+                ("volume", v) => number(v).is_some_and(|n| (0.0..=200.0).contains(&n)),
+                ("buffer_forward_secs", Value::Integer(v)) => (5..=300).contains(v),
+                ("buffer_backward_secs", Value::Integer(v)) => (0..=300).contains(v),
+                ("stream_height", Value::Integer(v)) => (1..=4320).contains(v),
+                ("badge_style", Value::String(s)) => matches!(s.as_str(), "full" | "minimal"),
+                ("twitch_watch_order" | "kick_watch_order", Value::Array(items)) => items.iter().all(|i| i.is_str()),
+                _ => false,
+            };
+            if !valid {
+                warnings.push(format!("Invalid preference {key} in Laterna.cfg"));
+            }
+        }
     }
 }
 
@@ -366,6 +458,7 @@ fn shortcut_action(name: &str, menu: bool) -> Option<Shortcut> {
         "play_pause" => PlayPause,
         "fullscreen" => Fullscreen,
         "picture_in_picture" => PictureInPicture,
+        "screenshot" => Screenshot,
         "leave_fullscreen_or_pip" => LeaveFullscreenOrPip,
         "quit" => Quit,
         "volume_up" => VolumeUp,
@@ -404,7 +497,8 @@ mod tests {
             Vec::new(),
         );
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
-        assert_eq!(config.keys.len(), 48);
+        assert_eq!(config.keys.len(), 49);
+        assert_eq!(config.shortcut(chord("S")), Some(Shortcut::Screenshot));
         assert_eq!(config.shortcut(chord("Ctrl+C")), Some(Shortcut::CopyLink));
         assert_eq!(config.shortcut(chord("C")), Some(Shortcut::SubtitleEarlier));
         assert_eq!(

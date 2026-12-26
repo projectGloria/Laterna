@@ -414,6 +414,7 @@ impl App {
                     .as_deref()
                     .map(stream::disk_cache::load_time_ranges)
                     .unwrap_or_default(),
+                load_id: 0,
             }
         };
         self.intro_active.set(false);
@@ -495,6 +496,9 @@ impl App {
                 return;
             }
             let spacing = preview.spacing(duration);
+            if !spacing.is_finite() || spacing <= 0.0 {
+                return;
+            }
             let key = (fraction.clamp(0.0, 1.0) * duration / spacing) as u32;
             if preview.hovered == Some(key) {
                 return;
@@ -530,20 +534,29 @@ impl App {
                 if thumbnail.generation != preview.generation {
                     continue;
                 }
-                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &thumbnail.rgba,
-                    thumbnail.width,
-                    thumbnail.height,
-                );
-                let image = slint::Image::from_rgba8(pixels);
+                let Some(image) =
+                    rgba_to_slint_image(thumbnail.width, thumbnail.height, &thumbnail.rgba)
+                else {
+                    continue;
+                };
                 if preview.hovered == Some(thumbnail.key) {
                     debug!(key = thumbnail.key, "showing a seekbar preview");
                     shown = Some(image.clone());
                 }
+                if preview.requested == Some(thumbnail.key) {
+                    preview.requested = None;
+                }
+                if preview.images.len() >= 200
+                    && !preview.images.contains_key(&thumbnail.key)
+                    && let Some(&evict_key) = preview
+                        .images
+                        .keys()
+                        .find(|&&k| preview.hovered != Some(k))
+                {
+                    preview.images.remove(&evict_key);
+                }
                 preview.images.insert(thumbnail.key, image);
             }
-            // The next request for the same preview has to be sent again.
-            preview.requested = None;
             shown
         };
         if let Some(image) = shown
@@ -551,5 +564,155 @@ impl App {
         {
             overlay.hud().set_preview(Some(image));
         }
+    }
+
+    pub(crate) fn screenshot_folder(&self) -> PathBuf {
+        if let Some(custom) = self.screenshot_dir.borrow().as_ref() {
+            return custom.clone();
+        }
+        default_screenshot_folder()
+    }
+
+    pub(crate) fn set_screenshot_folder(&self, folder: Option<String>) {
+        let folder = folder
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty());
+        if let Some(storage) = self.storage.get() {
+            storage.set_preference(SCREENSHOT_DIR_KEY, folder.clone().unwrap_or_default());
+        }
+        self.screenshot_dir.replace(folder.map(PathBuf::from));
+        self.show_screenshot_folder();
+    }
+
+    pub(crate) fn show_screenshot_folder(&self) {
+        let folder = self.screenshot_folder();
+        if let Some(overlay) = self.overlay.get() {
+            overlay.hud().set_screenshot_folder(
+                &folder.to_string_lossy(),
+                self.screenshot_dir.borrow().is_some(),
+            );
+        }
+    }
+
+    pub(crate) fn take_screenshot(&self) {
+        if !self.playback.get().loaded || self.intro_active.get() {
+            self.toast("Nothing playing to screenshot", Duration::from_secs(2));
+            return;
+        }
+        let dir = self.screenshot_folder();
+        let title = self
+            .stream
+            .borrow()
+            .as_ref()
+            .map(|s| s.info.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                let t = self.media_title.borrow();
+                let trimmed = t.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_else(|| "Laterna".to_owned());
+        let is_live = self.stream.borrow().as_ref().is_some_and(|s| s.info.is_live);
+        let pos = if is_live { None } else { self.position.get() };
+        let dest = build_screenshot_path(&dir, &title, pos, unix_now());
+        self.send(PlayerCommand::TakeScreenshot {
+            dest,
+            include_subtitles: true,
+        });
+    }
+}
+
+fn default_screenshot_folder() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Pictures").join("Laterna");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Laterna").join("screenshots");
+    }
+    std::env::temp_dir().join("Laterna").join("screenshots")
+}
+
+fn sanitize_screenshot_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.chars().count() >= 64 {
+            break;
+        }
+        if matches!(
+            ch,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+        ) || ch.is_control()
+        {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "Laterna".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn build_screenshot_path(
+    dir: &Path,
+    title: &str,
+    position: Option<f64>,
+    unix_secs: i64,
+) -> PathBuf {
+    let stem = sanitize_screenshot_stem(title);
+    let stamp = match position.filter(|p| p.is_finite() && *p >= 0.0) {
+        Some(secs) => {
+            let total = secs.round() as u64;
+            let h = total / 3600;
+            let m = (total % 3600) / 60;
+            let s = total % 60;
+            format!("{h:02}-{m:02}-{s:02}")
+        }
+        None => format!("live_{}", unix_secs.max(0)),
+    };
+    let base = format!("{stem}_{stamp}");
+    let first = dir.join(format!("{base}.png"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let candidate = dir.join(format!("{base}_{n}.png"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base}_{}.png", unix_secs.max(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_path_sanitizes_and_avoids_collisions() {
+        let dir = std::env::temp_dir().join(format!("laterna_ss_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let p1 = build_screenshot_path(&dir, "My: Video / Test?*", Some(3661.0), 1000);
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("My_ Video _ Test___01-01-01.png")
+        );
+        let _ = std::fs::write(&p1, b"png");
+        let p2 = build_screenshot_path(&dir, "My: Video / Test?*", Some(3661.0), 1000);
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("My_ Video _ Test___01-01-01_2.png")
+        );
+        let p_live = build_screenshot_path(&dir, "...", None, 12345);
+        assert_eq!(
+            p_live.file_name().and_then(|n| n.to_str()),
+            Some("Laterna_live_12345.png")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
